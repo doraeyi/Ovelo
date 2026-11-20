@@ -19,8 +19,9 @@ Ovelo 是 Windows 10/11 上的頂端動態膠囊（類似動態島）。名字�
 | Release 執行檔大小 | ≤ 3 MB | 5 MB |
 | 全螢幕／追劇模式 | 0 次繪製、0 次計時器喚醒 | — |
 
-- 每次合併前跑 `scripts/measure.ps1`，結果追加到 `docs/perf-log.md`。
+- 每次合併前先 `cargo build --release`，再跑 `scripts/measure.ps1`，結果追加到 `docs/perf-log.md`。剛編譯完的執行檔第一次執行會被防毒掃描，啟動時間偏高，以第二次之後的數字為準。
 - 任何指標比上一筆退步超過 10%，必須在 perf-log 寫明原因，否則不能合併。
+- 啟動時間會受電腦環境影響：開發機上每建立一個視窗就有約 100 ms 的外部延遲（見 `docs/decisions.md`），比較時要扣除，或用 `OVELO_TRACE` 看 Ovelo 自己的耗時。
 
 ## 2. 核心原則
 
@@ -45,9 +46,13 @@ Ovelo 是 Windows 10/11 上的頂端動態膠囊（類似動態島）。名字�
 - **視窗**：
   - 一個 `WS_POPUP` 視窗，擴充樣式 `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP`。
   - 視窗大小固定為「展開後的最大尺寸」，膠囊形狀用 DirectComposition 的 clip 動畫做，**不在動畫中改視窗大小**。
-  - 點擊穿透：用 `SetWindowRgn` 設定可點擊範圍，只在動畫開始（展開）和結束（收合）時各改一次（待原型驗證）。
+  - 點擊穿透：用 `SetWindowRgn` 設定可點擊範圍，只在動畫開始（展開）和結束（收合）時各改一次（已驗證）。
   - 必須支援 Per-Monitor DPI Awareness V2。
+  - 啟動時呼叫 `ImmDisableIME` 停用輸入法（建立視窗耗時減半）。之後若有需要打字的功能，只在那個視窗啟用輸入法。
 - **繪製**：Direct2D（`ID2D1DeviceContext`）畫進 DirectComposition surface。只重畫有變動的 surface。
+  - **D3D11 裝置預設用 WARP（CPU），不要改回 GPU 硬體裝置。** 動畫由 DWM 自己的 GPU 執行，跟我們的繪製裝置無關；硬體裝置會載入顯示卡驅動，實測閒置記憶體多 8 MB、閒置 CPU 從 0 變成每分鐘 78 ms。`OVELO_RENDERER=hardware` 只供比較用。
+  - 未來若有大面積、高頻率的繪製，要先實測再決定是否「需要時才建立硬體裝置」。
+  - 理由與數據見 `docs/decisions.md`。
 - **本機 API**：named pipe `\\.\pipe\ovelo`。`ovelo.exe notify "..."` 這類 CLI 指令透過 pipe 傳給執行中的 Ovelo。不開 TCP 埠。
 - **設定**：`%APPDATA%\Ovelo\config.toml`，啟動時讀一次，之後靠檔案變更事件重新載入。
 
@@ -72,6 +77,12 @@ Ovelo/
 
 ## 6. 開發流程
 
+- **編譯前先載入 MSVC 環境**：`. ./scripts/dev-env.ps1`。電腦上有多套 Visual Studio 時，Rust 可能挑到沒有 C++ 元件的那套，連結時出現「無法開啟檔案 'msvcrt.lib'」。
+- 每次改動都要通過：`cargo build`、`cargo test`、`cargo clippy --all-targets` 零警告。workspace 已把 `unreachable_patterns`、`non_snake_case` 設為錯誤：match 裡寫了沒匯入的常數會被當成「匹配所有值」的變數，曾經因此出過 bug。
+- 用到 `windows` crate 沒提供（或要開很大 feature 才有）的常數時，在程式裡直接定義並註明來源，例如 `WM_MOUSELEAVE`。
+- 效能診斷工具：`OVELO_TRACE=1` 會把啟動各階段耗時寫到 `%TEMP%\ovelo-trace.txt`；`cargo run --release --example winprobe -- <variant>` 量測建立視窗耗時。
+- `.ps1` 腳本含中文時要存成 **UTF-8 with BOM**，Windows PowerShell 5.1 才不會亂碼。
+- 經過實測才確定的技術決策，記錄到 `docs/decisions.md`（做了什麼、為什麼、怎麼驗證）。
 - 文件、註解、commit 說明用繁體中文；程式識別字用英文。
 - 第 1 階段（地基）在主 session 完成。之後每個模組開獨立 session，在自己的 git worktree 開發，只動自己的 crate；需要改核心介面時，先回主 session 討論。
 - 只在使用者要求時 commit 或 push。
