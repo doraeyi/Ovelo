@@ -12,7 +12,7 @@
 mod canvas;
 pub mod config;
 
-pub use canvas::{Align, Canvas, Color, Rect, Resources, Size, TextStyle, Theme, rgb};
+pub use canvas::{Align, Canvas, Color, Image, Rect, Resources, Size, TextStyle, Theme, rgb};
 pub use config::{Table, Value};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};

@@ -78,7 +78,27 @@ fn draw(&mut self, c: &mut Canvas) {
 - **文字樣式只用 `TextStyle`**：`Display`（40）、`Title`（16 粗）、`Body`（13）、`Label`（13 粗）、`Small`（11.5）、`Icon`（Segoe Fluent Icons）。
 - 卡片圓角建議 14，按鈕 8；間距用 4 的倍數。
 - 需要 Canvas 沒提供的繪圖時，用 `c.d2d()` 直接呼叫 Direct2D，座標要加上 `c.origin()`。
-  需要預先建立的 Direct2D 資源（例如點陣圖）時，回主 session 討論加進 `ovelo-api`。
+  需要其他預先建立的 Direct2D 資源時，回主 session 討論加進 `ovelo-api`。
+
+### 點陣圖（`Image`）
+
+專輯封面這類圖片用 `ovelo_api::Image`，範例見 [`crates/media`](../crates/media/src/lib.rs)：
+
+```rust
+// 背景執行緒：用 WIC 解碼、縮到顯示需要的像素大小，轉成 GUID_WICPixelFormat32bppPBGRA，只傳像素
+let _ = tx.send((w, h, pixels));                 // Vec<u8>，premultiplied BGRA
+// 主執行緒（Event::Wake）
+self.art = Image::from_bgra(w, h, pixels);       // 長度不符時回傳 None
+// draw
+c.image(img, Rect::new(14.0, 14.0, 68.0, 68.0), 10.0);   // 縮放填滿矩形，radius > 0 時裁成圓角
+```
+
+- **不用處理裝置遺失。** `Image` 保留 CPU 端的像素；第一次畫時才上傳成 D2D 點陣圖並快取，
+  核心重建繪圖裝置後，下次 `draw` 會自動重新上傳。
+- 上傳只發生在「新圖片第一次畫」與「裝置重建後第一次畫」，之後每次畫都不建立物件。
+- `Image` 不能跨執行緒傳（裡面快取了 D2D 物件），背景執行緒請傳像素。
+- 先縮到顯示大小再交給 `Image`（例如 68 DIP 的封面縮到 136 px，200% 縮放仍清晰），不要把原圖整張留在記憶體。
+- 不准引入圖片解碼 crate，解碼一律用 WIC。
 
 ## 六、大小
 

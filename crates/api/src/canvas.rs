@@ -3,10 +3,18 @@
 //! 所有 brush 與 text format 由核心預先建立（[`Resources`]），繪製時不建立任何物件；
 //! 文字轉成 UTF-16 時重用同一塊緩衝區，緩衝區長到夠大之後就不再配置記憶體。
 
-use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
-use windows::Win32::Graphics::Direct2D::{
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ROUNDED_RECT, ID2D1DeviceContext, ID2D1SolidColorBrush,
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_EXTEND_MODE_CLAMP, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT, ID2D1BitmapBrush1,
+    ID2D1DeviceContext, ID2D1SolidColorBrush,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+use windows_numerics::Matrix3x2;
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
@@ -114,7 +122,12 @@ pub const fn rgb(c: u32) -> D2D1_COLOR_F {
 pub struct Resources {
     brushes: [ID2D1SolidColorBrush; 6],
     formats: [IDWriteTextFormat; 6],
+    /// 每次建立（也就是每個繪圖裝置）都不同。[`Image`] 用它判斷快取的 D2D 點陣圖是否還屬於目前的裝置。
+    generation: u64,
 }
+
+/// 每建立一組 [`Resources`] 就加一；從 1 開始，0 代表「還沒上傳過」。
+static GENERATION: AtomicU64 = AtomicU64::new(1);
 
 fn text_format(dwrite: &IDWriteFactory, family: &HSTRING, size: f32, weight: DWRITE_FONT_WEIGHT) -> Result<IDWriteTextFormat> {
     unsafe {
@@ -154,6 +167,7 @@ impl Resources {
                 text_format(dwrite, &text, 11.5, DWRITE_FONT_WEIGHT_NORMAL)?,
                 text_format(dwrite, &icons, 16.0, DWRITE_FONT_WEIGHT_NORMAL)?,
             ],
+            generation: GENERATION.fetch_add(1, Ordering::Relaxed),
         })
     }
 
@@ -251,6 +265,41 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// 畫點陣圖，縮放填滿 `r`；`radius` > 0 時裁成圓角。
+    ///
+    /// 第一次畫（或繪圖裝置重建後第一次畫）時才把像素上傳成 D2D 點陣圖並快取在 `img` 裡，
+    /// 之後每次只是設定 brush 的變換再填色，不建立任何物件。上傳失敗時什麼都不畫。
+    pub fn image(&mut self, img: &mut Image, r: Rect, radius: f32) {
+        let generation = self.res.generation;
+        if img.cache.as_ref().is_none_or(|(g, _)| *g != generation) {
+            // 舊裝置的 brush 先放掉，再建新的
+            img.cache = None;
+            match img.upload(self.dc) {
+                Ok(brush) => img.cache = Some((generation, brush)),
+                Err(_) => return,
+            }
+        }
+        let Some((_, brush)) = img.cache.as_ref() else { return };
+        let rect = self.d2d_rect(r);
+        // 點陣圖以 96 DPI 建立，1 像素 = 1 DIP；縮放到目標矩形
+        let m = Matrix3x2 {
+            M11: r.w / img.width as f32,
+            M12: 0.0,
+            M21: 0.0,
+            M22: r.h / img.height as f32,
+            M31: rect.left,
+            M32: rect.top,
+        };
+        unsafe {
+            brush.SetTransform(&m);
+            if radius > 0.0 {
+                self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius }, brush);
+            } else {
+                self.dc.FillRectangle(&rect, brush);
+            }
+        }
+    }
+
     /// 進階用途：直接使用 Direct2D。座標要自己加上 [`Canvas::origin`]，單位 DIP。
     pub fn d2d(&self) -> &ID2D1DeviceContext {
         self.dc
@@ -262,5 +311,82 @@ impl<'a> Canvas<'a> {
 
     pub fn resources(&self) -> &Resources {
         self.res
+    }
+}
+
+/// 模組持有的點陣圖（例如專輯封面）。
+///
+/// 像素留在 CPU 記憶體（premultiplied BGRA），由 [`Canvas::image`] 在第一次畫時上傳成 D2D 點陣圖並快取。
+/// 顯示卡驅動重置、核心重建繪圖裝置後，下次畫時會自動用保留的像素重新上傳，模組不需要處理。
+///
+/// `Image` 不能跨執行緒傳遞（裡面快取了 D2D 物件）：背景執行緒解碼後請傳像素 `Vec<u8>`，
+/// 回到主執行緒再用 [`Image::from_bgra`] 建立。解碼請用 WIC，並先縮到顯示所需的像素大小，
+/// 例如 `GUID_WICPixelFormat32bppPBGRA`。
+pub struct Image {
+    width: u32,
+    height: u32,
+    pixels: Vec<u8>,
+    cache: Option<(u64, ID2D1BitmapBrush1)>,
+}
+
+impl Image {
+    /// `pixels` 為 premultiplied BGRA、每列 `width * 4` 位元組。長度不符或大小為 0 時回傳 `None`。
+    pub fn from_bgra(width: u32, height: u32, pixels: Vec<u8>) -> Option<Self> {
+        let expected = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+        if width == 0 || height == 0 || pixels.len() != expected {
+            return None;
+        }
+        Some(Image { width, height, pixels, cache: None })
+    }
+
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    fn upload(&self, dc: &ID2D1DeviceContext) -> Result<ID2D1BitmapBrush1> {
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
+            ..Default::default()
+        };
+        let brush_props = D2D1_BITMAP_BRUSH_PROPERTIES1 {
+            extendModeX: D2D1_EXTEND_MODE_CLAMP,
+            extendModeY: D2D1_EXTEND_MODE_CLAMP,
+            interpolationMode: D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+        };
+        unsafe {
+            let bitmap = dc.CreateBitmap(
+                D2D_SIZE_U { width: self.width, height: self.height },
+                Some(self.pixels.as_ptr().cast()),
+                self.width * 4,
+                &props,
+            )?;
+            dc.CreateBitmapBrush(&bitmap, Some(&brush_props), None)
+        }
+    }
+}
+
+impl std::fmt::Debug for Image {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Image").field("width", &self.width).field("height", &self.height).finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_validates_pixel_length() {
+        assert!(Image::from_bgra(2, 2, vec![0; 16]).is_some());
+        assert!(Image::from_bgra(2, 2, vec![0; 15]).is_none());
+        assert!(Image::from_bgra(0, 2, Vec::new()).is_none());
+        assert!(Image::from_bgra(u32::MAX, u32::MAX, Vec::new()).is_none());
     }
 }

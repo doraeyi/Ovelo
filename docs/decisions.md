@@ -133,3 +133,35 @@ private bytes 在 16.6 MB 左右停住。
 **影響**：這台電腦上的所有程式都受影響，不是 Ovelo 能控制的。扣掉這段，Ovelo 自己的啟動成本約 95 ms（行程載入約 45 ms + 繪製管線約 50 ms）。
 
 **工具**：`cargo run --release --example winprobe -- <variant>` 可以在任何電腦上重現量測；`OVELO_TRACE=1` 會把啟動各階段耗時寫到 `%TEMP%\ovelo-trace.txt`。
+
+## 2026-11-20　音樂模組：SMTC 在背景執行緒、收起時退訂進度事件
+
+**決定**：`crates/media` 用 `GlobalSystemMediaTransportControlsSessionManager` 取得目前的媒體工作階段。
+- 一條背景執行緒（MTA）負責所有 WinRT 呼叫：非同步操作直接 `join()` 等結果，主執行緒永遠不等。
+  WinRT 事件在系統執行緒池觸發，處理函式只把指令丟進 channel，由背景執行緒依序處理。
+- 結果寫進共用的 `Inbox`（`Mutex`，每個欄位只留最新一筆，不會堆積），需要時才 `Waker::wake()`。
+- **面板收起時取消訂閱 `TimelinePropertiesChanged`**，不只是過濾：退訂後系統根本不送事件過來，連背景執行緒都不會醒。
+  播放狀態改變只記進 Inbox、不喚醒；只有換歌會喚醒主執行緒（為了即時活動）。展開時重新訂閱並重取一次狀態。
+- 曲目資訊變更後等 300 ms 再讀（`recv_timeout`，一次性，不是輪詢）：瀏覽器、Spotify 換歌時會連續觸發好幾次，
+  合併成一次，避免即時活動出現半套資訊。
+- 進度：背景執行緒取樣時用 `LastUpdatedTime` 補上「系統回報之後經過的時間」，主執行緒再用 `Instant` 往後推算；
+  只在展開且正在播放時設計時器，對齊到下一個整秒。
+- 封面：背景執行緒用 WIC 解碼、裁成置中正方形（YouTube 縮圖是 16:9）、縮到 136 px（顯示 68 DIP 的兩倍），
+  只把像素交給主執行緒。
+
+**新增 API**：`ovelo_api::Image` 與 `Canvas::image(&mut Image, Rect, radius)`。
+像素留在 CPU 記憶體；第一次畫時才上傳成 D2D bitmap + bitmap brush 並快取在 `Image` 裡。
+`Resources` 每次建立都有新的 generation 編號，繪圖裝置重建後 generation 不同，`Canvas::image` 會用保留的像素重新上傳，
+模組不需要知道裝置遺失。圓角用 bitmap brush 填圓角矩形，每次只改 brush 的變換矩陣，不建立物件。
+
+**驗證**：
+- 用瀏覽器播放（Media Session 提供曲名、歌手、封面；含 16:9 封面與超長曲名）：展開畫面、上一首／播放暫停／下一首、
+  進度每秒更新、暫停時進度停住、收起時換歌出現「♪ 曲名 – 歌手」即時活動，都以截圖確認。
+- `scripts/measure.ps1 -IdleSeconds 60`，播放中、面板收起：閒置 CPU 0 ms，記憶體 6.5 → 10.0 MB
+  （+3.5 MB，來自 WinRT 媒體堆疊、WIC 與封面；模組從未展開過時與之前相同）。
+  曲目換歌那一刻會有一次 15.6 ms 的 CPU（即時活動動畫 + 封面解碼），這是事件本身的工作，不是週期喚醒。
+- 開發版按中鍵觸發繪圖層重建：確認 `Image` 以新的 generation 重新上傳、封面照常顯示。
+
+**已知限制（需要核心配合）**：核心在面板第一次展開前不會送任何事件給模組，模組拿不到 `Waker`，
+所以背景執行緒在第一次展開時才啟動；在那之前換歌不會有即時活動。建議核心在建立模組後送一次事件
+（例如啟動時對所有模組送 `Hidden`，或新增 `Event::Started`）。

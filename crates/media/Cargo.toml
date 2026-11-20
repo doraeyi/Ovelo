@@ -1,0 +1,22 @@
+[package]
+name = "ovelo-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ovelo 音樂控制模組：系統媒體控制（SMTC）的封面、曲名、進度與播放控制"
+
+[lints]
+workspace = true
+
+[dependencies]
+ovelo-api = { path = "../api" }
+windows = { workspace = true, features = [
+    "Foundation",
+    "Media_Control",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Graphics_Imaging",
+    "Win32_System_Com",
+    "Win32_System_SystemInformation",
+    "Win32_System_WinRT",
+] }

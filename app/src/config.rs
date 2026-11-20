@@ -41,11 +41,14 @@ border = "#34343E"      # 膠囊外圈細邊框，深色桌布上靠它辨識；
 [modules]
 # 展開面板要顯示哪些模組，依順序由左到右排列。
 # 目前可用：clock
-enabled = ["clock"]
+enabled = ["clock", "media"]
 
 [module.clock]
 hour12 = false      # true：12 小時制（下午 3:05）；false：24 小時制（15:05）
 show_date = true    # 是否顯示日期與星期
+
+[module.media]
+announce = true     # 換歌時用即時活動顯示「♪ 曲名 – 歌手」
 "##;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -66,7 +69,7 @@ impl Default for Config {
             leave_delay_ms: 220,
             hide_in_fullscreen: true,
             theme: Theme::default(),
-            enabled: vec!["clock".to_owned()],
+            enabled: vec!["clock".to_owned(), "media".to_owned()],
             modules: Table::new("module"),
         }
     }

@@ -14,6 +14,7 @@ workspace = true
 [dependencies]
 ovelo-api = { path = "../crates/api" }
 ovelo-clock = { path = "../crates/clock" }
+ovelo-media = { path = "../crates/media" }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
