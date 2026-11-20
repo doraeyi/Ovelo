@@ -61,13 +61,17 @@ Ovelo 是 Windows 10/11 上的頂端動態膠囊（類似動態島）。名字�
 ```
 Ovelo/
 ├─ Cargo.toml          # workspace 與 release profile
-├─ app/                # ovelo.exe 主程式：視窗、繪製、動畫、模組調度
-├─ crates/             # 各功能模組（音樂、RustDesk、Claude bridge…），每個模組一個 crate
+├─ app/                # ovelo.exe 主程式：視窗、繪製、動畫、模組調度、設定檔
+├─ crates/
+│  ├─ api/             # 模組介面（Module、Context、Canvas、設定檔解析），所有模組只依賴它
+│  └─ <模組>/          # 各功能模組（clock、音樂、RustDesk、Claude bridge…），每個模組一個 crate
 ├─ scripts/            # 量測、打包腳本
-└─ docs/               # roadmap、perf-log、設計決策
+└─ docs/               # roadmap、perf-log、設計決策、模組開發指南
 ```
 
-模組之間不准互相依賴，只能依賴核心定義的介面。這樣每個模組可以在獨立的 session、獨立的 worktree 平行開發，不會互相衝突。
+模組之間不准互相依賴，只能依賴 `crates/api`。這樣每個模組可以在獨立的 session、獨立的 worktree 平行開發，不會互相衝突。
+
+**寫模組前先讀 [`docs/modules.md`](docs/modules.md)**：建立步驟、生命週期、效能規則、繪圖、設定與測試都在裡面；`crates/clock` 是示範所有規則的範例。
 
 ## 5. 依賴政策
 
