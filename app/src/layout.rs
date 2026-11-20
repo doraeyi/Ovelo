@@ -1,19 +1,34 @@
 //! 版面計算：所有尺寸以 DIP（96 DPI 下的像素）定義，乘上 DPI 縮放後得到實際像素。
+//!
+//! 座標系統：
+//! - 「visual 座標」：根 visual 的左上角為原點。根 visual 位於視窗上緣往下 `top_gap` 的位置，
+//!   包含左右與下方的回彈邊距。
+//! - 模組與面板的矩形以 DIP 記錄（`slots`、`footer`），膠囊形狀以像素記錄（給 clip 動畫用）。
 
+use ovelo_api::{Rect, Size};
 use windows::Win32::Foundation::RECT;
 
 /// 膠囊頂端與螢幕上緣的距離。
 const TOP_GAP: f32 = 8.0;
 const COLLAPSED_W: f32 = 188.0;
 const COLLAPSED_H: f32 = 34.0;
-const EXPANDED_W: f32 = 460.0;
-const EXPANDED_H: f32 = 168.0;
+const EXPANDED_MIN_W: f32 = 420.0;
 const EXPANDED_RADIUS: f32 = 26.0;
+/// 展開後上方保留給品牌列的高度（含收合膠囊的位置）。
+const HEADER_H: f32 = 46.0;
+const SIDE_PAD: f32 = 20.0;
+const BOTTOM_PAD: f32 = 18.0;
+/// 模組之間的間距。
+const GAP: f32 = 12.0;
+/// 設定檔錯誤訊息列的高度。
+const FOOTER_H: f32 = 24.0;
+/// 沒有任何模組時，內容區的高度（放提示文字）。
+const EMPTY_H: f32 = 44.0;
 /// 展開回彈時會超出目標尺寸，左右和下方預留空間，避免回彈被切掉。
 const OVERSHOOT_PAD: f32 = 16.0;
 
-/// 膠囊形狀，座標相對於 visual（像素）。上緣固定為 0。
-#[derive(Clone, Copy, Debug)]
+/// 膠囊形狀，座標相對於根 visual（像素）。上緣固定為 0。
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Shape {
     pub left: f32,
     pub right: f32,
@@ -21,30 +36,48 @@ pub struct Shape {
     pub radius: f32,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Layout {
     pub scale: f32,
+    pub dpi: u32,
     /// 視窗在螢幕上的位置與大小（像素）。
     pub win_x: i32,
     pub win_y: i32,
     pub win_w: i32,
     pub win_h: i32,
-    /// visual 相對於視窗上緣的位移（像素）。
+    /// 根 visual 相對於視窗上緣的位移（像素）。
     pub top_gap: f32,
+    /// 根 visual 的 surface 大小（像素）。
     pub surf_w: u32,
     pub surf_h: u32,
     pub collapsed: Shape,
     pub expanded: Shape,
+    /// 每個模組的位置（visual 座標，DIP），順序與傳入的 sizes 相同。
+    pub slots: Vec<Rect>,
+    /// 內容區（visual 座標，DIP）。沒有模組時用來放提示文字。
+    pub content: Rect,
+    /// 錯誤訊息列（visual 座標，DIP）。
+    pub footer: Option<Rect>,
 }
 
 impl Layout {
-    /// `monitor`：膠囊所在螢幕的範圍（像素）；`dpi`：該螢幕的 DPI。
-    pub fn compute(monitor: RECT, dpi: u32) -> Self {
+    /// `monitor`：膠囊所在螢幕的範圍（像素）；`dpi`：該螢幕的 DPI；
+    /// `sizes`：各模組想要的大小（DIP）；`footer`：是否要顯示錯誤訊息列。
+    pub fn compute(monitor: RECT, dpi: u32, sizes: &[Size], footer: bool) -> Self {
         let s = dpi as f32 / 96.0;
         let px = |v: f32| (v * s).round();
 
-        let surf_w = px(EXPANDED_W + 2.0 * OVERSHOOT_PAD);
-        let surf_h = px(EXPANDED_H + OVERSHOOT_PAD);
+        // ── 內容區大小（DIP）──
+        let row_w = sizes.iter().map(|z| z.w).sum::<f32>() + GAP * sizes.len().saturating_sub(1) as f32;
+        let row_h = sizes.iter().map(|z| z.h).fold(0.0, f32::max);
+        let content_h = if sizes.is_empty() { EMPTY_H } else { row_h };
+        let panel_w = (row_w + 2.0 * SIDE_PAD).max(EXPANDED_MIN_W);
+        let footer_h = if footer { FOOTER_H } else { 0.0 };
+        let panel_h = HEADER_H + content_h + footer_h + BOTTOM_PAD;
+
+        // ── 根 visual 與視窗（像素）──
+        let surf_w = px(panel_w + 2.0 * OVERSHOOT_PAD);
+        let surf_h = px(panel_h + OVERSHOOT_PAD);
         let top_gap = px(TOP_GAP);
         let win_w = surf_w as i32;
         let win_h = (top_gap + surf_h) as i32;
@@ -55,8 +88,25 @@ impl Layout {
         let ch = px(COLLAPSED_H);
         let pad = px(OVERSHOOT_PAD);
 
+        // ── 模組位置（DIP，visual 座標）：一列置中排列，垂直置中 ──
+        let pad_dip = pad / s;
+        let panel_left = (surf_w / s - panel_w) / 2.0;
+        let mut x = panel_left + (panel_w - row_w) / 2.0;
+        let slots = sizes
+            .iter()
+            .map(|z| {
+                let r = Rect::new(x, HEADER_H + (row_h - z.h) / 2.0, z.w, z.h);
+                x += z.w + GAP;
+                r
+            })
+            .collect();
+        let content = Rect::new(panel_left + SIDE_PAD, HEADER_H, panel_w - 2.0 * SIDE_PAD, content_h);
+        let footer = footer.then(|| Rect::new(panel_left + SIDE_PAD, HEADER_H + content_h, panel_w - 2.0 * SIDE_PAD, FOOTER_H));
+        debug_assert!((panel_left - pad_dip).abs() < 1.0);
+
         Layout {
             scale: s,
+            dpi,
             win_x: monitor.left + (mon_w - win_w) / 2,
             win_y: monitor.top,
             win_w,
@@ -65,8 +115,29 @@ impl Layout {
             surf_w: surf_w as u32,
             surf_h: surf_h as u32,
             collapsed: Shape { left: cx - cw / 2.0, right: cx + cw / 2.0, bottom: ch, radius: ch / 2.0 },
-            expanded: Shape { left: pad, right: surf_w - pad, bottom: px(EXPANDED_H), radius: px(EXPANDED_RADIUS) },
+            expanded: Shape { left: pad, right: surf_w - pad, bottom: px(panel_h), radius: px(EXPANDED_RADIUS) },
+            slots,
+            content,
+            footer,
         }
+    }
+
+    /// DIP 矩形 → 像素（位置四捨五入、大小無條件進位，確保文字落在整數像素上不糊）。
+    pub fn to_px(&self, r: Rect) -> (f32, f32, u32, u32) {
+        let s = self.scale;
+        ((r.x * s).round(), (r.y * s).round(), (r.w * s).ceil().max(1.0) as u32, (r.h * s).ceil().max(1.0) as u32)
+    }
+
+    /// 收合時的膠囊範圍（visual 座標，DIP）。
+    pub fn collapsed_dip(&self) -> Rect {
+        let c = &self.collapsed;
+        let s = self.scale;
+        Rect::new(c.left / s, 0.0, (c.right - c.left) / s, c.bottom / s)
+    }
+
+    /// 視窗座標（像素）→ visual 座標（DIP）。
+    pub fn client_to_dip(&self, x: i32, y: i32) -> (f32, f32) {
+        (x as f32 / self.scale, (y as f32 - self.top_gap) / self.scale)
     }
 
     /// 收合時可點擊的範圍（視窗座標）。往上延伸到螢幕邊緣：滑鼠直接甩到最上面也能觸發。
@@ -90,15 +161,51 @@ impl Layout {
 mod tests {
     use super::*;
 
+    const MON: RECT = RECT { left: 1920, top: 0, right: 1920 + 2560, bottom: 1440 };
+
     #[test]
     fn centered_on_monitor_at_any_dpi() {
-        let mon = RECT { left: 1920, top: 0, right: 1920 + 2560, bottom: 1440 };
         for dpi in [96, 120, 144, 192] {
-            let l = Layout::compute(mon, dpi);
+            let l = Layout::compute(MON, dpi, &[Size { w: 168.0, h: 84.0 }], false);
             let center = l.win_x + l.win_w / 2;
             assert!((center - (1920 + 1280)).abs() <= 1, "dpi {dpi}");
             assert!(l.collapsed.left > l.expanded.left && l.collapsed.right < l.expanded.right);
             assert!(l.expanded.bottom <= l.surf_h as f32);
         }
+    }
+
+    #[test]
+    fn slots_are_inside_panel_and_do_not_overlap() {
+        let sizes = [Size { w: 168.0, h: 84.0 }, Size { w: 200.0, h: 60.0 }, Size { w: 120.0, h: 84.0 }];
+        for dpi in [96, 144] {
+            let l = Layout::compute(MON, dpi, &sizes, true);
+            let s = l.scale;
+            let (left, right, bottom) = (l.expanded.left / s, l.expanded.right / s, l.expanded.bottom / s);
+            for (i, r) in l.slots.iter().enumerate() {
+                assert!(r.x >= left && r.x + r.w <= right, "slot {i} 超出左右");
+                assert!(r.y >= 0.0 && r.y + r.h <= bottom, "slot {i} 超出上下");
+                if let Some(next) = l.slots.get(i + 1) {
+                    assert!(r.x + r.w <= next.x, "slot {i} 與下一個重疊");
+                }
+            }
+            let f = l.footer.unwrap();
+            assert!(f.y + f.h <= bottom);
+        }
+    }
+
+    #[test]
+    fn panel_grows_to_fit_wide_content() {
+        let narrow = Layout::compute(MON, 96, &[Size { w: 100.0, h: 50.0 }], false);
+        let wide = Layout::compute(MON, 96, &[Size { w: 400.0, h: 50.0 }, Size { w: 300.0, h: 50.0 }], false);
+        assert!(wide.win_w > narrow.win_w);
+        let footer = Layout::compute(MON, 96, &[Size { w: 100.0, h: 50.0 }], true);
+        assert!(footer.win_h > narrow.win_h);
+    }
+
+    #[test]
+    fn empty_module_list_still_has_room_for_hint() {
+        let l = Layout::compute(MON, 96, &[], false);
+        assert!(l.slots.is_empty());
+        assert!(l.content.h > 0.0);
     }
 }

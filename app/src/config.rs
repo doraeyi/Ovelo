@@ -1,0 +1,280 @@
+//! 核心設定：讀取 `%APPDATA%\Ovelo\config.toml`、驗證、監看變更。
+//!
+//! 監看用 ReadDirectoryChangesW：背景執行緒阻塞在核心裡等通知，沒有變更時完全不佔 CPU。
+
+use std::path::{Path, PathBuf};
+
+use ovelo_api::config::parse;
+use ovelo_api::{Table, Theme};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_FILE_NAME,
+    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    OPEN_EXISTING, ReadDirectoryChangesW,
+};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows::core::PCWSTR;
+
+const FILE_NAME: &str = "config.toml";
+
+/// 第一次啟動時寫出的預設設定檔。每個選項都附說明，讓使用者打開就知道能改什麼。
+const DEFAULT_CONFIG: &str = r##"# Ovelo 設定檔
+# 存檔後會自動套用，不需要重新啟動。寫錯時 Ovelo 會沿用上一次正確的設定，並在面板下方顯示哪一行有問題。
+
+[general]
+# 滑鼠停在膠囊上多久才展開（毫秒）。太短容易誤觸，太長會覺得遲鈍。
+hover_delay_ms = 120
+# 滑鼠離開多久才收合（毫秒）。
+leave_delay_ms = 220
+
+[appearance]
+# 顏色格式："#RRGGBB" 或 "#RGB"，一定要加雙引號。
+accent = "#34D399"      # 強調色（狀態燈、重點數字）
+background = "#0E0E12"  # 膠囊與面板底色
+surface = "#1C1C22"     # 卡片、按鈕底色
+text = "#F4F4F6"        # 主要文字
+text_dim = "#9A9AA6"    # 次要文字
+
+[modules]
+# 展開面板要顯示哪些模組，依順序由左到右排列。
+# 目前可用：clock
+enabled = ["clock"]
+
+[module.clock]
+hour12 = false      # true：12 小時制（下午 3:05）；false：24 小時制（15:05）
+show_date = true    # 是否顯示日期與星期
+"##;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Config {
+    pub hover_delay_ms: u32,
+    pub leave_delay_ms: u32,
+    pub theme: Theme,
+    pub enabled: Vec<String>,
+    /// `[module]` 區段，底下是各模組的 `[module.<id>]`。
+    pub modules: Table,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            hover_delay_ms: 120,
+            leave_delay_ms: 220,
+            theme: Theme::default(),
+            enabled: vec!["clock".to_owned()],
+            modules: Table::new("module"),
+        }
+    }
+}
+
+impl Config {
+    pub fn module_table(&self, id: &str) -> Table {
+        self.modules.table(id).cloned().unwrap_or_else(|| Table::new(&format!("module.{id}")))
+    }
+}
+
+pub fn dir() -> PathBuf {
+    let base = std::env::var_os("APPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
+    base.join("Ovelo")
+}
+
+pub fn path() -> PathBuf {
+    dir().join(FILE_NAME)
+}
+
+/// 設定檔不存在時寫出預設檔。失敗（例如沒有寫入權限）不影響執行，只是使用預設值。
+pub fn ensure_exists() {
+    let p = path();
+    if !p.exists() {
+        let _ = std::fs::create_dir_all(dir());
+        let _ = std::fs::write(&p, DEFAULT_CONFIG);
+    }
+}
+
+/// 讀取並驗證設定檔。
+/// - 語法錯誤：回傳 `Err`，呼叫端應沿用舊設定。
+/// - 個別欄位錯誤：該欄位用預設值，錯誤訊息放在回傳的 Vec 裡。
+pub fn load(path: &Path) -> Result<(Config, Vec<String>), String> {
+    let src = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Config::default(), Vec::new())),
+        Err(e) => return Err(format!("讀不到設定檔：{e}")),
+    };
+    let root = parse(&src).map_err(|e| format!("設定檔{e}"))?;
+    Ok(from_table(&root))
+}
+
+fn from_table(root: &Table) -> (Config, Vec<String>) {
+    let mut cfg = Config::default();
+    let mut errors = Vec::new();
+    let empty = Table::new("");
+
+    let general = root.table("general").unwrap_or(&empty);
+    let delay = |key: &str, slot: &mut u32, errors: &mut Vec<String>| match general.int(key) {
+        Ok(None) => {}
+        Ok(Some(v)) if (0..=2000).contains(&v) => *slot = v as u32,
+        Ok(Some(v)) => errors.push(format!("[general] {key} = {v} 超出範圍，請填 0 到 2000")),
+        Err(e) => errors.push(e),
+    };
+    delay("hover_delay_ms", &mut cfg.hover_delay_ms, &mut errors);
+    delay("leave_delay_ms", &mut cfg.leave_delay_ms, &mut errors);
+
+    let appearance = root.table("appearance").unwrap_or(&empty);
+    let t = &mut cfg.theme;
+    for (key, slot) in [
+        ("accent", &mut t.accent),
+        ("background", &mut t.background),
+        ("surface", &mut t.surface),
+        ("text", &mut t.text),
+        ("text_dim", &mut t.text_dim),
+        ("danger", &mut t.danger),
+    ] {
+        match appearance.str(key) {
+            Ok(None) => {}
+            Ok(Some(s)) => match parse_color(s) {
+                Some(c) => *slot = c,
+                None => errors.push(format!("[appearance] {key} = \"{s}\" 不是合法的顏色，請用 \"#RRGGBB\"")),
+            },
+            Err(e) => errors.push(e),
+        }
+    }
+
+    if let Some(modules) = root.table("modules") {
+        match modules.str_array("enabled") {
+            Ok(Some(list)) => cfg.enabled = list.into_iter().map(str::to_owned).collect(),
+            Ok(None) => {}
+            Err(e) => errors.push(e),
+        }
+    }
+    if let Some(m) = root.table("module") {
+        cfg.modules = m.clone();
+    }
+    (cfg, errors)
+}
+
+/// "#RRGGBB"、"#RGB"（# 可省略）→ 0xRRGGBB
+pub fn parse_color(s: &str) -> Option<u32> {
+    let hex = s.trim().trim_start_matches('#');
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    match hex.len() {
+        6 => u32::from_str_radix(hex, 16).ok(),
+        3 => {
+            let v = u32::from_str_radix(hex, 16).ok()?;
+            let (r, g, b) = ((v >> 8) & 0xF, (v >> 4) & 0xF, v & 0xF);
+            Some((r * 0x11) << 16 | (g * 0x11) << 8 | (b * 0x11))
+        }
+        _ => None,
+    }
+}
+
+/// 開一條背景執行緒監看設定檔所在資料夾；`config.toml` 有變動時送 `msg` 給視窗。
+/// 編輯器存檔時常會連續觸發好幾次，去抖動交給主執行緒處理。
+pub fn watch(hwnd: HWND, msg: u32) {
+    use std::os::windows::ffi::OsStrExt;
+    let hwnd_raw = hwnd.0 as isize;
+    let dir: Vec<u16> = dir().as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    // 這條執行緒只等核心通知，給很小的堆疊，省記憶體。
+    let _ = std::thread::Builder::new().name("config-watch".into()).stack_size(64 * 1024).spawn(move || unsafe {
+        let Ok(handle) = CreateFileW(
+            PCWSTR(dir.as_ptr()),
+            FILE_LIST_DIRECTORY.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            None,
+        ) else {
+            return;
+        };
+        let target: Vec<u16> = FILE_NAME.encode_utf16().collect();
+        // FILE_NOTIFY_INFORMATION 需要 4 位元組對齊，用 u32 陣列當緩衝區
+        let mut buf = [0u32; 1024];
+        loop {
+            let mut returned = 0u32;
+            let ok = ReadDirectoryChangesW(
+                handle,
+                buf.as_mut_ptr().cast(),
+                std::mem::size_of_val(&buf) as u32,
+                false,
+                FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_FILE_NAME,
+                Some(&mut returned),
+                None,
+                None,
+            );
+            if ok.is_err() {
+                return;
+            }
+            if returned == 0 || notifies_about(&buf, &target) {
+                // returned == 0：緩衝區溢位，不知道改了什麼，保守起見當作有變動
+                let _ = PostMessageW(Some(HWND(hwnd_raw as _)), msg, WPARAM(0), LPARAM(0));
+            }
+        }
+    });
+}
+
+/// 檢查通知裡有沒有指定的檔名（不分大小寫）。
+unsafe fn notifies_about(buf: &[u32], name: &[u16]) -> bool {
+    let base = buf.as_ptr().cast::<u8>();
+    let mut offset = 0usize;
+    loop {
+        let info = unsafe { &*base.add(offset).cast::<FILE_NOTIFY_INFORMATION>() };
+        let len = info.FileNameLength as usize / 2;
+        let file = unsafe { std::slice::from_raw_parts(info.FileName.as_ptr(), len) };
+        if file.len() == name.len() && file.iter().zip(name).all(|(a, b)| lower(*a) == lower(*b)) {
+            return true;
+        }
+        if info.NextEntryOffset == 0 {
+            return false;
+        }
+        offset += info.NextEntryOffset as usize;
+    }
+}
+
+fn lower(c: u16) -> u16 {
+    if (u16::from(b'A')..=u16::from(b'Z')).contains(&c) { c + 32 } else { c }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_file_matches_default_struct() {
+        let (cfg, errors) = from_table(&parse(DEFAULT_CONFIG).unwrap());
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(cfg.hover_delay_ms, Config::default().hover_delay_ms);
+        assert_eq!(cfg.leave_delay_ms, Config::default().leave_delay_ms);
+        assert_eq!(cfg.theme, Theme::default());
+        assert_eq!(cfg.enabled, Config::default().enabled);
+        assert_eq!(cfg.module_table("clock").bool("hour12"), Ok(Some(false)));
+    }
+
+    #[test]
+    fn colors() {
+        assert_eq!(parse_color("#34D399"), Some(0x34D399));
+        assert_eq!(parse_color("34d399"), Some(0x34D399));
+        assert_eq!(parse_color("#fff"), Some(0xFFFFFF));
+        assert_eq!(parse_color("#f0a"), Some(0xFF00AA));
+        assert_eq!(parse_color("#12345"), None);
+        assert_eq!(parse_color("red"), None);
+    }
+
+    #[test]
+    fn bad_fields_fall_back_to_defaults() {
+        let src = "[general]\nhover_delay_ms = 99999\nleave_delay_ms = \"fast\"\n[appearance]\naccent = \"green\"\n";
+        let (cfg, errors) = from_table(&parse(src).unwrap());
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        assert_eq!(cfg.hover_delay_ms, 120);
+        assert_eq!(cfg.theme.accent, Theme::default().accent);
+    }
+
+    #[test]
+    fn module_table_missing_is_empty_with_path() {
+        let cfg = Config::default();
+        let t = cfg.module_table("media");
+        assert!(t.is_empty());
+        assert_eq!(t.path(), "module.media");
+    }
+}

@@ -1,0 +1,93 @@
+//! Ovelo 模組介面。
+//!
+//! 每個功能（時鐘、音樂、Claude 用量…）都是一個實作 [`Module`] 的 crate，只依賴本 crate。
+//! 核心負責視窗、動畫、排版、計時器與設定檔；模組只管「收到事件 → 更新狀態 → 要求重繪 → 畫出來」。
+//!
+//! 效能規則（違反會被核心擋下或在 code review 退回）：
+//! - **不准輪詢。** 需要週期更新時用 [`Context::set_timer`]，核心會在面板收起時自動停掉所有計時器。
+//! - **面板收起時不會呼叫 [`Module::draw`]。** 要求重繪會被記下來，等面板展開時才畫。
+//! - **`draw` 裡不准配置記憶體。** 字串用預先配置好的 `String` 重複寫入，[`Canvas`] 內部也重用緩衝區。
+//! - **背景工作開自己的執行緒**，做完用 [`Waker::wake`] 通知，在 [`Event::Wake`] 裡取結果。
+
+mod canvas;
+pub mod config;
+
+pub use canvas::{Align, Canvas, Color, Rect, Resources, Size, TextStyle, Theme};
+pub use config::{Table, Value};
+
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+/// 每個模組最多可用的計時器數量（id 0 ~ 15）。
+pub const MAX_TIMERS: u8 = 16;
+
+/// 核心送給模組的事件。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Event {
+    /// 面板展開、模組變成可見。適合在這裡更新資料並啟動計時器。
+    Shown,
+    /// 面板收起。核心已經停掉這個模組的所有計時器。
+    Hidden,
+    /// 用 [`Context::set_timer`] 設定的計時器到期（一次性）。
+    Timer(u8),
+    /// 背景執行緒呼叫了 [`Waker::wake`]。
+    Wake,
+    /// 在模組範圍內點擊左鍵。座標為模組內的 DIP。
+    Click { x: f32, y: f32 },
+}
+
+/// 模組透過它向核心提出要求。
+pub trait Context {
+    /// 下次可見時重畫這個模組。可見時會在本次事件處理完後立刻重畫。
+    fn request_redraw(&mut self);
+    /// 設定一次性計時器，`ms` 毫秒後收到 [`Event::Timer`]。同 id 重設會取代舊的。
+    /// 面板收起時無效（核心會忽略並回傳 false），符合「只在畫面看得到時才計時」的規則。
+    fn set_timer(&mut self, id: u8, ms: u32) -> bool;
+    fn kill_timer(&mut self, id: u8);
+    /// 給背景執行緒用的喚醒器。
+    fn waker(&self) -> Waker;
+}
+
+/// 功能模組。
+pub trait Module {
+    /// 唯一識別名稱，也是設定檔區段名：`[module.<id>]`。只能用小寫英文、數字和 `-`。
+    fn id(&self) -> &'static str;
+
+    /// 在展開面板中佔的大小（DIP）。核心在排版時讀取；改變時要呼叫 `request_redraw`，
+    /// 核心目前只在設定檔重載時重新排版。
+    fn size(&self) -> Size;
+
+    /// 套用設定。啟動時和設定檔重載時呼叫；`table` 是 `[module.<id>]` 區段（不存在時為空表）。
+    /// 回傳錯誤訊息時，核心會顯示在面板上，模組應保留原本的設定。
+    fn configure(&mut self, _table: &Table) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn event(&mut self, event: Event, cx: &mut dyn Context);
+
+    /// 畫出模組內容。Canvas 已經填好背景色，座標原點是模組左上角（DIP）。
+    fn draw(&mut self, canvas: &mut Canvas);
+}
+
+/// 讓背景執行緒喚醒模組。可以複製、跨執行緒傳遞。
+#[derive(Clone, Copy, Debug)]
+pub struct Waker {
+    hwnd: isize,
+    msg: u32,
+    slot: usize,
+}
+
+impl Waker {
+    /// 由核心建立，模組不需要呼叫。
+    #[doc(hidden)]
+    pub fn new(hwnd: HWND, msg: u32, slot: usize) -> Self {
+        Waker { hwnd: hwnd.0 as isize, msg, slot }
+    }
+
+    /// 通知核心在主執行緒送 [`Event::Wake`] 給模組。多次呼叫可能合併成一次事件。
+    pub fn wake(&self) {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(self.hwnd as _)), self.msg, WPARAM(self.slot), LPARAM(0));
+        }
+    }
+}

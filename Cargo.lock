@@ -6,6 +6,23 @@ version = 4
 name = "ovelo"
 version = "0.1.0"
 dependencies = [
+ "ovelo-api",
+ "ovelo-clock",
+ "windows",
+]
+
+[[package]]
+name = "ovelo-api"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
+
+[[package]]
+name = "ovelo-clock"
+version = "0.1.0"
+dependencies = [
+ "ovelo-api",
  "windows",
 ]
 

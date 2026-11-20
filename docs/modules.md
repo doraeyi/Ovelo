@@ -1,0 +1,89 @@
+# 模組開發指南
+
+Ovelo 的每個功能（時鐘、音樂、Claude 用量、RustDesk…）都是一個獨立的 crate，實作 `ovelo_api::Module`。
+這份文件說明怎麼寫一個模組。範例請直接看 [`crates/clock`](../crates/clock/src/lib.rs)，它示範了所有規則。
+
+## 一、建立模組
+
+1. 建立 `crates/<名稱>/`，`Cargo.toml` 參考 `crates/clock/Cargo.toml`：
+   - 依賴 `ovelo-api = { path = "../api" }`
+   - 需要 Windows API 時依賴 `windows = { workspace = true, features = [...] }`，只開實際用到的 features
+   - 加上 `[lints] workspace = true`
+2. 在 `app/Cargo.toml` 加入依賴，在 [`app/src/modules.rs`](../app/src/modules.rs) 的 `AVAILABLE` 與 `create` 各加一行。
+3. 在 [`app/src/config.rs`](../app/src/config.rs) 的預設設定檔（`DEFAULT_CONFIG`）加上 `[module.<id>]` 區段與說明。
+4. **不准依賴其他模組。** 需要共用的東西，回主 session 討論是否放進 `ovelo-api`。
+
+## 二、生命週期
+
+```text
+建立 → configure(設定) → ┬─ Shown ─→ (Timer / Wake / Click …) ─→ Hidden ─┐
+                          └──────────────────── 重複 ────────────────────┘
+設定檔修改時 → configure 再呼叫一次（模組狀態保留，不會重建）
+```
+
+| 事件 | 什麼時候 | 通常要做什麼 |
+|---|---|---|
+| `Shown` | 面板開始展開、模組變成可見 | 更新資料、`request_redraw()`、啟動計時器 |
+| `Hidden` | 面板開始收合 | 核心已停掉你的計時器，通常什麼都不用做 |
+| `Timer(id)` | 你設定的計時器到期（一次性） | 更新、重繪、需要的話再設下一次 |
+| `Wake` | 你的背景執行緒呼叫了 `Waker::wake()` | 從 channel 取結果、重繪 |
+| `Click { x, y }` | 在模組範圍內按左鍵 | 座標是模組內的 DIP |
+
+## 三、效能規則（硬性）
+
+1. **不准輪詢。** 只用 `cx.set_timer`，而且只在真的需要時設。
+   - 面板收起時，`set_timer` 會回傳 `false` 且不生效；核心也會在收起時停掉你所有的計時器。
+   - 計時器要對齊實際需要的時間點，例如時鐘是「下一個整分」，不是每秒。
+2. **面板收起時不會呼叫 `draw`。** `request_redraw` 會被記住，展開時一次畫好。資料在背景更新沒關係，不用擔心浪費繪製。
+3. **`draw` 裡不准配置記憶體。** 不要 `format!`、`to_string()`、`Vec::new()`。字串請存在結構裡，用 `clear()` + `write!` 重複寫入。`Canvas::text` 內部也重用緩衝區。
+4. **不准阻塞主執行緒。** 網路、檔案、WinRT 的非同步呼叫一律放背景執行緒：
+   ```rust
+   let waker = cx.waker();             // 在 event 裡取得
+   let (tx, rx) = std::sync::mpsc::channel();
+   std::thread::Builder::new()
+       .stack_size(64 * 1024)          // 給小堆疊，省記憶體
+       .spawn(move || { /* 做事 */ let _ = tx.send(結果); waker.wake(); });
+   // 之後在 Event::Wake 裡用 rx.try_recv() 取結果
+   ```
+   背景執行緒也要是事件驅動（等系統通知、等 I/O），不准在裡面 `sleep` 迴圈輪詢。
+5. **不准引入 GUI 框架、async runtime、圖片解碼 crate**（見 CLAUDE.md 第 5 節）。
+
+## 四、繪圖
+
+`draw` 拿到的 `Canvas` 已經填好背景色，原點是模組左上角，單位 DIP（核心處理 DPI 縮放）。
+
+```rust
+fn draw(&mut self, c: &mut Canvas) {
+    let Size { w, h } = c.size();
+    c.fill(Rect::new(0.0, 0.0, w, h), Color::Surface, 14.0);              // 卡片底
+    c.text(&self.title, Rect::new(12.0, 8.0, w - 24.0, 20.0),
+           TextStyle::Label, Color::Text, Align::Leading);              // 一行文字，超出會以「…」結尾
+}
+```
+
+- **顏色只用語意色**（`Color::Text`、`Accent`、`Surface`…），不要寫死 RGB，使用者換主題時才會跟著變。
+- **文字樣式只用 `TextStyle`**：`Display`（40）、`Title`（16 粗）、`Body`（13）、`Label`（13 粗）、`Small`（11.5）、`Icon`（Segoe Fluent Icons）。
+- 卡片圓角建議 14，按鈕 8；間距用 4 的倍數。
+- 需要 Canvas 沒提供的繪圖時，用 `c.d2d()` 直接呼叫 Direct2D，座標要加上 `c.origin()`。
+  需要預先建立的 Direct2D 資源（例如點陣圖）時，回主 session 討論加進 `ovelo-api`。
+
+## 五、大小
+
+`size()` 回傳模組在面板中的大小（DIP）。核心把所有模組排成一列、置中，面板寬度會自動撐開。
+目前只在設定檔重新載入時重新排版；大小要跟著設定變（例如時鐘的 12 小時制要比較寬）是可以的，
+但不要在執行中因為資料改變而改大小。
+
+## 六、設定
+
+`configure(&Table)` 收到的是 `[module.<id>]` 區段（不存在時是空表）。
+
+- 用 `table.bool("key")?`、`int`、`float`、`str`、`str_array` 讀值。型別錯誤時，`?` 會直接回傳一句可以給使用者看的繁體中文錯誤。
+- **先全部驗證、再一次套用。** 有任何錯誤就回傳 `Err`，保留原本的設定，不要只套用一半。
+- 每個選項都要在預設設定檔裡附一行說明。
+
+## 七、測試
+
+- 純邏輯（格式化、解析、狀態轉換）抽成函式寫單元測試，不需要視窗。參考 `crates/clock` 的測試。
+- `configure` 至少測一個正確和一個型別錯誤的情況。
+- 完成後跑 `cargo test --workspace`、`cargo clippy --workspace --all-targets`（零警告），
+  再用 `scripts/measure.ps1` 確認閒置 CPU 仍為 0、記憶體沒有明顯增加，結果記到 `docs/perf-log.md`。

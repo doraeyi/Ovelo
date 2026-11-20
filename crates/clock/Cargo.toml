@@ -1,0 +1,13 @@
+[package]
+name = "ovelo-clock"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ovelo 時鐘模組"
+
+[lints]
+workspace = true
+
+[dependencies]
+ovelo-api = { path = "../api" }
+windows = { workspace = true, features = ["Win32_Foundation", "Win32_System_SystemInformation"] }

@@ -1,0 +1,18 @@
+[package]
+name = "ovelo-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ovelo 模組介面：所有功能模組只依賴這個 crate"
+
+[lints]
+workspace = true
+
+[dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_UI_WindowsAndMessaging",
+] }

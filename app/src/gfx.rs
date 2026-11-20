@@ -1,14 +1,19 @@
-//! 繪製管線：D3D11 → Direct2D → DirectComposition。
+//! 繪製管線：D3D11（WARP）→ Direct2D → DirectComposition。
 //!
-//! 所有裝置資源（brush、text format、動畫物件）都在這裡一次建好、重複使用，
-//! 繪製路徑不配置任何記憶體（CLAUDE.md 第 2 節第 4 點）。
+//! visual 結構：
+//! ```text
+//! root（clip 動畫 = 膠囊形狀）
+//! ├─ 背景 surface：底色、品牌列、錯誤訊息
+//! ├─ 模組 1 visual + surface
+//! └─ 模組 2 visual + surface …
+//! ```
+//! 每個模組有自己的 surface，某個模組要求重繪時只重畫那一塊（CLAUDE.md 第 2 節第 2 點）。
 
+use ovelo_api::{Align, Canvas, Color, Module, Rect, Resources, Size, TextStyle, Theme};
 use windows::Win32::Foundation::{HMODULE, HWND, POINT};
-use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE, D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext,
-    ID2D1Factory1, ID2D1SolidColorBrush,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
@@ -18,77 +23,40 @@ use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice2, IDCompositionAnimation, IDCompositionDesktopDevice, IDCompositionRectangleClip,
     IDCompositionSurface, IDCompositionTarget, IDCompositionVisual2,
 };
-use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
-    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
-};
+use windows::Win32::Graphics::DirectWrite::{DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory, IDWriteFactory};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM};
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::core::{Interface, Result, w};
+use windows::core::{Interface, Result};
 
 use crate::layout::Layout;
 use crate::trace;
-
-const fn rgb(r: u8, g: u8, b: u8) -> D2D1_COLOR_F {
-    D2D1_COLOR_F { r: r as f32 / 255.0, g: g as f32 / 255.0, b: b as f32 / 255.0, a: 1.0 }
-}
-
-const PANEL: D2D1_COLOR_F = rgb(0x0E, 0x0E, 0x12);
-const TEXT: D2D1_COLOR_F = rgb(0xF4, 0xF4, 0xF6);
-const TEXT_DIM: D2D1_COLOR_F = rgb(0x9A, 0x9A, 0xA6);
-const ACCENT: D2D1_COLOR_F = rgb(0x34, 0xD3, 0x99);
-
-/// 文字內容在啟動時編碼成 UTF-16 一次，之後重繪不再配置。
-struct Strings {
-    brand: Vec<u16>,
-    title: Vec<u16>,
-    subtitle: Vec<u16>,
-    hint: Vec<u16>,
-}
-
-impl Strings {
-    fn new() -> Self {
-        let enc = |s: &str| s.encode_utf16().collect();
-        Strings {
-            brand: enc("Ovelo"),
-            title: enc("第 1 階段原型"),
-            subtitle: enc("事件驅動・GPU 合成動畫・零輪詢"),
-            hint: enc("滑鼠移開即收合・按右鍵結束"),
-        }
-    }
-}
-
-/// 隨 DPI 改變的文字樣式。
-struct TextFormats {
-    brand: IDWriteTextFormat,
-    title: IDWriteTextFormat,
-    body: IDWriteTextFormat,
-    small: IDWriteTextFormat,
-}
 
 pub struct Gfx {
     // 保留 D3D 與 D2D 裝置的參考：DirectComposition surface 依賴它們存活。
     _d3d: ID3D11Device,
     _d2d: ID2D1Device,
-    dwrite: IDWriteFactory,
+    /// 只用來建立 brush 等裝置資源。
+    dc: ID2D1DeviceContext,
+    pub res: Resources,
     pub dcomp: IDCompositionDesktopDevice,
     _target: IDCompositionTarget,
-    pub visual: IDCompositionVisual2,
+    root: IDCompositionVisual2,
     pub clip: IDCompositionRectangleClip,
     /// 四條動畫：左緣、右緣、下緣、圓角。建立一次，每次動畫 Reset 後重用。
     pub anim_left: IDCompositionAnimation,
     pub anim_right: IDCompositionAnimation,
     pub anim_bottom: IDCompositionAnimation,
     pub anim_radius: IDCompositionAnimation,
+    background: Option<IDCompositionSurface>,
+    /// 文字轉 UTF-16 用的共用緩衝區，長到夠大之後就不再配置。
+    scratch: Vec<u16>,
+}
+
+/// 一個模組在畫面上的位置與 surface。
+pub struct SlotVisual {
+    visual: IDCompositionVisual2,
     surface: Option<IDCompositionSurface>,
-    brush_panel: ID2D1SolidColorBrush,
-    brush_text: ID2D1SolidColorBrush,
-    brush_dim: ID2D1SolidColorBrush,
-    brush_accent: ID2D1SolidColorBrush,
-    formats: Option<TextFormats>,
-    strings: Strings,
+    size: Size,
 }
 
 fn create_d3d_device(driver: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
@@ -110,10 +78,11 @@ fn create_d3d_device(driver: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
 }
 
 impl Gfx {
-    pub fn new(hwnd: HWND) -> Result<Self> {
+    pub fn new(hwnd: HWND, theme: &Theme) -> Result<Self> {
         unsafe {
-            // 預設用 WARP（CPU 繪製）：我們的內容很少變動，動畫由 DWM 自己的 GPU 執行，
+            // 預設用 WARP（CPU 繪製）：內容很少變動，動畫由 DWM 自己的 GPU 執行，
             // 不需要載入顯示卡驅動。OVELO_RENDERER=hardware 可強制改用 GPU（效能比較用）。
+            // 理由與實測數據見 docs/decisions.md。
             let hardware = std::env::var_os("OVELO_RENDERER").is_some_and(|v| v == "hardware");
             let d3d = if hardware {
                 create_d3d_device(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| create_d3d_device(D3D_DRIVER_TYPE_WARP))?
@@ -124,131 +93,129 @@ impl Gfx {
             let dxgi: IDXGIDevice = d3d.cast()?;
             let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let d2d = factory.CreateDevice(&dxgi)?;
+            let dc = d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             trace::mark("建立 Direct2D 裝置");
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            trace::mark("建立 DirectWrite factory");
+            let res = Resources::new(&dc, &dwrite, theme)?;
+            trace::mark("建立文字樣式與 brush");
 
             let dcomp: IDCompositionDesktopDevice = DCompositionCreateDevice2(&d2d)?;
             let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
-            let visual = dcomp.CreateVisual()?;
+            let root = dcomp.CreateVisual()?;
             let clip = dcomp.CreateRectangleClip()?;
-            visual.SetClip(&clip)?;
-            target.SetRoot(&visual)?;
-
-            // 用一個獨立的 device context 建立 brush；同一個 D2D 裝置底下的所有 context 都能共用。
-            let dc = d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
-            let brush = |c: D2D1_COLOR_F| dc.CreateSolidColorBrush(&c, None);
-            trace::mark("建立 DirectComposition 與 brush");
+            root.SetClip(&clip)?;
+            target.SetRoot(&root)?;
+            trace::mark("建立 DirectComposition");
 
             Ok(Gfx {
                 anim_left: dcomp.CreateAnimation()?,
                 anim_right: dcomp.CreateAnimation()?,
                 anim_bottom: dcomp.CreateAnimation()?,
                 anim_radius: dcomp.CreateAnimation()?,
-                brush_panel: brush(PANEL)?,
-                brush_text: brush(TEXT)?,
-                brush_dim: brush(TEXT_DIM)?,
-                brush_accent: brush(ACCENT)?,
                 _d3d: d3d,
                 _d2d: d2d,
-                dwrite,
+                dc,
+                res,
                 dcomp,
                 _target: target,
-                visual,
+                root,
                 clip,
-                surface: None,
-                formats: None,
-                strings: Strings::new(),
+                background: None,
+                scratch: Vec::with_capacity(128),
             })
         }
     }
 
-    fn text_format(&self, size: f32, weight: DWRITE_FONT_WEIGHT, align: DWRITE_TEXT_ALIGNMENT) -> Result<IDWriteTextFormat> {
+    pub fn set_theme(&mut self, theme: &Theme) -> Result<()> {
+        self.res.set_theme(&self.dc, theme)
+    }
+
+    pub fn commit(&self) -> Result<()> {
+        unsafe { self.dcomp.Commit() }
+    }
+
+    /// 為模組建立一個子 visual（疊在背景上面）。
+    pub fn add_slot(&self) -> Result<SlotVisual> {
         unsafe {
-            let f = self.dwrite.CreateTextFormat(
-                w!("Segoe UI Variable Text"),
-                None,
-                weight,
-                DWRITE_FONT_STYLE_NORMAL,
-                DWRITE_FONT_STRETCH_NORMAL,
-                size,
-                w!("zh-TW"),
-            )?;
-            f.SetTextAlignment(align)?;
-            f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            Ok(f)
+            let visual = self.dcomp.CreateVisual()?;
+            self.root.AddVisual(&visual, true, None)?;
+            Ok(SlotVisual { visual, surface: None, size: Size::default() })
         }
     }
 
-    /// DPI 或螢幕改變時呼叫：重建 surface 與文字樣式，並畫一次靜態內容。
-    /// 內容是靜態的，平常完全不重繪；展開收合只靠 clip 動畫。
-    pub fn rebuild(&mut self, l: &Layout) -> Result<()> {
-        let s = l.scale;
-        self.formats = Some(TextFormats {
-            brand: self.text_format(13.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER)?,
-            title: self.text_format(20.0 * s, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING)?,
-            body: self.text_format(13.0 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?,
-            small: self.text_format(12.0 * s, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING)?,
-        });
-        trace::mark("建立文字樣式");
+    pub fn remove_slot(&self, slot: &SlotVisual) {
+        unsafe {
+            let _ = self.root.RemoveVisual(&slot.visual);
+        }
+    }
+
+    /// 依新版面重建模組的 surface 與位置。內容要另外呼叫 `draw_slot`。
+    pub fn place_slot(&self, slot: &mut SlotVisual, l: &Layout, rect: Rect) -> Result<()> {
+        let (x, y, w, h) = l.to_px(rect);
+        unsafe {
+            let surface = self.dcomp.CreateSurface(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED)?;
+            slot.visual.SetContent(&surface)?;
+            slot.visual.SetOffsetX2(x)?;
+            slot.visual.SetOffsetY2(y)?;
+            slot.surface = Some(surface);
+        }
+        // 用實際像素大小換回 DIP：surface 因無條件進位可能比 rect 大不到 1 DIP，
+        // 若只填 rect 大小，邊緣會留下一條未初始化的像素。
+        slot.size = Size { w: w as f32 / l.scale, h: h as f32 / l.scale };
+        Ok(())
+    }
+
+    /// 呼叫模組的 draw。Canvas 已填好背景色。
+    pub fn draw_slot(&mut self, slot: &SlotVisual, l: &Layout, module: &mut dyn Module) -> Result<()> {
+        let Some(surface) = &slot.surface else { return Ok(()) };
+        let size = slot.size;
+        self.with_canvas(surface, l, size, |canvas| {
+            canvas.fill(Rect::new(0.0, 0.0, size.w, size.h), Color::Background, 0.0);
+            module.draw(canvas);
+        })
+    }
+
+    /// 根 visual 的背景：底色、品牌列、空狀態提示、錯誤訊息。只在排版或設定改變時重畫。
+    pub fn draw_background(&mut self, l: &Layout, empty: bool, error: Option<&str>) -> Result<()> {
         unsafe {
             let surface =
                 self.dcomp.CreateSurface(l.surf_w, l.surf_h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED)?;
-            self.visual.SetContent(&surface)?;
-            self.visual.SetOffsetY2(l.top_gap)?;
-            self.surface = Some(surface);
+            self.root.SetContent(&surface)?;
+            self.root.SetOffsetY2(l.top_gap)?;
+            self.background = Some(surface);
         }
-        trace::mark("建立 surface");
-        self.draw(l)?;
-        trace::mark("繪製內容（含文字排版）");
-        Ok(())
+        let surface = self.background.clone().expect("剛建立");
+        let size = Size { w: l.surf_w as f32 / l.scale, h: l.surf_h as f32 / l.scale };
+        let cap = l.collapsed_dip();
+        let (content, footer) = (l.content, l.footer);
+        self.with_canvas(&surface, l, size, |c| {
+            // 整塊填滿底色（包含回彈用的邊距），形狀交給 clip 決定。
+            c.fill(Rect::new(0.0, 0.0, size.w, size.h), Color::Background, 0.0);
+            // 收合時看得到的部分：綠點 + 品牌名，置中在膠囊裡。
+            let dot = 7.0;
+            c.fill(Rect::new(cap.x + 16.0, (cap.h - dot) / 2.0, dot, dot), Color::Accent, dot / 2.0);
+            c.text("Ovelo", cap, TextStyle::Label, Color::Text, Align::Center);
+            if empty {
+                c.text("沒有啟用任何模組：在設定檔的 [modules] enabled 加入模組", content, TextStyle::Small, Color::TextDim, Align::Center);
+            }
+            if let (Some(f), Some(msg)) = (footer, error) {
+                c.text(msg, f, TextStyle::Small, Color::Danger, Align::Leading);
+            }
+        })
     }
 
-    fn draw(&self, l: &Layout) -> Result<()> {
-        let (Some(surface), Some(fmt)) = (&self.surface, &self.formats) else {
-            return Ok(());
-        };
-        let s = l.scale;
-        let st = &self.strings;
+    fn with_canvas(&mut self, surface: &IDCompositionSurface, l: &Layout, size: Size, f: impl FnOnce(&mut Canvas)) -> Result<()> {
         unsafe {
             let mut offset = POINT::default();
             let dc: ID2D1DeviceContext = surface.BeginDraw(None, &mut offset)?;
+            // 設定 DPI 後，Direct2D 的單位就是 DIP；BeginDraw 給的 offset 是像素，要換算。
+            let dpi = l.dpi as f32;
+            dc.SetDpi(dpi, dpi);
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            // BeginDraw 給的是共用圖集裡的一塊，要自己加上 offset；不能用 Clear（會清到整張圖集）。
-            let (ox, oy) = (offset.x as f32, offset.y as f32);
-            let rect = |x0: f32, y0: f32, x1: f32, y1: f32| D2D_RECT_F {
-                left: ox + x0,
-                top: oy + y0,
-                right: ox + x1,
-                bottom: oy + y1,
-            };
-
-            // 整塊填滿面板底色（包含回彈用的邊距），形狀交給 clip 決定。
-            dc.FillRectangle(&rect(0.0, 0.0, l.surf_w as f32, l.surf_h as f32), &self.brush_panel);
-
-            // 收合時看得到的部分：綠點 + 品牌名，置中在膠囊裡。
-            let c = &l.collapsed;
-            let dot = 7.0 * s;
-            let dot_x = c.left + 16.0 * s;
-            let dot_y = (c.bottom - dot) / 2.0;
-            dc.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT { rect: rect(dot_x, dot_y, dot_x + dot, dot_y + dot), radiusX: dot / 2.0, radiusY: dot / 2.0 },
-                &self.brush_accent,
-            );
-            let text_flags = D2D1_DRAW_TEXT_OPTIONS_NONE;
-            let mode = DWRITE_MEASURING_MODE_NATURAL;
-            dc.DrawText(&st.brand, &fmt.brand, &rect(c.left, 0.0, c.right, c.bottom), &self.brush_text, text_flags, mode);
-
-            // 展開後才看得到的部分。
-            let e = &l.expanded;
-            let x0 = e.left + 24.0 * s;
-            let x1 = e.right - 24.0 * s;
-            dc.DrawText(&st.title, &fmt.title, &rect(x0, 52.0 * s, x1, 84.0 * s), &self.brush_text, text_flags, mode);
-            dc.DrawText(&st.subtitle, &fmt.body, &rect(x0, 86.0 * s, x1, 108.0 * s), &self.brush_dim, text_flags, mode);
-            dc.DrawText(&st.hint, &fmt.small, &rect(x0, e.bottom - 40.0 * s, x1, e.bottom - 16.0 * s), &self.brush_dim, text_flags, mode);
-
-            surface.EndDraw()?;
+            let mut canvas =
+                Canvas::new(&dc, &self.res, offset.x as f32 / l.scale, offset.y as f32 / l.scale, size, &mut self.scratch);
+            f(&mut canvas);
+            surface.EndDraw()
         }
-        Ok(())
     }
 }

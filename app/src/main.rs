@@ -1,13 +1,16 @@
 // 不開主控台視窗
 #![windows_subsystem = "windows"]
 
+mod config;
 mod gfx;
 mod layout;
+mod modules;
 mod spring;
 mod trace;
 
 use std::time::Instant;
 
+use ovelo_api::{Context, Event, MAX_TIMERS, Module, Waker};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateRectRgnIndirect, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, SetWindowRgn,
@@ -21,24 +24,33 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, Tr
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, Result, w};
 
-use gfx::Gfx;
+use config::Config;
+use gfx::{Gfx, SlotVisual};
 use layout::{Layout, Shape};
 use spring::{Spring, Track};
 
 // ── 互動參數 ─────────────────────────────────────────────
-/// 滑鼠停留多久才展開。避免滑鼠只是經過（例如要點瀏覽器分頁）就誤觸。
-const HOVER_DELAY_MS: u32 = 120;
-/// 滑鼠離開多久才收合。允許短暫滑出邊界。
-const LEAVE_DELAY_MS: u32 = 220;
 /// 展開時高度比寬度晚開始；收合時寬度比高度晚開始（CLAUDE.md 第 7 節）。
 const OPEN_HEIGHT_LAG: f32 = 0.05;
 const CLOSE_WIDTH_LAG: f32 = 0.04;
+/// 設定檔變更後等多久才重新載入。編輯器存檔時常連續觸發好幾次，等它寫完。
+const CONFIG_DEBOUNCE_MS: u32 = 120;
 
+// ── 計時器 id ────────────────────────────────────────────
 const TIMER_EXPAND: usize = 1;
 const TIMER_COLLAPSE: usize = 2;
 const TIMER_REGION: usize = 3;
+const TIMER_CONFIG: usize = 4;
+/// 模組計時器：BASE + 模組代號 × 16 + 模組自訂 id。
+const TIMER_MODULE_BASE: usize = 0x1000;
+
+// ── 自訂訊息 ─────────────────────────────────────────────
 /// DPI 或螢幕改變時用 PostMessage 延後處理，避免在 SetWindowPos 期間重入。
 const WM_APP_RELAYOUT: u32 = WM_APP + 1;
+/// 模組的背景執行緒呼叫 Waker::wake。wParam 為模組代號。
+const WM_APP_WAKE: u32 = WM_APP + 2;
+/// 設定檔有變動。
+const WM_APP_CONFIG: u32 = WM_APP + 3;
 /// windows crate 把它放在 UI_Controls 模組；為了一個常數開啟整個 feature 不划算，直接定義。
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -48,11 +60,71 @@ enum Target {
     Expanded,
 }
 
+/// 一個執行中的模組。
+struct Slot {
+    /// 模組代號：建立時遞增配發，終生不變。計時器 id 與 Waker 用它來找模組，
+    /// 這樣設定檔重新排序模組時，進行中的計時器與背景執行緒不會送錯對象。
+    token: usize,
+    module: Box<dyn Module>,
+    visual: SlotVisual,
+    dirty: bool,
+    /// 目前有設定的計時器（第 n 位代表 id n）。
+    timers: u16,
+}
+
+fn module_timer_id(token: usize, id: u8) -> usize {
+    TIMER_MODULE_BASE + token * MAX_TIMERS as usize + id as usize
+}
+
+/// 核心提供給模組的 Context。
+struct ModuleCx<'a> {
+    hwnd: HWND,
+    token: usize,
+    visible: bool,
+    dirty: &'a mut bool,
+    timers: &'a mut u16,
+}
+
+impl Context for ModuleCx<'_> {
+    fn request_redraw(&mut self) {
+        *self.dirty = true;
+    }
+
+    fn set_timer(&mut self, id: u8, ms: u32) -> bool {
+        if !self.visible || id >= MAX_TIMERS {
+            return false;
+        }
+        unsafe { SetTimer(Some(self.hwnd), module_timer_id(self.token, id), ms.max(1), None) };
+        *self.timers |= 1 << id;
+        true
+    }
+
+    fn kill_timer(&mut self, id: u8) {
+        if id < MAX_TIMERS && *self.timers & (1 << id) != 0 {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), module_timer_id(self.token, id));
+            }
+            *self.timers &= !(1 << id);
+        }
+    }
+
+    fn waker(&self) -> Waker {
+        Waker::new(self.hwnd, WM_APP_WAKE, self.token)
+    }
+}
+
 struct App {
     hwnd: HWND,
     gfx: Gfx,
     layout: Layout,
+    config: Config,
+    /// 顯示在面板下方的設定檔錯誤。
+    error: Option<String>,
+    slots: Vec<Slot>,
+    next_token: usize,
     target: Target,
+    /// 模組是否看得到。展開動畫開始前設為 true，收合動畫開始後設為 false。
+    visible: bool,
     spring_open: Spring,
     spring_close: Spring,
     /// 四條軌道依序為：左緣、右緣、下緣、圓角。
@@ -63,23 +135,111 @@ struct App {
 }
 
 impl App {
-    fn new(hwnd: HWND) -> Result<Self> {
+    fn new(hwnd: HWND, config: Config, errors: Vec<String>) -> Result<Self> {
         let spring_close = Spring::new(0.35, 1.0);
-        Ok(App {
+        let gfx = Gfx::new(hwnd, &config.theme)?;
+        let mut app = App {
             hwnd,
-            gfx: Gfx::new(hwnd)?,
-            layout: Layout::compute(RECT::default(), 96),
+            gfx,
+            layout: Layout::compute(RECT::default(), 96, &[], false),
+            config: Config::default(),
+            error: None,
+            slots: Vec::new(),
+            next_token: 0,
             target: Target::Collapsed,
+            visible: false,
             spring_open: Spring::new(0.45, 0.75),
             spring_close,
             tracks: [Track::still(0.0, spring_close); 4],
             anim_start: Instant::now(),
             tracking_mouse: false,
             expand_pending: false,
-        })
+        };
+        app.apply_config(config, errors, false)?;
+        trace::mark("建立模組");
+        Ok(app)
     }
 
-    /// 依主螢幕的位置與 DPI 重新排版。只在啟動、DPI 改變、螢幕設定改變時執行。
+    // ── 設定 ──────────────────────────────────────────────
+
+    /// 套用新設定：主題、模組清單與各模組設定。`relayout` 為 false 時由呼叫端自行排版（啟動時）。
+    fn apply_config(&mut self, cfg: Config, mut errors: Vec<String>, relayout: bool) -> Result<()> {
+        if cfg.theme != self.config.theme {
+            self.gfx.set_theme(&cfg.theme)?;
+        }
+
+        // 依新清單重建模組：已存在的沿用（保留狀態），新的建立，移除的停掉計時器
+        let mut old: Vec<Option<Slot>> = std::mem::take(&mut self.slots).into_iter().map(Some).collect();
+        let mut fresh = Vec::new();
+        for id in &cfg.enabled {
+            if self.slots.iter().any(|s| s.module.id() == id) {
+                errors.push(format!("[modules] enabled 裡的「{id}」重複了"));
+                continue;
+            }
+            if let Some(slot) = old.iter_mut().find(|s| s.as_ref().is_some_and(|s| s.module.id() == id)) {
+                self.slots.push(slot.take().expect("剛確認過"));
+            } else if let Some(module) = modules::create(id) {
+                let token = self.next_token;
+                self.next_token += 1;
+                self.slots.push(Slot { token, module, visual: self.gfx.add_slot()?, dirty: true, timers: 0 });
+                fresh.push(token);
+            } else {
+                errors.push(format!("找不到模組「{id}」，目前可用：{}", modules::AVAILABLE.join("、")));
+            }
+        }
+        for slot in old.into_iter().flatten() {
+            self.kill_module_timers(&slot);
+            self.gfx.remove_slot(&slot.visual);
+        }
+        for slot in &mut self.slots {
+            if let Err(e) = slot.module.configure(&cfg.module_table(slot.module.id())) {
+                errors.push(e);
+            }
+        }
+
+        self.error = match errors.len() {
+            0 => None,
+            1 => Some(errors.swap_remove(0)),
+            n => Some(format!("{}（還有 {} 個問題）", errors.swap_remove(0), n - 1)),
+        };
+        self.config = cfg;
+
+        if relayout {
+            self.relayout()?;
+            // 面板開著時新加入的模組要馬上收到 Shown，才會開始更新
+            if self.visible {
+                for token in fresh {
+                    self.dispatch_token(token, Event::Shown);
+                }
+                self.flush()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn reload_config(&mut self) -> Result<()> {
+        match config::load(&config::path()) {
+            Ok((cfg, errors)) => {
+                // 編輯器有時只是碰了一下檔案，內容沒變就不重排
+                if cfg == self.config && errors.is_empty() && self.error.is_none() {
+                    return Ok(());
+                }
+                self.apply_config(cfg, errors, true)
+            }
+            Err(e) => {
+                // 語法錯誤：沿用上一次正確的設定，只顯示錯誤
+                if self.error.as_deref() != Some(e.as_str()) {
+                    self.error = Some(e);
+                    self.relayout()?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    // ── 排版 ──────────────────────────────────────────────
+
+    /// 依主螢幕的位置與 DPI、模組大小重新排版。只在啟動、DPI／螢幕改變、設定改變時執行。
     fn relayout(&mut self) -> Result<()> {
         unsafe {
             let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
@@ -88,19 +248,142 @@ impl App {
             let (mut dpi_x, mut dpi_y) = (96, 96);
             GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)?;
 
-            self.layout = Layout::compute(info.rcMonitor, dpi_x);
+            let sizes: Vec<_> = self.slots.iter().map(|s| s.module.size()).collect();
+            self.layout = Layout::compute(info.rcMonitor, dpi_x, &sizes, self.error.is_some());
             let l = &self.layout;
             SetWindowPos(self.hwnd, Some(HWND_TOPMOST), l.win_x, l.win_y, l.win_w, l.win_h, SWP_NOACTIVATE)?;
-            self.gfx.rebuild(&self.layout)?;
-
-            // 排版後直接停在目前的目標狀態，不播動畫。
-            let shape = self.shape_of(self.target);
-            let spring = self.spring_close;
-            self.tracks = [shape.left, shape.right, shape.bottom, shape.radius].map(|v| Track::still(v, spring));
-            self.apply_static(shape)?;
-            self.set_hit_region(self.target);
-            self.gfx.dcomp.Commit()
         }
+        self.gfx.draw_background(&self.layout, self.slots.is_empty(), self.error.as_deref())?;
+        for (slot, rect) in self.slots.iter_mut().zip(&self.layout.slots) {
+            self.gfx.place_slot(&mut slot.visual, &self.layout, *rect)?;
+            slot.dirty = true;
+        }
+        self.draw_dirty()?;
+
+        // 排版後直接停在目前的目標狀態，不播動畫。
+        let shape = self.shape_of(self.target);
+        let spring = self.spring_close;
+        self.tracks = [shape.left, shape.right, shape.bottom, shape.radius].map(|v| Track::still(v, spring));
+        self.apply_static(shape)?;
+        self.set_hit_region(self.target);
+        self.gfx.commit()
+    }
+
+    // ── 模組 ──────────────────────────────────────────────
+
+    fn dispatch(&mut self, index: usize, event: Event) {
+        let slot = &mut self.slots[index];
+        let mut cx = ModuleCx {
+            hwnd: self.hwnd,
+            token: slot.token,
+            visible: self.visible,
+            dirty: &mut slot.dirty,
+            timers: &mut slot.timers,
+        };
+        slot.module.event(event, &mut cx);
+    }
+
+    fn dispatch_token(&mut self, token: usize, event: Event) {
+        if let Some(i) = self.slots.iter().position(|s| s.token == token) {
+            self.dispatch(i, event);
+        }
+    }
+
+    fn dispatch_all(&mut self, event: Event) {
+        for i in 0..self.slots.len() {
+            self.dispatch(i, event);
+        }
+    }
+
+    /// 重畫有變動的模組（不提交）。面板收起時什麼都不畫，等展開時再畫。
+    fn draw_dirty(&mut self) -> Result<bool> {
+        if !self.visible {
+            return Ok(false);
+        }
+        let mut drawn = false;
+        for slot in &mut self.slots {
+            if slot.dirty {
+                self.gfx.draw_slot(&slot.visual, &self.layout, slot.module.as_mut())?;
+                slot.dirty = false;
+                drawn = true;
+            }
+        }
+        Ok(drawn)
+    }
+
+    /// 處理完模組事件後呼叫：有重畫才提交。
+    fn flush(&mut self) -> Result<()> {
+        if self.draw_dirty()? {
+            self.gfx.commit()?;
+        }
+        Ok(())
+    }
+
+    fn kill_module_timers(&self, slot: &Slot) {
+        for id in 0..MAX_TIMERS {
+            if slot.timers & (1 << id) != 0 {
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), module_timer_id(slot.token, id));
+                }
+            }
+        }
+    }
+
+    fn on_module_timer(&mut self, timer: usize) -> Result<()> {
+        let n = timer - TIMER_MODULE_BASE;
+        let (token, id) = (n / MAX_TIMERS as usize, (n % MAX_TIMERS as usize) as u8);
+        if let Some(i) = self.slots.iter().position(|s| s.token == token) {
+            // 模組計時器都是一次性的
+            self.slots[i].timers &= !(1 << id);
+            self.dispatch(i, Event::Timer(id));
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    fn on_click(&mut self, lp: LPARAM) -> Result<()> {
+        if !self.visible {
+            return Ok(());
+        }
+        let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
+        let (x, y) = self.layout.client_to_dip(x, y);
+        if let Some(i) = self.layout.slots.iter().position(|r| r.contains(x, y)) {
+            let r = self.layout.slots[i];
+            self.dispatch(i, Event::Click { x: x - r.x, y: y - r.y });
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    // ── 展開／收合 ────────────────────────────────────────
+
+    fn expand(&mut self) -> Result<()> {
+        if !self.visible {
+            self.visible = true;
+            self.dispatch_all(Event::Shown);
+            // 在動畫提交前畫好，展開的第一幀就是最新內容
+            self.draw_dirty()?;
+        }
+        self.animate_to(Target::Expanded)
+    }
+
+    fn collapse(&mut self) -> Result<()> {
+        self.animate_to(Target::Collapsed)?;
+        if self.visible {
+            self.visible = false;
+            for slot in &mut self.slots {
+                for id in 0..MAX_TIMERS {
+                    if slot.timers & (1 << id) != 0 {
+                        unsafe {
+                            let _ = KillTimer(Some(self.hwnd), module_timer_id(slot.token, id));
+                        }
+                    }
+                }
+                slot.timers = 0;
+            }
+            self.dispatch_all(Event::Hidden);
+        }
+        Ok(())
     }
 
     fn shape_of(&self, target: Target) -> Shape {
@@ -170,12 +453,12 @@ impl App {
             self.kill_timer(TIMER_REGION);
             self.set_hit_region(Target::Expanded);
         }
-        unsafe { g.dcomp.Commit()? };
+        self.gfx.commit()?;
         self.anim_start = Instant::now();
         self.target = target;
 
         if target == Target::Collapsed {
-            // 收合：等動畫播完再縮小可點擊範圍。這是唯一的計時器，只在動畫期間存在。
+            // 收合：等動畫播完再縮小可點擊範圍。只在動畫期間存在的一次性計時器。
             let end = self.tracks.iter().map(Track::end_time).fold(0.0, f32::max);
             unsafe { SetTimer(Some(self.hwnd), TIMER_REGION, (end * 1000.0).ceil() as u32, None) };
         }
@@ -200,6 +483,8 @@ impl App {
         }
     }
 
+    // ── 滑鼠 ──────────────────────────────────────────────
+
     fn on_mouse_move(&mut self) {
         if !self.tracking_mouse {
             let mut tme = TRACKMOUSEEVENT {
@@ -213,7 +498,7 @@ impl App {
         self.kill_timer(TIMER_COLLAPSE);
         if self.target == Target::Collapsed && !self.expand_pending {
             self.expand_pending = true;
-            unsafe { SetTimer(Some(self.hwnd), TIMER_EXPAND, HOVER_DELAY_MS, None) };
+            unsafe { SetTimer(Some(self.hwnd), TIMER_EXPAND, self.config.hover_delay_ms.max(1), None) };
         }
     }
 
@@ -224,7 +509,7 @@ impl App {
             self.kill_timer(TIMER_EXPAND);
         }
         if self.target == Target::Expanded {
-            unsafe { SetTimer(Some(self.hwnd), TIMER_COLLAPSE, LEAVE_DELAY_MS, None) };
+            unsafe { SetTimer(Some(self.hwnd), TIMER_COLLAPSE, self.config.leave_delay_ms.max(1), None) };
         }
     }
 
@@ -233,13 +518,15 @@ impl App {
         match id {
             TIMER_EXPAND => {
                 self.expand_pending = false;
-                self.animate_to(Target::Expanded)
+                self.expand()
             }
-            TIMER_COLLAPSE => self.animate_to(Target::Collapsed),
+            TIMER_COLLAPSE => self.collapse(),
             TIMER_REGION => {
                 self.set_hit_region(Target::Collapsed);
                 Ok(())
             }
+            TIMER_CONFIG => self.reload_config(),
+            id if id >= TIMER_MODULE_BASE => self.on_module_timer(id),
             _ => Ok(()),
         }
     }
@@ -255,8 +542,18 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         match msg {
             WM_MOUSEMOVE => (*app).on_mouse_move(),
             WM_MOUSELEAVE => (*app).on_mouse_leave(),
+            WM_LBUTTONUP => {
+                let _ = (*app).on_click(lp);
+            }
             WM_TIMER => {
                 let _ = (*app).on_timer(wp.0);
+            }
+            WM_APP_WAKE => {
+                (*app).dispatch_token(wp.0, Event::Wake);
+                let _ = (*app).flush();
+            }
+            WM_APP_CONFIG => {
+                SetTimer(Some(hwnd), TIMER_CONFIG, CONFIG_DEBOUNCE_MS, None);
             }
             WM_APP_RELAYOUT => {
                 let _ = (*app).relayout();
@@ -282,10 +579,16 @@ fn main() -> Result<()> {
     unsafe {
         // 失敗代表 manifest 已經設定過 DPI 模式，可以忽略。
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        trace::mark("設定 DPI 模式");
         // Ovelo 沒有任何文字輸入。停用輸入法，避免系統在建立第一個視窗時初始化輸入法框架。
         let _ = ImmDisableIME(u32::MAX);
-        trace::mark("停用輸入法");
+        trace::mark("設定 DPI、停用輸入法");
+
+        config::ensure_exists();
+        let (cfg, errors) = match config::load(&config::path()) {
+            Ok(loaded) => loaded,
+            Err(e) => (Config::default(), vec![e]),
+        };
+        trace::mark("讀取設定檔");
 
         let instance = GetModuleHandleW(None)?;
         let class_name = w!("OveloCapsule");
@@ -300,7 +603,6 @@ fn main() -> Result<()> {
         if RegisterClassExW(&class) == 0 {
             return Err(Error::from_thread());
         }
-        trace::mark("註冊視窗類別");
 
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,
@@ -318,12 +620,14 @@ fn main() -> Result<()> {
         )?;
         trace::mark("建立視窗");
 
-        let app = Box::into_raw(Box::new(App::new(hwnd)?));
+        let app = Box::into_raw(Box::new(App::new(hwnd, cfg, errors)?));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);
         (*app).relayout()?;
         trace::mark("排版、提交合成");
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         trace::mark("顯示視窗");
+        config::watch(hwnd, WM_APP_CONFIG);
+        trace::mark("啟動設定檔監看");
         trace::flush();
 
         // 沒有鍵盤輸入，不需要 TranslateMessage。
