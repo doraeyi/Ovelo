@@ -2,12 +2,14 @@
 #![windows_subsystem = "windows"]
 
 mod config;
+mod fullscreen;
 mod gfx;
 mod layout;
 mod modules;
 mod spring;
 mod trace;
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
 use ovelo_api::{Color, Context, Event, MAX_TIMERS, Module, Waker};
@@ -57,6 +59,12 @@ const WM_APP_WAKE: u32 = WM_APP + 2;
 const WM_APP_CONFIG: u32 = WM_APP + 3;
 /// 繪製或提交失敗，重建整條繪製管線。
 const WM_APP_RECOVER: u32 = WM_APP + 4;
+/// AppBar 通知（全螢幕程式開啟／關閉）。
+const WM_APP_APPBAR: u32 = WM_APP + 5;
+/// 檔案總管重新啟動時系統廣播的訊息 id（執行時才知道），收到要重新註冊 AppBar。
+static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+/// 全螢幕期間累積的通知，離開後的摘要顯示多久。
+const DEFERRED_SUMMARY_MS: u32 = 5000;
 /// windows crate 把它放在 UI_Controls 模組；為了一個常數開啟整個 feature 不划算，直接定義。
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -156,6 +164,13 @@ struct App {
     tracking_mouse: bool,
     expand_pending: bool,
     recovering: bool,
+    /// 是否已註冊接收全螢幕通知（設定 hide_in_fullscreen 為 true 時）。
+    appbar: bool,
+    /// 有程式在膠囊這台螢幕上全螢幕：視窗已隱藏，不繪製、不計時。
+    fullscreen: bool,
+    /// 全螢幕期間被延後的通知數量，以及最後一則。
+    deferred: u32,
+    deferred_last: Option<(String, Color)>,
 }
 
 impl App {
@@ -181,6 +196,10 @@ impl App {
             tracking_mouse: false,
             expand_pending: false,
             recovering: false,
+            appbar: false,
+            fullscreen: false,
+            deferred: 0,
+            deferred_last: None,
         };
         app.apply_config(config, errors, false)?;
         trace::mark("建立模組");
@@ -230,6 +249,7 @@ impl App {
             n => Some(format!("{}（還有 {} 個問題）", errors.swap_remove(0), n - 1)),
         };
         self.config = cfg;
+        self.sync_fullscreen_watch()?;
 
         if relayout {
             self.relayout()?;
@@ -427,7 +447,13 @@ impl App {
     // ── 即時活動 ──────────────────────────────────────────
 
     /// 顯示一則即時活動。收合時膠囊會拉長；展開時顯示在面板上方的品牌列。新的取代舊的。
+    /// 全螢幕期間不顯示，先記下來，離開全螢幕後一次告訴使用者。
     fn start_activity(&mut self, text: String, color: Color, ms: u32) -> Result<()> {
+        if self.fullscreen {
+            self.deferred += 1;
+            self.deferred_last = Some((text, color));
+            return Ok(());
+        }
         self.gfx.draw_activity(&self.layout, &text, color)?;
         self.gfx.show_activity(true)?;
         self.activity = Some((text, color));
@@ -454,6 +480,100 @@ impl App {
     /// 沒有展開時應該停在哪個狀態。
     fn rest_target(&self) -> Target {
         if self.activity.is_some() { Target::Activity } else { Target::Collapsed }
+    }
+
+    // ── 全螢幕 ────────────────────────────────────────────
+
+    /// 依設定註冊或取消全螢幕通知。關掉功能時如果正在隱藏，要馬上顯示回來。
+    fn sync_fullscreen_watch(&mut self) -> Result<()> {
+        let want = self.config.hide_in_fullscreen;
+        if want && !self.appbar {
+            self.appbar = fullscreen::register(self.hwnd, WM_APP_APPBAR);
+        } else if !want && self.appbar {
+            fullscreen::unregister(self.hwnd);
+            self.appbar = false;
+            if self.fullscreen {
+                self.exit_fullscreen()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// 系統通知有程式進入（`opening`）或離開全螢幕。通知不分螢幕，要自己確認是不是膠囊這台。
+    fn on_fullscreen_notice(&mut self, opening: bool) -> Result<()> {
+        let covers = fullscreen::foreground_covers(self.layout.monitor);
+        if opening && covers && !self.fullscreen {
+            self.enter_fullscreen()
+        } else if !opening && !covers && self.fullscreen {
+            self.exit_fullscreen()
+        } else {
+            Ok(())
+        }
+    }
+
+    /// 啟動時如果已經有全螢幕程式在這台螢幕上，直接以隱藏狀態開始。回傳是否隱藏。
+    fn start_hidden_if_fullscreen(&mut self) -> bool {
+        if self.appbar && fullscreen::system_busy() && fullscreen::foreground_covers(self.layout.monitor) {
+            self.fullscreen = true;
+        }
+        self.fullscreen
+    }
+
+    /// 進入全螢幕：立刻收起（不播動畫）、停掉所有計時器、隱藏視窗。之後完全不繪製、不喚醒。
+    fn enter_fullscreen(&mut self) -> Result<()> {
+        self.fullscreen = true;
+        for id in [TIMER_EXPAND, TIMER_COLLAPSE, TIMER_REGION, TIMER_ACTIVITY] {
+            self.kill_timer(id);
+        }
+        self.expand_pending = false;
+        self.tracking_mouse = false;
+        self.activity = None;
+        self.gfx.show_activity(false)?;
+
+        self.target = Target::Collapsed;
+        let shape = self.layout.collapsed;
+        let spring = self.spring_close;
+        self.tracks = [shape.left, shape.right, shape.bottom, shape.radius].map(|v| Track::still(v, spring));
+        self.gfx.set_shape(shape, self.layout.border)?;
+        self.set_hit_region(Target::Collapsed);
+
+        if self.visible {
+            self.visible = false;
+            for slot in &mut self.slots {
+                for id in 0..MAX_TIMERS {
+                    if slot.timers & (1 << id) != 0 {
+                        unsafe {
+                            let _ = KillTimer(Some(self.hwnd), module_timer_id(slot.token, id));
+                        }
+                    }
+                }
+                slot.timers = 0;
+            }
+            self.dispatch_all(Event::Hidden);
+            // 模組在 Hidden 裡要求的活動會被 start_activity 延後
+            self.flush()?;
+        }
+        self.gfx.commit()?;
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+        Ok(())
+    }
+
+    /// 離開全螢幕：顯示回來；期間有通知的話，用一則即時活動告訴使用者。
+    fn exit_fullscreen(&mut self) -> Result<()> {
+        self.fullscreen = false;
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        }
+        let count = std::mem::take(&mut self.deferred);
+        match (count, self.deferred_last.take()) {
+            (1, Some((text, color))) => self.start_activity(text, color, DEFERRED_SUMMARY_MS),
+            (n, Some((text, color))) if n > 1 => {
+                self.start_activity(format!("全螢幕期間有 {n} 則通知・最新：{text}"), color, DEFERRED_SUMMARY_MS)
+            }
+            _ => Ok(()),
+        }
     }
 
     // ── 展開／收合 ────────────────────────────────────────
@@ -642,6 +762,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 SetTimer(Some(hwnd), TIMER_CONFIG, CONFIG_DEBOUNCE_MS, None);
             }
             WM_APP_RELAYOUT => check(hwnd, (*app).relayout()),
+            WM_APP_APPBAR if wp.0 as u32 == fullscreen::ABN_FULLSCREENAPP => {
+                check(hwnd, (*app).on_fullscreen_notice(lp.0 != 0));
+            }
+            // 檔案總管重新啟動後，AppBar 註冊會消失，要重新註冊
+            m if m != 0 && m == WM_TASKBAR_CREATED.load(Ordering::Relaxed) => {
+                (*app).appbar = false;
+                check(hwnd, (*app).sync_fullscreen_watch());
+            }
             // 重建失敗就不再重試，等下一次出錯或螢幕改變時再試，避免無限迴圈
             WM_APP_RECOVER => {
                 let _ = (*app).recover();
@@ -663,7 +791,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_RBUTTONUP => {
                 let _ = DestroyWindow(hwnd);
             }
-            WM_DESTROY => PostQuitMessage(0),
+            WM_DESTROY => {
+                if (*app).appbar {
+                    fullscreen::unregister(hwnd);
+                }
+                PostQuitMessage(0);
+            }
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         }
         LRESULT(0)
@@ -716,11 +849,15 @@ fn main() -> Result<()> {
         )?;
         trace::mark("建立視窗");
 
+        WM_TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
         let app = Box::into_raw(Box::new(App::new(hwnd, cfg, errors)?));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);
         (*app).relayout()?;
         trace::mark("排版、提交合成");
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        // 啟動時已經在看全螢幕影片或玩遊戲：先不顯示，等離開全螢幕的通知
+        if !(*app).start_hidden_if_fullscreen() {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
         trace::mark("顯示視窗");
         config::watch(hwnd, WM_APP_CONFIG);
         trace::mark("啟動設定檔監看");

@@ -26,6 +26,8 @@ const DEFAULT_CONFIG: &str = r##"# Ovelo 設定檔
 hover_delay_ms = 120
 # 滑鼠離開多久才收合（毫秒）。
 leave_delay_ms = 220
+# 有程式全螢幕（看影片、玩遊戲、簡報）時完全隱藏膠囊，期間的通知延到離開全螢幕後一次告訴你。
+hide_in_fullscreen = true
 
 [appearance]
 # 顏色格式："#RRGGBB" 或 "#RGB"，一定要加雙引號。
@@ -50,6 +52,7 @@ show_date = true    # 是否顯示日期與星期
 pub struct Config {
     pub hover_delay_ms: u32,
     pub leave_delay_ms: u32,
+    pub hide_in_fullscreen: bool,
     pub theme: Theme,
     pub enabled: Vec<String>,
     /// `[module]` 區段，底下是各模組的 `[module.<id>]`。
@@ -61,6 +64,7 @@ impl Default for Config {
         Config {
             hover_delay_ms: 120,
             leave_delay_ms: 220,
+            hide_in_fullscreen: true,
             theme: Theme::default(),
             enabled: vec!["clock".to_owned()],
             modules: Table::new("module"),
@@ -119,6 +123,11 @@ fn from_table(root: &Table) -> (Config, Vec<String>) {
     };
     delay("hover_delay_ms", &mut cfg.hover_delay_ms, &mut errors);
     delay("leave_delay_ms", &mut cfg.leave_delay_ms, &mut errors);
+    match general.bool("hide_in_fullscreen") {
+        Ok(Some(v)) => cfg.hide_in_fullscreen = v,
+        Ok(None) => {}
+        Err(e) => errors.push(e),
+    }
 
     let appearance = root.table("appearance").unwrap_or(&empty);
     let t = &mut cfg.theme;
@@ -248,6 +257,7 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(cfg.hover_delay_ms, Config::default().hover_delay_ms);
         assert_eq!(cfg.leave_delay_ms, Config::default().leave_delay_ms);
+        assert_eq!(cfg.hide_in_fullscreen, Config::default().hide_in_fullscreen);
         assert_eq!(cfg.theme, Theme::default());
         assert_eq!(cfg.enabled, Config::default().enabled);
         assert_eq!(cfg.module_table("clock").bool("hour12"), Ok(Some(false)));

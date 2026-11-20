@@ -87,6 +87,10 @@ if ($NoLog) { return }
 $log = Join-Path $root 'docs\perf-log.md'
 $date = Get-Date -Format 'yyyy-MM-dd HH:mm'
 $row = "| $date | $commit$dirty | $startupMs | $pwsMb | $idleCpuMs / ${IdleSeconds}s | $exeMb | $threads / $handles | $Note |"
-Add-Content -Path $log -Value $row -Encoding utf8
+# 檔案可能被編輯器或防毒短暫鎖住，重試幾次
+foreach ($try in 1..5) {
+    try { [IO.File]::AppendAllText($log, "$row`r`n", [Text.UTF8Encoding]::new($false)); break }
+    catch { if ($try -eq 5) { throw }; Start-Sleep -Milliseconds 200 }
+}
 Write-Host ''
 Write-Host "已追加到 docs/perf-log.md"

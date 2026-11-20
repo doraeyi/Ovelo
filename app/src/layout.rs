@@ -42,6 +42,8 @@ pub struct Shape {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Layout {
+    /// 膠囊所在螢幕的範圍（像素）。全螢幕偵測用來判斷全螢幕程式是不是在這台螢幕上。
+    pub monitor: RECT,
     pub scale: f32,
     pub dpi: u32,
     /// 視窗在螢幕上的位置與大小（像素）。
@@ -114,6 +116,7 @@ impl Layout {
         debug_assert!((panel_left - pad_dip).abs() < 1.0);
 
         Layout {
+            monitor,
             scale: s,
             dpi,
             win_x: monitor.left + (mon_w - win_w) / 2,
