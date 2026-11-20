@@ -1,0 +1,92 @@
+﻿<#
+.SYNOPSIS
+  量測 Ovelo 的效能指標，並追加一筆紀錄到 docs/perf-log.md（CLAUDE.md 第 1 節）。
+
+.DESCRIPTION
+  1. 啟動 release 版 ovelo.exe，量測從啟動到視窗出現的時間
+  2. 等待程式穩定後，量測閒置 N 秒內用掉的 CPU 時間
+  3. 記錄 Private Working Set、執行緒數、Handle 數、執行檔大小
+  4. 結束程式，把結果寫進 perf-log
+
+.EXAMPLE
+  cargo build --release; ./scripts/measure.ps1
+  ./scripts/measure.ps1 -IdleSeconds 30 -Note "改用 WARP 測試"
+#>
+param(
+    [int]$IdleSeconds = 60,
+    [string]$Note = "",
+    [switch]$NoLog
+)
+
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$exe = Join-Path $root 'target\release\ovelo.exe'
+if (-not (Test-Path $exe)) { throw "找不到 $exe，請先執行 cargo build --release" }
+
+if (Get-Process ovelo -ErrorAction SilentlyContinue) { throw 'Ovelo 已經在執行中，請先結束它再量測' }
+
+Add-Type -Namespace Ovelo -Name Native -MemberDefinition @'
+[DllImport("user32.dll", CharSet = CharSet.Unicode)]
+public static extern IntPtr FindWindowW(string cls, string title);
+[DllImport("user32.dll")]
+public static extern bool IsWindowVisible(IntPtr hwnd);
+'@
+
+# ── 啟動時間：從啟動到視窗可見 ──
+$sw = [Diagnostics.Stopwatch]::StartNew()
+$proc = Start-Process $exe -PassThru
+$startupMs = $null
+while ($sw.ElapsedMilliseconds -lt 5000) {
+    # 不能傳 $null：PowerShell 會把它轉成空字串，變成找「標題為空」的視窗
+    $h = [Ovelo.Native]::FindWindowW('OveloCapsule', [NullString]::Value)
+    if ($h -ne [IntPtr]::Zero -and [Ovelo.Native]::IsWindowVisible($h)) { $startupMs = $sw.ElapsedMilliseconds; break }
+    Start-Sleep -Milliseconds 1
+}
+if ($null -eq $startupMs) { Stop-Process $proc -Force; throw '5 秒內沒有偵測到視窗' }
+
+try {
+    # 等程式穩定（DLL 載入、首次合成完成）後再開始量閒置
+    Start-Sleep -Seconds 3
+    $proc.Refresh()
+    $cpuBefore = $proc.TotalProcessorTime
+    Start-Sleep -Seconds $IdleSeconds
+    $proc.Refresh()
+    $idleCpuMs = [math]::Round(($proc.TotalProcessorTime - $cpuBefore).TotalMilliseconds, 1)
+
+    $pws = (Get-CimInstance Win32_PerfFormattedData_PerfProc_Process -Filter "IDProcess = $($proc.Id)").WorkingSetPrivate
+    $pwsMb = [math]::Round($pws / 1MB, 2)
+    $threads = $proc.Threads.Count
+    $handles = $proc.HandleCount
+} finally {
+    Stop-Process $proc -Force -ErrorAction SilentlyContinue
+}
+
+$exeMb = [math]::Round((Get-Item $exe).Length / 1MB, 2)
+# git 的 stderr 在 Windows PowerShell 5.1 + ErrorActionPreference=Stop 下會變成例外，這裡暫時放寬
+$ErrorActionPreference = 'Continue'
+$commit = (git -C $root rev-parse --short HEAD 2>$null)
+if ($LASTEXITCODE -ne 0 -or -not $commit) { $commit = '(未 commit)' }
+$dirty = if (git -C $root status --porcelain 2>$null) { '*' } else { '' }
+$ErrorActionPreference = 'Stop'
+
+# ── 對照預算 ──
+function Judge($value, $target, $limit) {
+    if ($value -le $target) { '✅' } elseif ($value -le $limit) { '⚠️' } else { '❌' }
+}
+$idleBudgetMs = 10 * $IdleSeconds / 60
+
+Write-Host ''
+Write-Host "啟動到可見      $startupMs ms   $(Judge $startupMs 150 300)（目標 ≤150，上限 300）"
+Write-Host "閒置記憶體      $pwsMb MB   $(Judge $pwsMb 15 25)（目標 ≤15，上限 25）"
+Write-Host "閒置 CPU        $idleCpuMs ms / $IdleSeconds 秒   $(Judge $idleCpuMs 0 $idleBudgetMs)（上限 $idleBudgetMs ms）"
+Write-Host "執行檔大小      $exeMb MB   $(Judge $exeMb 3 5)（目標 ≤3，上限 5）"
+Write-Host "執行緒 / Handle $threads / $handles"
+
+if ($NoLog) { return }
+
+$log = Join-Path $root 'docs\perf-log.md'
+$date = Get-Date -Format 'yyyy-MM-dd HH:mm'
+$row = "| $date | $commit$dirty | $startupMs | $pwsMb | $idleCpuMs / ${IdleSeconds}s | $exeMb | $threads / $handles | $Note |"
+Add-Content -Path $log -Value $row -Encoding utf8
+Write-Host ''
+Write-Host "已追加到 docs/perf-log.md"

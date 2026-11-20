@@ -1,0 +1,34 @@
+[workspace]
+resolver = "3"
+members = ["app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "UNLICENSED"
+
+# match 裡寫了不存在的常數時，Rust 會把它當成「匹配所有值」的變數。
+# 這兩條讓這種錯誤直接編譯失敗，而不只是警告。
+[workspace.lints.rust]
+unreachable_patterns = "deny"
+non_snake_case = "deny"
+
+[workspace.dependencies]
+# 只在各 crate 開啟實際用到的 features（見 CLAUDE.md 第 5 節）
+windows = { version = "0.62", default-features = false }
+
+# 效能優先：最高最佳化、整個程式一起 LTO、panic 直接中止（不帶 unwind 表）
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+debug = false
+incremental = false
+
+# 效能分析用：同 release，但保留除錯符號
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = "none"
