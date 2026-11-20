@@ -12,6 +12,10 @@ use windows::Win32::Foundation::RECT;
 const TOP_GAP: f32 = 8.0;
 const COLLAPSED_W: f32 = 188.0;
 const COLLAPSED_H: f32 = 34.0;
+/// 即時活動時膠囊拉長後的寬度（高度與收合時相同）。
+const ACTIVITY_W: f32 = 340.0;
+/// 膠囊外圈邊框寬度。
+const BORDER: f32 = 1.0;
 const EXPANDED_MIN_W: f32 = 420.0;
 const EXPANDED_RADIUS: f32 = 26.0;
 /// 展開後上方保留給品牌列的高度（含收合膠囊的位置）。
@@ -51,7 +55,10 @@ pub struct Layout {
     pub surf_w: u32,
     pub surf_h: u32,
     pub collapsed: Shape,
+    pub activity: Shape,
     pub expanded: Shape,
+    /// 邊框寬度（像素，至少 1）。內層裁切比外層內縮這麼多。
+    pub border: f32,
     /// 每個模組的位置（visual 座標，DIP），順序與傳入的 sizes 相同。
     pub slots: Vec<Rect>,
     /// 內容區（visual 座標，DIP）。沒有模組時用來放提示文字。
@@ -86,6 +93,8 @@ impl Layout {
         let cx = surf_w / 2.0;
         let cw = px(COLLAPSED_W);
         let ch = px(COLLAPSED_H);
+        // 活動膠囊不能比面板寬，否則展開時反而變窄
+        let aw = px(ACTIVITY_W).min(px(panel_w));
         let pad = px(OVERSHOOT_PAD);
 
         // ── 模組位置（DIP，visual 座標）：一列置中排列，垂直置中 ──
@@ -115,7 +124,9 @@ impl Layout {
             surf_w: surf_w as u32,
             surf_h: surf_h as u32,
             collapsed: Shape { left: cx - cw / 2.0, right: cx + cw / 2.0, bottom: ch, radius: ch / 2.0 },
+            activity: Shape { left: cx - aw / 2.0, right: cx + aw / 2.0, bottom: ch, radius: ch / 2.0 },
             expanded: Shape { left: pad, right: surf_w - pad, bottom: px(panel_h), radius: px(EXPANDED_RADIUS) },
+            border: px(BORDER).max(1.0),
             slots,
             content,
             footer,
@@ -130,7 +141,15 @@ impl Layout {
 
     /// 收合時的膠囊範圍（visual 座標，DIP）。
     pub fn collapsed_dip(&self) -> Rect {
-        let c = &self.collapsed;
+        self.shape_dip(&self.collapsed)
+    }
+
+    /// 即時活動時的膠囊範圍（visual 座標，DIP）。
+    pub fn activity_dip(&self) -> Rect {
+        self.shape_dip(&self.activity)
+    }
+
+    fn shape_dip(&self, c: &Shape) -> Rect {
         let s = self.scale;
         Rect::new(c.left / s, 0.0, (c.right - c.left) / s, c.bottom / s)
     }
@@ -140,9 +159,8 @@ impl Layout {
         (x as f32 / self.scale, (y as f32 - self.top_gap) / self.scale)
     }
 
-    /// 收合時可點擊的範圍（視窗座標）。往上延伸到螢幕邊緣：滑鼠直接甩到最上面也能觸發。
-    pub fn collapsed_hit_rect(&self) -> RECT {
-        let c = &self.collapsed;
+    /// 收合或即時活動時可點擊的範圍（視窗座標）。往上延伸到螢幕邊緣：滑鼠直接甩到最上面也能觸發。
+    pub fn capsule_hit_rect(&self, c: &Shape) -> RECT {
         RECT {
             left: c.left.floor() as i32,
             top: 0,
@@ -171,6 +189,11 @@ mod tests {
             assert!((center - (1920 + 1280)).abs() <= 1, "dpi {dpi}");
             assert!(l.collapsed.left > l.expanded.left && l.collapsed.right < l.expanded.right);
             assert!(l.expanded.bottom <= l.surf_h as f32);
+            // 寬度：收合 < 活動 ≤ 展開，三者都置中
+            assert!(l.activity.left < l.collapsed.left && l.activity.right > l.collapsed.right);
+            assert!(l.activity.left >= l.expanded.left && l.activity.right <= l.expanded.right);
+            assert!((l.activity.left + l.activity.right - l.collapsed.left - l.collapsed.right).abs() < 1.0);
+            assert!(l.border >= 1.0);
         }
     }
 

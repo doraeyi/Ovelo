@@ -12,7 +12,7 @@
 mod canvas;
 pub mod config;
 
-pub use canvas::{Align, Canvas, Color, Rect, Resources, Size, TextStyle, Theme};
+pub use canvas::{Align, Canvas, Color, Rect, Resources, Size, TextStyle, Theme, rgb};
 pub use config::{Table, Value};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -46,6 +46,10 @@ pub trait Context {
     fn kill_timer(&mut self, id: u8);
     /// 給背景執行緒用的喚醒器。
     fn waker(&self) -> Waker;
+    /// 即時活動：膠囊往兩側拉長，顯示一行訊息，`duration_ms` 後自動收回。
+    /// 面板收起時也能用（這正是它的用途）。新的活動會取代正在顯示的活動。
+    /// `color` 是訊息前小圓點的顏色，通常用 `Accent`（一般）或 `Danger`（警告）。
+    fn show_activity(&mut self, text: &str, color: Color, duration_ms: u32);
 }
 
 /// 功能模組。

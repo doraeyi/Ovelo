@@ -34,6 +34,7 @@ background = "#0E0E12"  # 膠囊與面板底色
 surface = "#1C1C22"     # 卡片、按鈕底色
 text = "#F4F4F6"        # 主要文字
 text_dim = "#9A9AA6"    # 次要文字
+border = "#34343E"      # 膠囊外圈細邊框，深色桌布上靠它辨識；設成和 background 一樣就等於關閉
 
 [modules]
 # 展開面板要顯示哪些模組，依順序由左到右排列。
@@ -128,6 +129,7 @@ fn from_table(root: &Table) -> (Config, Vec<String>) {
         ("text", &mut t.text),
         ("text_dim", &mut t.text_dim),
         ("danger", &mut t.danger),
+        ("border", &mut t.border),
     ] {
         match appearance.str(key) {
             Ok(None) => {}

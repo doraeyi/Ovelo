@@ -48,6 +48,8 @@ pub struct Theme {
     pub text_dim: u32,
     pub accent: u32,
     pub danger: u32,
+    /// 膠囊外圈的細邊框，讓膠囊在深色背景上也看得清楚。設成和 background 一樣即可關閉。
+    pub border: u32,
 }
 
 impl Default for Theme {
@@ -59,6 +61,7 @@ impl Default for Theme {
             text_dim: 0x9A9AA6,
             accent: 0x34D399,
             danger: 0xF87171,
+            border: 0x34343E,
         }
     }
 }

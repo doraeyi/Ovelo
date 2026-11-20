@@ -10,7 +10,7 @@ mod trace;
 
 use std::time::Instant;
 
-use ovelo_api::{Context, Event, MAX_TIMERS, Module, Waker};
+use ovelo_api::{Color, Context, Event, MAX_TIMERS, Module, Waker};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateRectRgnIndirect, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, SetWindowRgn,
@@ -35,12 +35,16 @@ const OPEN_HEIGHT_LAG: f32 = 0.05;
 const CLOSE_WIDTH_LAG: f32 = 0.04;
 /// 設定檔變更後等多久才重新載入。編輯器存檔時常連續觸發好幾次，等它寫完。
 const CONFIG_DEBOUNCE_MS: u32 = 120;
+/// 設定檔套用成功／失敗時，即時活動顯示多久。
+const CONFIG_OK_MS: u32 = 2200;
+const CONFIG_ERROR_MS: u32 = 4000;
 
 // ── 計時器 id ────────────────────────────────────────────
 const TIMER_EXPAND: usize = 1;
 const TIMER_COLLAPSE: usize = 2;
 const TIMER_REGION: usize = 3;
 const TIMER_CONFIG: usize = 4;
+const TIMER_ACTIVITY: usize = 5;
 /// 模組計時器：BASE + 模組代號 × 16 + 模組自訂 id。
 const TIMER_MODULE_BASE: usize = 0x1000;
 
@@ -51,12 +55,19 @@ const WM_APP_RELAYOUT: u32 = WM_APP + 1;
 const WM_APP_WAKE: u32 = WM_APP + 2;
 /// 設定檔有變動。
 const WM_APP_CONFIG: u32 = WM_APP + 3;
+/// 繪製或提交失敗，重建整條繪製管線。
+const WM_APP_RECOVER: u32 = WM_APP + 4;
 /// windows crate 把它放在 UI_Controls 模組；為了一個常數開啟整個 feature 不划算，直接定義。
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// 膠囊的三種狀態（CLAUDE.md 第 7 節）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Target {
+    /// 小膠囊。
     Collapsed,
+    /// 往兩側拉長顯示一行訊息，數秒後自動收回。
+    Activity,
+    /// 完整面板。
     Expanded,
 }
 
@@ -76,6 +87,9 @@ fn module_timer_id(token: usize, id: u8) -> usize {
     TIMER_MODULE_BASE + token * MAX_TIMERS as usize + id as usize
 }
 
+/// 模組要求顯示的即時活動：文字、圓點顏色、顯示多久。
+type ActivityRequest = (String, Color, u32);
+
 /// 核心提供給模組的 Context。
 struct ModuleCx<'a> {
     hwnd: HWND,
@@ -83,6 +97,7 @@ struct ModuleCx<'a> {
     visible: bool,
     dirty: &'a mut bool,
     timers: &'a mut u16,
+    activity: &'a mut Option<ActivityRequest>,
 }
 
 impl Context for ModuleCx<'_> {
@@ -111,6 +126,10 @@ impl Context for ModuleCx<'_> {
     fn waker(&self) -> Waker {
         Waker::new(self.hwnd, WM_APP_WAKE, self.token)
     }
+
+    fn show_activity(&mut self, text: &str, color: Color, duration_ms: u32) {
+        *self.activity = Some((text.to_owned(), color, duration_ms));
+    }
 }
 
 struct App {
@@ -125,6 +144,10 @@ struct App {
     target: Target,
     /// 模組是否看得到。展開動畫開始前設為 true，收合動畫開始後設為 false。
     visible: bool,
+    /// 正在顯示的即時活動（文字、圓點顏色）。
+    activity: Option<(String, Color)>,
+    /// 模組在事件處理中要求的即時活動，處理完事件後才開始顯示。
+    pending_activity: Option<ActivityRequest>,
     spring_open: Spring,
     spring_close: Spring,
     /// 四條軌道依序為：左緣、右緣、下緣、圓角。
@@ -132,6 +155,7 @@ struct App {
     anim_start: Instant,
     tracking_mouse: bool,
     expand_pending: bool,
+    recovering: bool,
 }
 
 impl App {
@@ -148,12 +172,15 @@ impl App {
             next_token: 0,
             target: Target::Collapsed,
             visible: false,
+            activity: None,
+            pending_activity: None,
             spring_open: Spring::new(0.45, 0.75),
             spring_close,
             tracks: [Track::still(0.0, spring_close); 4],
             anim_start: Instant::now(),
             tracking_mouse: false,
             expand_pending: false,
+            recovering: false,
         };
         app.apply_config(config, errors, false)?;
         trace::mark("建立模組");
@@ -224,7 +251,12 @@ impl App {
                 if cfg == self.config && errors.is_empty() && self.error.is_none() {
                     return Ok(());
                 }
-                self.apply_config(cfg, errors, true)
+                self.apply_config(cfg, errors, true)?;
+                if self.error.is_some() {
+                    self.start_activity("設定有問題，滑到這裡查看".into(), Color::Danger, CONFIG_ERROR_MS)
+                } else {
+                    self.start_activity("設定已套用".into(), Color::Accent, CONFIG_OK_MS)
+                }
             }
             Err(e) => {
                 // 語法錯誤：沿用上一次正確的設定，只顯示錯誤
@@ -232,7 +264,7 @@ impl App {
                     self.error = Some(e);
                     self.relayout()?;
                 }
-                Ok(())
+                self.start_activity("設定檔有誤，滑到這裡查看".into(), Color::Danger, CONFIG_ERROR_MS)
             }
         }
     }
@@ -259,14 +291,46 @@ impl App {
             slot.dirty = true;
         }
         self.draw_dirty()?;
+        self.gfx.place_activity(&self.layout)?;
+        if let Some((text, color)) = &self.activity {
+            self.gfx.draw_activity(&self.layout, text, *color)?;
+        }
 
         // 排版後直接停在目前的目標狀態，不播動畫。
         let shape = self.shape_of(self.target);
         let spring = self.spring_close;
         self.tracks = [shape.left, shape.right, shape.bottom, shape.radius].map(|v| Track::still(v, spring));
-        self.apply_static(shape)?;
+        self.gfx.set_shape(shape, self.layout.border)?;
         self.set_hit_region(self.target);
         self.gfx.commit()
+    }
+
+    /// 繪製管線出錯（顯示卡驅動重置、DWM 重啟…）時重建，模組狀態保留。
+    /// 先只重建繪圖層（不洩漏）；還是失敗才整條連合成層一起重建（會洩漏少量 handle，見 gfx::dispose）。
+    fn recover(&mut self) -> Result<()> {
+        if self.recovering {
+            return Ok(());
+        }
+        self.recovering = true;
+        let theme = self.config.theme;
+        let mut result = self.gfx.recreate_renderer(&theme).and_then(|()| self.relayout());
+        if result.is_err() {
+            result = (|| {
+                self.gfx.release_target();
+                let old = std::mem::replace(&mut self.gfx, Gfx::new(self.hwnd, &theme)?);
+                for slot in &mut self.slots {
+                    slot.visual = self.gfx.add_slot()?;
+                }
+                // 舊的模組 visual 已經換掉，現在才能把舊管線清乾淨
+                old.dispose();
+                if self.activity.is_some() {
+                    self.gfx.show_activity(true)?;
+                }
+                self.relayout()
+            })();
+        }
+        self.recovering = false;
+        result
     }
 
     // ── 模組 ──────────────────────────────────────────────
@@ -279,6 +343,7 @@ impl App {
             visible: self.visible,
             dirty: &mut slot.dirty,
             timers: &mut slot.timers,
+            activity: &mut self.pending_activity,
         };
         slot.module.event(event, &mut cx);
     }
@@ -311,12 +376,16 @@ impl App {
         Ok(drawn)
     }
 
-    /// 處理完模組事件後呼叫：有重畫才提交。
+    /// 處理完模組事件後呼叫：開始模組要求的即時活動、重畫有變動的模組，有變動才提交。
     fn flush(&mut self) -> Result<()> {
-        if self.draw_dirty()? {
-            self.gfx.commit()?;
+        let drawn = self.draw_dirty()?;
+        if let Some((text, color, ms)) = self.pending_activity.take() {
+            self.start_activity(text, color, ms)
+        } else if drawn {
+            self.gfx.commit()
+        } else {
+            Ok(())
         }
-        Ok(())
     }
 
     fn kill_module_timers(&self, slot: &Slot) {
@@ -355,20 +424,56 @@ impl App {
         Ok(())
     }
 
+    // ── 即時活動 ──────────────────────────────────────────
+
+    /// 顯示一則即時活動。收合時膠囊會拉長；展開時顯示在面板上方的品牌列。新的取代舊的。
+    fn start_activity(&mut self, text: String, color: Color, ms: u32) -> Result<()> {
+        self.gfx.draw_activity(&self.layout, &text, color)?;
+        self.gfx.show_activity(true)?;
+        self.activity = Some((text, color));
+        unsafe { SetTimer(Some(self.hwnd), TIMER_ACTIVITY, ms.max(500), None) };
+        if self.target == Target::Collapsed {
+            self.animate_to(Target::Activity)
+        } else {
+            self.gfx.commit()
+        }
+    }
+
+    fn end_activity(&mut self) -> Result<()> {
+        self.activity = None;
+        match self.target {
+            // 等收合動畫播完（TIMER_REGION）才拿掉文字，避免縮回途中文字突然消失
+            Target::Activity => self.animate_to(Target::Collapsed),
+            Target::Collapsed | Target::Expanded => {
+                self.gfx.show_activity(false)?;
+                self.gfx.commit()
+            }
+        }
+    }
+
+    /// 沒有展開時應該停在哪個狀態。
+    fn rest_target(&self) -> Target {
+        if self.activity.is_some() { Target::Activity } else { Target::Collapsed }
+    }
+
     // ── 展開／收合 ────────────────────────────────────────
 
     fn expand(&mut self) -> Result<()> {
+        if self.gfx.is_lost() {
+            self.recover()?;
+        }
         if !self.visible {
             self.visible = true;
             self.dispatch_all(Event::Shown);
             // 在動畫提交前畫好，展開的第一幀就是最新內容
             self.draw_dirty()?;
         }
-        self.animate_to(Target::Expanded)
+        self.animate_to(Target::Expanded)?;
+        self.flush()
     }
 
     fn collapse(&mut self) -> Result<()> {
-        self.animate_to(Target::Collapsed)?;
+        self.animate_to(self.rest_target())?;
         if self.visible {
             self.visible = false;
             for slot in &mut self.slots {
@@ -382,6 +487,7 @@ impl App {
                 slot.timers = 0;
             }
             self.dispatch_all(Event::Hidden);
+            self.flush()?;
         }
         Ok(())
     }
@@ -389,27 +495,9 @@ impl App {
     fn shape_of(&self, target: Target) -> Shape {
         match target {
             Target::Collapsed => self.layout.collapsed,
+            Target::Activity => self.layout.activity,
             Target::Expanded => self.layout.expanded,
         }
-    }
-
-    fn apply_static(&self, s: Shape) -> Result<()> {
-        let c = &self.gfx.clip;
-        unsafe {
-            c.SetTop2(0.0)?;
-            c.SetLeft2(s.left)?;
-            c.SetRight2(s.right)?;
-            c.SetBottom2(s.bottom)?;
-            c.SetTopLeftRadiusX2(s.radius)?;
-            c.SetTopLeftRadiusY2(s.radius)?;
-            c.SetTopRightRadiusX2(s.radius)?;
-            c.SetTopRightRadiusY2(s.radius)?;
-            c.SetBottomLeftRadiusX2(s.radius)?;
-            c.SetBottomLeftRadiusY2(s.radius)?;
-            c.SetBottomRightRadiusX2(s.radius)?;
-            c.SetBottomRightRadiusY2(s.radius)?;
-        }
-        Ok(())
     }
 
     /// 播放動畫到目標狀態。中途被打斷時，從目前的位置接續，不會跳動。
@@ -417,58 +505,53 @@ impl App {
         let now = self.anim_start.elapsed().as_secs_f32();
         let current = self.tracks.map(|t| t.value_at(now));
         let dest = self.shape_of(target);
-        let (spring, width_lag, height_lag) = match target {
-            Target::Expanded => (self.spring_open, 0.0, OPEN_HEIGHT_LAG),
-            Target::Collapsed => (self.spring_close, CLOSE_WIDTH_LAG, 0.0),
+        // 變大用有一點回彈的彈簧，變小用不回彈的彈簧
+        let grows = target == Target::Expanded || (target == Target::Activity && self.target == Target::Collapsed);
+        let (spring, width_lag, height_lag) = match (grows, target) {
+            (true, Target::Expanded) => (self.spring_open, 0.0, OPEN_HEIGHT_LAG),
+            (true, _) => (self.spring_open, 0.0, 0.0),
+            (false, _) => (self.spring_close, CLOSE_WIDTH_LAG, 0.0),
         };
         let to = [dest.left, dest.right, dest.bottom, dest.radius];
         let lag = [width_lag, width_lag, height_lag, height_lag];
         for i in 0..4 {
             self.tracks[i] = Track { from: current[i], to: to[i], delay: lag[i], spring };
         }
+        self.gfx.animate_shape(&self.tracks, self.layout.border)?;
 
-        let g = &self.gfx;
-        self.tracks[0].write_to(&g.anim_left)?;
-        self.tracks[1].write_to(&g.anim_right)?;
-        self.tracks[2].write_to(&g.anim_bottom)?;
-        self.tracks[3].write_to(&g.anim_radius)?;
-        unsafe {
-            let c = &g.clip;
-            c.SetLeft(&g.anim_left)?;
-            c.SetRight(&g.anim_right)?;
-            c.SetBottom(&g.anim_bottom)?;
-            let r = &g.anim_radius;
-            c.SetTopLeftRadiusX(r)?;
-            c.SetTopLeftRadiusY(r)?;
-            c.SetTopRightRadiusX(r)?;
-            c.SetTopRightRadiusY(r)?;
-            c.SetBottomLeftRadiusX(r)?;
-            c.SetBottomLeftRadiusY(r)?;
-            c.SetBottomRightRadiusX(r)?;
-            c.SetBottomRightRadiusY(r)?;
-        }
-
-        if target == Target::Expanded {
-            // 展開：先放大可點擊範圍，動畫才不會被視窗區域切掉。
+        if grows {
+            // 變大：先放大可點擊範圍，動畫才不會被視窗區域切掉。
             self.kill_timer(TIMER_REGION);
-            self.set_hit_region(Target::Expanded);
+            self.set_hit_region(target);
         }
         self.gfx.commit()?;
         self.anim_start = Instant::now();
         self.target = target;
 
-        if target == Target::Collapsed {
-            // 收合：等動畫播完再縮小可點擊範圍。只在動畫期間存在的一次性計時器。
+        if !grows {
+            // 變小：等動畫播完再縮小可點擊範圍。只在動畫期間存在的一次性計時器。
             let end = self.tracks.iter().map(Track::end_time).fold(0.0, f32::max);
             unsafe { SetTimer(Some(self.hwnd), TIMER_REGION, (end * 1000.0).ceil() as u32, None) };
         }
         Ok(())
     }
 
+    /// 縮小動畫播完：縮小可點擊範圍；活動已結束的話拿掉活動文字。
+    fn on_shrink_done(&mut self) -> Result<()> {
+        self.set_hit_region(self.target);
+        if self.activity.is_none() {
+            self.gfx.show_activity(false)?;
+            self.gfx.commit()?;
+        }
+        Ok(())
+    }
+
     fn set_hit_region(&self, target: Target) {
+        let l = &self.layout;
         let rect = match target {
-            Target::Collapsed => self.layout.collapsed_hit_rect(),
-            Target::Expanded => self.layout.expanded_hit_rect(),
+            Target::Collapsed => l.capsule_hit_rect(&l.collapsed),
+            Target::Activity => l.capsule_hit_rect(&l.activity),
+            Target::Expanded => l.expanded_hit_rect(),
         };
         // 設定成功後區域歸系統管理，不用（也不能）自己刪除。
         unsafe {
@@ -496,7 +579,7 @@ impl App {
             self.tracking_mouse = unsafe { TrackMouseEvent(&mut tme) }.is_ok();
         }
         self.kill_timer(TIMER_COLLAPSE);
-        if self.target == Target::Collapsed && !self.expand_pending {
+        if self.target != Target::Expanded && !self.expand_pending {
             self.expand_pending = true;
             unsafe { SetTimer(Some(self.hwnd), TIMER_EXPAND, self.config.hover_delay_ms.max(1), None) };
         }
@@ -521,13 +604,20 @@ impl App {
                 self.expand()
             }
             TIMER_COLLAPSE => self.collapse(),
-            TIMER_REGION => {
-                self.set_hit_region(Target::Collapsed);
-                Ok(())
-            }
+            TIMER_REGION => self.on_shrink_done(),
             TIMER_CONFIG => self.reload_config(),
+            TIMER_ACTIVITY => self.end_activity(),
             id if id >= TIMER_MODULE_BASE => self.on_module_timer(id),
             _ => Ok(()),
+        }
+    }
+}
+
+/// 處理訊息時出錯：多半是繪製裝置失效，排程重建整條繪製管線。
+fn check(hwnd: HWND, result: Result<()>) {
+    if result.is_err() {
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_APP_RECOVER, WPARAM(0), LPARAM(0));
         }
     }
 }
@@ -542,27 +632,33 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         match msg {
             WM_MOUSEMOVE => (*app).on_mouse_move(),
             WM_MOUSELEAVE => (*app).on_mouse_leave(),
-            WM_LBUTTONUP => {
-                let _ = (*app).on_click(lp);
-            }
-            WM_TIMER => {
-                let _ = (*app).on_timer(wp.0);
-            }
+            WM_LBUTTONUP => check(hwnd, (*app).on_click(lp)),
+            WM_TIMER => check(hwnd, (*app).on_timer(wp.0)),
             WM_APP_WAKE => {
                 (*app).dispatch_token(wp.0, Event::Wake);
-                let _ = (*app).flush();
+                check(hwnd, (*app).flush());
             }
             WM_APP_CONFIG => {
                 SetTimer(Some(hwnd), TIMER_CONFIG, CONFIG_DEBOUNCE_MS, None);
             }
-            WM_APP_RELAYOUT => {
-                let _ = (*app).relayout();
+            WM_APP_RELAYOUT => check(hwnd, (*app).relayout()),
+            // 重建失敗就不再重試，等下一次出錯或螢幕改變時再試，避免無限迴圈
+            WM_APP_RECOVER => {
+                let _ = (*app).recover();
             }
             WM_DPICHANGED | WM_DISPLAYCHANGE => {
                 let _ = PostMessageW(Some(hwnd), WM_APP_RELAYOUT, WPARAM(0), LPARAM(0));
             }
+            // DWM 重新啟動（例如顯示卡驅動重置後）：舊的合成資源已失效
+            WM_DWMCOMPOSITIONCHANGED => {
+                let _ = PostMessageW(Some(hwnd), WM_APP_RECOVER, WPARAM(0), LPARAM(0));
+            }
             // 點擊時不搶走其他視窗的焦點。
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            // 開發版：中鍵手動觸發重建，用來測試重建流程（正式版沒有這個功能）。
+            WM_MBUTTONUP if cfg!(debug_assertions) => {
+                let _ = PostMessageW(Some(hwnd), WM_APP_RECOVER, WPARAM(0), LPARAM(0));
+            }
             // 原型階段：右鍵結束程式。
             WM_RBUTTONUP => {
                 let _ = DestroyWindow(hwnd);

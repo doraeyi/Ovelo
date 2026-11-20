@@ -106,8 +106,14 @@ impl Track {
         self.delay + self.spring.settle_time()
     }
 
-    /// 把這條軌道寫進 DirectComposition 動畫物件。物件會先 Reset，可重複使用。
-    pub fn write_to(&self, anim: &IDCompositionAnimation) -> Result<()> {
+    /// 把這條軌道寫進 DirectComposition 動畫物件，所有值再加上 `offset`
+    /// （內層裁切比外層內縮一個邊框寬度，用同一條軌道加位移即可）。物件會先 Reset，可重複使用。
+    pub fn write_to(&self, anim: &IDCompositionAnimation, offset: f32) -> Result<()> {
+        let shifted = Track { from: self.from + offset, to: self.to + offset, ..*self };
+        shifted.write_unshifted(anim)
+    }
+
+    fn write_unshifted(&self, anim: &IDCompositionAnimation) -> Result<()> {
         unsafe {
             anim.Reset()?;
             if self.delay > 0.0 {

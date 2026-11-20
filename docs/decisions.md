@@ -69,6 +69,40 @@
 
 **實測**：加入模組架構、設定檔監看與時鐘模組後，閒置 60 秒 CPU 仍為 0 ms，記憶體 6.15 → 6.3 MB。
 
+## 2026-11-20　即時活動是核心功能，模組透過 Context 觸發
+
+**決定**：`Context::show_activity(text, color, ms)`。收合時膠囊拉長顯示一行訊息；展開時顯示在面板上方的品牌列；
+時間到自動收回。新的活動取代舊的。滑鼠離開時如果活動還沒結束，會回到「活動」狀態而不是小膠囊。
+
+**理由**：之後的通知、Claude Code 任務完成、設定檔錯誤等功能都需要「不打擾但看得到」的提示，統一由核心管理形狀與時間。
+核心自己也用它：設定檔存檔後顯示「設定已套用」或「設定檔有誤，滑到這裡查看」。
+
+## 2026-11-20　淡邊框用雙層 clip + 1×1 surface 放大
+
+**決定**：外層 visual 用邊框色鋪滿，內層內容 visual 的 clip 內縮一個邊框寬度。兩層 clip 用同一組彈簧軌道、加減邊框寬度，
+邊框跟著動畫一起變形。邊框色只用一張 1×1 的 surface，以縮放鋪滿。
+
+**理由**：深色桌布上黑色膠囊幾乎看不見。若把邊框畫進背景 surface，形狀動畫時邊框不會跟著動；
+若用整張圖大小的 surface 鋪底色，會多佔約 0.5–1 MB 記憶體。1×1 surface 幾乎零成本。
+
+## 2026-11-20　裝置遺失：只重建繪圖層，合成層只建一次
+
+**決定**：繪製管線分兩層。合成層（DirectComposition 裝置、target、visual、clip、動畫）每個視窗只建一次；
+繪圖層（D3D、D2D、文字樣式、brush、所有 surface）透過 `IDCompositionSurfaceFactory` 接上。
+繪製或提交失敗、或收到 `WM_DWMCOMPOSITIONCHANGED` 時只重建繪圖層並重新排版，模組狀態保留。
+繪圖層重建後仍失敗，才整條連合成層一起重建。
+
+**理由（實測）**：第一版是整條重建，連續重建 30 次後 handle 從 180 漲到 1050、記憶體從 6 MB 漲到 74 MB。
+用 `examples/leakprobe.rs` 逐層測試後確認：D3D、D2D、DComp 裝置、surface 單獨重複建立都不洩漏，
+**只有「對同一個視窗重複建立 composition target」每次洩漏約 25 個 handle**，先拆 visual、Commit、
+`WaitForCommitCompletion`、清空 D3D context 都無效。改成 surface factory 架構後，重建 60 次 handle 維持 180，
+private bytes 在 16.6 MB 左右停住。
+
+**測試方式**：開發版（debug）在膠囊上按滑鼠中鍵會觸發重建；也可以用 PostMessage 送 `WM_MBUTTONUP` 給 `OveloCapsule` 視窗。
+正式版沒有這個入口。
+
+**未驗證**：本機無法觸發真正的顯示卡驅動重置（TDR）或 DWM 重啟，這兩種情況只驗證了重建流程本身。
+
 ## 2026-11-20　已知環境因素：本機每次建立視窗約 100 ms
 
 **現象**：在開發機上，`CreateWindowExW` 不論視窗樣式，每次都固定花約 100 ms，連同一行程的第二個視窗也一樣。行程內沒有被注入的外部 DLL，推測是其他程式掛了 out-of-context 的全域 hook。
