@@ -4,6 +4,7 @@
 mod config;
 mod fullscreen;
 mod gfx;
+mod ipc;
 mod layout;
 mod modules;
 mod spring;
@@ -61,6 +62,8 @@ const WM_APP_CONFIG: u32 = WM_APP + 3;
 const WM_APP_RECOVER: u32 = WM_APP + 4;
 /// AppBar 通知（全螢幕程式開啟／關閉）。
 const WM_APP_APPBAR: u32 = WM_APP + 5;
+/// 本機 API 收到通知請求（內容在 ipc::take_notices）。
+const WM_APP_NOTIFY: u32 = WM_APP + 6;
 /// 檔案總管重新啟動時系統廣播的訊息 id（執行時才知道），收到要重新註冊 AppBar。
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 /// 全螢幕期間累積的通知，離開後的摘要顯示多久。
@@ -769,6 +772,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 SetTimer(Some(hwnd), TIMER_CONFIG, CONFIG_DEBOUNCE_MS, None);
             }
             WM_APP_RELAYOUT => check(hwnd, (*app).relayout()),
+            WM_APP_NOTIFY => {
+                for n in ipc::take_notices() {
+                    let color = if n.danger { Color::Danger } else { Color::Accent };
+                    check(hwnd, (*app).start_activity(n.text, color, n.duration_ms));
+                }
+            }
             WM_APP_APPBAR if wp.0 as u32 == fullscreen::ABN_FULLSCREENAPP => {
                 check(hwnd, (*app).on_fullscreen_notice(lp.0 != 0));
             }
@@ -812,6 +821,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
 
 fn main() -> Result<()> {
     trace::init();
+    // 建立本機 API 管道；失敗代表已經有 Ovelo 在執行，直接結束，不要出現兩顆膠囊
+    let Some(server) = ipc::create_server() else {
+        return Ok(());
+    };
+    trace::mark("建立本機 API 管道");
     unsafe {
         // 失敗代表 manifest 已經設定過 DPI 模式，可以忽略。
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -871,6 +885,11 @@ fn main() -> Result<()> {
         trace::mark("通知模組啟動");
         config::watch(hwnd, WM_APP_CONFIG);
         trace::mark("啟動設定檔監看");
+        let hwnd_raw = hwnd.0 as isize;
+        ipc::serve(server, move || {
+            let _ = PostMessageW(Some(HWND(hwnd_raw as _)), WM_APP_NOTIFY, WPARAM(0), LPARAM(0));
+        });
+        trace::mark("啟動本機 API");
         trace::flush();
 
         // 沒有鍵盤輸入，不需要 TranslateMessage。

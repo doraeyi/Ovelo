@@ -126,6 +126,37 @@ private bytes 在 16.6 MB 左右停住。
 
 **未實測**：真正的遊戲（獨佔全螢幕）、瀏覽器影片按 F 全螢幕、PowerPoint 簡報模式。
 
+## 2026-11-23　本機 API 用 named pipe + 另一個主控台程式 ovelo-cli
+
+**決定**：Ovelo 開一條背景執行緒服務 named pipe `\\.\pipe\ovelo-<工作階段編號>`；請求用 TOML（沿用設定檔解析器）。
+指令列工具是另一個主控台程式 `ovelo-cli.exe`，和主程式共用 `app/src/ipc.rs`。建立管道時帶 `FILE_FLAG_FIRST_PIPE_INSTANCE`，順便做到單一執行個體。
+
+**理由**：
+- named pipe 不開 TCP 埠，不會被防火牆詢問、也不會被其他電腦連到；伺服器執行緒阻塞在 `ConnectNamedPipe`，沒有連線時零 CPU。
+- 沿用 TOML 解析器：零新依賴，錯誤訊息一致。
+- `ovelo.exe` 是視窗程式，PowerShell 不會等它結束、看不到輸出；獨立的主控台程式才能回報結果與結束代碼，讓腳本與 Claude Code hooks 判斷成功與否。
+
+**實測**：`ovelo-cli notify` 從執行到收到回應約 35 ms；8 個客戶端同時送出全部成功；第二個 Ovelo 啟動後自動結束；
+Ovelo 沒有執行時 `ovelo-cli` 回傳結束代碼 2。加入後閒置 CPU 仍為 0 ms、記憶體 6.73 MB；`ovelo-cli.exe` 130 KB。
+
+## 2026-11-23　日常使用版裝在 D:\Apps\Ovelo，與開發資料夾分開
+
+**決定**：`scripts/install-local.ps1` 把 release 版複製到 `D:\Apps\Ovelo\`（可用 `-InstallDir` 改），可選擇開機自動執行。
+`scripts/measure.ps1` 量測前會暫停任何執行中的 Ovelo，量完從原位置開回來。
+
+**理由**：使用者要邊開發邊使用。直接執行 `target\release\ovelo.exe` 會鎖住檔案，導致重新編譯失敗。
+
+**為什麼不是 `%LOCALAPPDATA%\Programs`**：一開始裝在那裡，前兩次安裝都能執行，第三次更新後被拒絕執行（存取被拒）。
+同一個檔案（Hash 相同）在 `D:\Workspace\...\target\release` 可以執行。這台開發機裝有 Trend Micro 安全代理程式，
+推測是它對 AppData 底下被替換過的未簽章執行檔有限制，但無法讀取它的紀錄確認。經使用者同意改裝到 D 槽。
+之後若要給其他人使用，應考慮程式碼簽章與正式安裝程式。
+
+**量測注意**：單一執行個體由管道判斷，行程被結束後系統要一點時間才回收管道，量測腳本會等管道消失再啟動測試版。
+有程式在全螢幕時膠囊會依設計隱藏，量測腳本會說明原因而不是只回報「沒有偵測到視窗」。
+
+**附帶驗證**：量測時剛好 Chrome 在全螢幕（前景視窗 `Chrome_WidgetWin_1` 蓋滿主螢幕、通知狀態 QUNS_BUSY），
+Ovelo 正確以隱藏狀態啟動。這補上了「瀏覽器全螢幕」這個原本未實測的情況（啟動時的判斷路徑）。
+
 ## 2026-11-20　已知環境因素：本機每次建立視窗約 100 ms
 
 **現象**：在開發機上，`CreateWindowExW` 不論視窗樣式，每次都固定花約 100 ms，連同一行程的第二個視窗也一樣。行程內沒有被注入的外部 DLL，推測是其他程式掛了 out-of-context 的全域 hook。

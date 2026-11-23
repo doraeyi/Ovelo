@@ -19,7 +19,7 @@
 - [ ] 追劇模式加強：滑鼠碰到頂端時浮出「還剩 N 分鐘・播完約 HH:MM」（需要音樂模組提供播放進度）
 
 ## 第 3 階段：專屬功能
-- [ ] 本機 API（named pipe）與 `ovelo notify` CLI
+- [x] 本機 API（named pipe）與 `ovelo-cli notify` 指令列工具（見 `docs/local-api.md`）；單一執行個體
 - [ ] `ovelo-bridge`：Claude Code status line 橋接（5 小時／每週用量），保留使用者原本的 status line
 - [ ] Claude Code hooks：任務完成、需要確認時通知
 - [ ] RustDesk 常用主機與一鍵來回切換（延伸為任意兩視窗快速切換）

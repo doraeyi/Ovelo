@@ -23,7 +23,31 @@ $root = Split-Path -Parent $PSScriptRoot
 $exe = Join-Path $root 'target\release\ovelo.exe'
 if (-not (Test-Path $exe)) { throw "找不到 $exe，請先執行 cargo build --release" }
 
-if (Get-Process ovelo -ErrorAction SilentlyContinue) { throw 'Ovelo 已經在執行中，請先結束它再量測' }
+# 已經有 Ovelo 在執行（通常是使用者的日常版，也可能是從開發資料夾直接開的）：
+# 先暫停，量完從同一個位置開回來。Ovelo 只能開一個，不暫停的話測試版會直接結束。
+$daily = $null
+$restoreDaily = $false
+foreach ($p in @(Get-Process ovelo -ErrorAction SilentlyContinue)) {
+    $daily = $p.Path
+    Stop-Process -Id $p.Id -Force
+    $p.WaitForExit(3000) | Out-Null
+    $restoreDaily = $true
+}
+# 如果暫停的是開發資料夾裡的那份，量測期間它的檔案就是測試對象，量完再開回來即可
+
+# 行程結束後，系統要一點時間才會回收它的本機 API 管道；管道還在時新的 Ovelo 會以為已經有人在執行而直接結束。
+# 等管道消失（最多 3 秒）再開始量測。
+$pipeWait = [Diagnostics.Stopwatch]::StartNew()
+while ($pipeWait.ElapsedMilliseconds -lt 3000 -and ([IO.Directory]::GetFiles('\\.\pipe\') | Where-Object { $_ -like '*\ovelo-*' })) {
+    Start-Sleep -Milliseconds 20
+}
+function Restore-Daily {
+    if ($script:restoreDaily) {
+        Start-Process $daily
+        $script:restoreDaily = $false
+        Write-Host '已重新啟動日常版 Ovelo'
+    }
+}
 
 Add-Type -Namespace Ovelo -Name Native -MemberDefinition @'
 [DllImport("user32.dll", CharSet = CharSet.Unicode)]
@@ -42,7 +66,16 @@ while ($sw.ElapsedMilliseconds -lt 5000) {
     if ($h -ne [IntPtr]::Zero -and [Ovelo.Native]::IsWindowVisible($h)) { $startupMs = $sw.ElapsedMilliseconds; break }
     Start-Sleep -Milliseconds 1
 }
-if ($null -eq $startupMs) { Stop-Process $proc -Force; throw '5 秒內沒有偵測到視窗' }
+if ($null -eq $startupMs) {
+    $exists = [Ovelo.Native]::FindWindowW('OveloCapsule', [NullString]::Value) -ne [IntPtr]::Zero
+    Stop-Process $proc -Force
+    Restore-Daily
+    if ($exists) {
+        # 有全螢幕程式（看影片、遊戲、瀏覽器 F11）時，膠囊會依設計隱藏
+        throw '視窗已建立但被隱藏：目前有程式在全螢幕，膠囊依設計自動隱藏。請離開全螢幕後再量測。'
+    }
+    throw '5 秒內沒有偵測到視窗'
+}
 
 try {
     # 等程式穩定（DLL 載入、首次合成完成）後再開始量閒置
@@ -59,6 +92,8 @@ try {
     $handles = $proc.HandleCount
 } finally {
     Stop-Process $proc -Force -ErrorAction SilentlyContinue
+    $proc.WaitForExit(3000) | Out-Null
+    Restore-Daily
 }
 
 $exeMb = [math]::Round((Get-Item $exe).Length / 1MB, 2)
