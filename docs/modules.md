@@ -32,6 +32,9 @@ Ovelo 的每個功能（時鐘、音樂、Claude 用量、RustDesk…）都是�
 | `Wake` | 你的背景執行緒呼叫了 `Waker::wake()` | 從 channel 取結果、重繪 |
 | `Click { x, y }` | 在模組範圍內按左鍵 | 座標是模組內的 DIP |
 
+另外，外部程式透過本機 API 的 `send` 指令送資料給模組時，會呼叫 `Module::receive(&Table, cx)`（預設不做事）。
+面板收起時也會呼叫；只讀自己認得的欄位。範例見 `crates/claude`（接收 Claude Code status line 的用量）。
+
 ## 三、效能規則（硬性）
 
 1. **不准輪詢。** 只用 `cx.set_timer`，而且只在真的需要時設。
@@ -50,6 +53,9 @@ Ovelo 的每個功能（時鐘、音樂、Claude 用量、RustDesk…）都是�
    ```
    背景執行緒也要是事件驅動（等系統通知、等 I/O），不准在裡面 `sleep` 迴圈輪詢。
 5. **不准引入 GUI 框架、async runtime、圖片解碼 crate**（見 CLAUDE.md 第 5 節）。
+6. **用 COM／WinRT 時**：背景執行緒可以自己 `CoInitializeEx(MTA)`／`CoUninitialize`；核心已在啟動時呼叫
+   `CoIncrementMTAUsage`，MTA 不會因為你的執行緒結束而被拆除（否則 windows crate 全域快取的 WinRT 工廠物件會失效，
+   導致之後存取違規，見 docs/decisions.md）。不要自己再做「讓 MTA 保持存在」的處理。
 
 ## 四、即時活動
 

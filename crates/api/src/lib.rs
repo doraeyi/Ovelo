@@ -11,6 +11,7 @@
 
 mod canvas;
 pub mod config;
+pub mod json;
 
 pub use canvas::{Align, Canvas, Color, Image, Rect, Resources, Size, TextStyle, Theme, rgb};
 pub use config::{Table, Value};
@@ -47,6 +48,8 @@ pub trait Context {
     /// 給背景執行緒用的喚醒器。
     fn waker(&self) -> Waker;
     /// 即時活動：膠囊往兩側拉長，顯示一行訊息，`duration_ms` 後自動收回。
+    /// `duration_ms` 為 0 時停留到使用者展開面板看過為止（用於「需要使用者回應」這類不能錯過的事）。
+    /// 面板展開時，訊息以醒目的標籤顯示在面板頂端並閃兩下。
     /// 面板收起時也能用（這正是它的用途）。新的活動會取代正在顯示的活動。
     /// `color` 是訊息前小圓點的顏色，通常用 `Accent`（一般）或 `Danger`（警告）。
     fn show_activity(&mut self, text: &str, color: Color, duration_ms: u32);
@@ -68,6 +71,11 @@ pub trait Module {
     }
 
     fn event(&mut self, event: Event, cx: &mut dyn Context);
+
+    /// 外部程式透過本機 API 送資料給這個模組（`ovelo-cli` 或 `cmd = "send"` 的請求，見 docs/local-api.md）。
+    /// `data` 是整則請求（含 `cmd`、`module` 欄位），只讀自己認得的欄位、忽略其他。
+    /// 面板收起時也會呼叫；需要畫面更新時呼叫 `cx.request_redraw()`，展開時才會真的畫。
+    fn receive(&mut self, _data: &Table, _cx: &mut dyn Context) {}
 
     /// 畫出模組內容。Canvas 已經填好背景色，座標原點是模組左上角（DIP）。
     fn draw(&mut self, canvas: &mut Canvas);

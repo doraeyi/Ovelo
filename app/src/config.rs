@@ -40,7 +40,7 @@ border = "#34343E"      # 膠囊外圈細邊框，深色桌布上靠它辨識；
 
 [modules]
 # 展開面板要顯示哪些模組，依順序由左到右排列。
-# 目前可用：clock（時鐘）、media（音樂控制與音量）
+# 目前可用：clock（時鐘）、media（音樂控制與音量）、claude（Claude 用量，需搭配 Claude Code 設定，見 docs/claude-code.md）
 enabled = ["clock", "media"]
 
 [module.clock]
@@ -50,6 +50,14 @@ show_date = true    # 是否顯示日期與星期
 [module.media]
 announce = true     # 換歌時用即時活動顯示「♪ 曲名 – 歌手」
 show_volume = true  # 在音樂卡片底部顯示系統音量條：點音量條設定音量、點喇叭切換靜音
+
+[module.claude]
+alerts = true       # 5 小時用量達 80%、95%，每週用量達 90% 時用即時活動提醒
+# 主動查詢用量：執行 claude -p 送一則極短的 Haiku 訊息讀取用量（Claude 桌面 App 不會執行 status line 時需要）。
+# 每次約消耗 0.0014 美元的額度；最多 10 分鐘一次，只在展開面板或 Claude 剛回應完、而且 5 小時週期進行中才查。
+# 需要先在終端機執行 claude /login。
+probe = false
+# claude_path = 'C:\path\to\claude.exe'   # 通常不用填，會自動找 Claude 桌面 App 內建或 PATH 上的 claude.exe
 "##;
 
 #[derive(Clone, Debug, PartialEq)]

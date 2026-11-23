@@ -1,0 +1,12 @@
+[package]
+name = "ovelo-claude"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ovelo Claude 用量模組：顯示 Claude Code 回報的 5 小時與每週用量"
+
+[lints]
+workspace = true
+
+[dependencies]
+ovelo-api = { path = "../api" }

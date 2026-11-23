@@ -27,7 +27,8 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::DirectComposition::{
     DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, DCOMPOSITION_BORDER_MODE_HARD, DCompositionCreateDevice2,
     IDCompositionAnimation, IDCompositionDesktopDevice, IDCompositionRectangleClip, IDCompositionScaleTransform,
-    IDCompositionSurface, IDCompositionSurfaceFactory, IDCompositionTarget, IDCompositionVisual2,
+    IDCompositionEffectGroup, IDCompositionSurface, IDCompositionSurfaceFactory, IDCompositionTarget,
+    IDCompositionVisual2,
 };
 use windows::Win32::Graphics::DirectWrite::{DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory, IDWriteFactory};
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM};
@@ -99,6 +100,9 @@ pub struct Gfx {
     background: Option<IDCompositionSurface>,
     activity: SlotVisual,
     activity_attached: bool,
+    /// 活動的透明度效果與閃爍動畫（面板展開時收到通知，閃兩下吸引注意）。由 DWM 執行，不佔 CPU。
+    activity_fx: IDCompositionEffectGroup,
+    activity_blink: IDCompositionAnimation,
     /// 文字轉 UTF-16 用的共用緩衝區，長到夠大之後就不再配置。
     scratch: Vec<u16>,
 }
@@ -154,6 +158,10 @@ impl Gfx {
             target.SetRoot(&root)?;
 
             let activity = SlotVisual { visual: dcomp.CreateVisual()?, surface: None, size: Size::default() };
+            let activity_fx = dcomp.CreateEffectGroup()?;
+            activity_fx.SetOpacity2(1.0)?;
+            activity.visual.SetEffect(&activity_fx)?;
+            let activity_blink = dcomp.CreateAnimation()?;
             let anims = [
                 dcomp.CreateAnimation()?,
                 dcomp.CreateAnimation()?,
@@ -181,6 +189,8 @@ impl Gfx {
                 background: None,
                 activity,
                 activity_attached: false,
+                activity_fx,
+                activity_blink,
                 scratch: Vec::with_capacity(128),
             };
             gfx.draw_border_color(theme.border)?;
@@ -357,15 +367,39 @@ impl Gfx {
         Ok(())
     }
 
-    pub fn draw_activity(&mut self, l: &Layout, text: &str, dot: Color) -> Result<()> {
+    /// 畫活動內容。`prominent`：面板展開時用醒目的標籤樣式（彩色外框的膠囊），
+    /// 否則（收合時膠囊本身就拉長了）用簡潔樣式。
+    pub fn draw_activity(&mut self, l: &Layout, text: &str, dot: Color, prominent: bool) -> Result<()> {
         let Some(surface) = self.activity.surface.clone() else { return Ok(()) };
         let size = self.activity.size;
         self.with_canvas(&surface, l, size, |c| {
             c.fill(Rect::new(0.0, 0.0, size.w, size.h), Color::Background, 0.0);
+            if prominent {
+                let (x, y, h) = (6.0, 4.0, size.h - 8.0);
+                let w = size.w - 12.0;
+                c.fill(Rect::new(x, y, w, h), dot, h / 2.0);
+                c.fill(Rect::new(x + 1.5, y + 1.5, w - 3.0, h - 3.0), Color::Surface, (h - 3.0) / 2.0);
+            }
             let d = 7.0;
             c.fill(Rect::new(16.0, (size.h - d) / 2.0, d, d), dot, d / 2.0);
             c.text(text, Rect::new(32.0, 0.0, size.w - 48.0, size.h), TextStyle::Label, Color::Text, Align::Leading);
         })
+    }
+
+    /// 活動閃兩下（透明度 0.2 ↔ 1），約 0.6 秒，由 DWM 執行。不提交。
+    pub fn blink_activity(&self) -> Result<()> {
+        let a = &self.activity_blink;
+        let (lo, hi, step) = (0.2f32, 1.0f32, 0.15f64);
+        let slope = (hi - lo) / step as f32;
+        unsafe {
+            a.Reset()?;
+            a.AddCubic(0.0, hi, -slope, 0.0, 0.0)?;
+            a.AddCubic(step, lo, slope, 0.0, 0.0)?;
+            a.AddCubic(step * 2.0, hi, -slope, 0.0, 0.0)?;
+            a.AddCubic(step * 3.0, lo, slope, 0.0, 0.0)?;
+            a.End(step * 4.0, hi)?;
+            self.activity_fx.SetOpacity(a)
+        }
     }
 
     /// 掛上或拿掉活動 visual（不提交）。

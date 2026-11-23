@@ -41,6 +41,16 @@ duration_ms = 3000      # 500 到 30000，可省略
 cmd = "ping"
 ```
 
+```toml
+# 把資料交給指定模組（Module::receive），模組只讀自己認得的欄位
+cmd = "send"
+module = "claude"
+five_hour_pct = 23.5
+five_hour_resets_at = 1738425600
+```
+
+`send` 的欄位值只能是字串、整數、小數、true/false。模組沒有啟用時，資料會被直接忽略（仍回 `ok`）。
+
 - **回應**：成功是 `ok`（`ping` 會回 `ok Ovelo <版本>`）；失敗是 `error: <繁體中文原因>`。
 - 同時有多個客戶端時，後來的會收到 `ERROR_PIPE_BUSY`，用 `WaitNamedPipeW` 等待後重試即可（`ovelo-cli` 已處理）。
 

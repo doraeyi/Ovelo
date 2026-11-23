@@ -3,24 +3,36 @@
 //! 用法：
 //!   ovelo-cli notify <文字> [--danger] [--ms <毫秒>]
 //!   ovelo-cli ping
+//!   ovelo-cli hook          （給 Claude Code hooks 用，從 stdin 讀事件）
+//!   ovelo-cli statusline    （給 Claude Code status line 用，從 stdin 讀資料）
 //!
 //! 結束代碼：0 成功、1 參數或請求錯誤、2 Ovelo 沒有在執行。
+//! hook 與 statusline 一律回傳 0：它們跑在 Claude Code 裡面，Ovelo 沒開或出錯都不能影響 Claude Code。
 //!
 //! 為什麼不直接用 ovelo.exe：ovelo.exe 是視窗程式，PowerShell 執行它時不會等它結束，
 //! 也看不到錯誤訊息；這個主控台程式會等回應並印出結果，Claude Code 的 hooks 等腳本也能判斷成功與否。
 
-#[path = "../ipc.rs"]
+#[path = "../../ipc.rs"]
 mod ipc;
+
+mod claude;
+
+use ovelo_api::json;
+
+use std::io::Read as _;
 
 use ipc::{ClientError, DEFAULT_DURATION_MS, Notice, Request};
 
 const USAGE: &str = "用法：
-  ovelo-cli notify <文字> [--danger] [--ms <毫秒>]   讓膠囊顯示一則通知
+  ovelo-cli notify <文字> [--danger] [--ms <毫秒> | --sticky]   讓膠囊顯示一則通知
   ovelo-cli ping                                    確認 Ovelo 是否在執行
+  ovelo-cli hook                                    Claude Code hooks 用（從 stdin 讀事件）
+  ovelo-cli statusline                              Claude Code status line 用（從 stdin 讀資料）
 
 選項：
   --danger    紅點（警告），預設是強調色
   --ms <n>    顯示多久，500 到 30000 毫秒，預設 3000
+  --sticky    一直停留，直到你把滑鼠移到膠囊上展開面板看過為止
 
 範例：
   ovelo-cli notify \"Claude 任務完成\"
@@ -37,6 +49,7 @@ fn parse_args(args: &[String]) -> Result<Request, String> {
             while let Some(a) = rest.next() {
                 match a.as_str() {
                     "--danger" => danger = true,
+                    "--sticky" => duration_ms = 0,
                     "--ms" => {
                         let v = rest.next().ok_or("--ms 後面要接毫秒數")?;
                         duration_ms = v.parse().map_err(|_| format!("--ms 的值「{v}」不是數字"))?;
@@ -54,8 +67,86 @@ fn parse_args(args: &[String]) -> Result<Request, String> {
     }
 }
 
+/// 讀 stdin（Claude Code 傳來的 JSON），最多 1 MB。
+fn read_stdin_json() -> Option<json::Json> {
+    let mut buf = Vec::new();
+    std::io::stdin().take(1 << 20).read_to_end(&mut buf).ok()?;
+    json::parse(&decode_text(&buf)).ok()
+}
+
+/// Claude Code（Node）送的是 UTF-8；但從 Windows PowerShell 手動測試時可能帶 BOM 或是 UTF-16，都接受。
+fn decode_text(bytes: &[u8]) -> String {
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = rest.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+        return String::from_utf16_lossy(&units);
+    }
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn now_unix() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// 記下最後一次被 Claude Code 呼叫的狀況，排查「為什麼沒反應」用。
+/// 每種指令只有一個檔案、每次覆寫，不會越長越大：%LOCALAPPDATA%\Ovelo\last-<指令>.txt
+fn record_last(kind: &str, summary: &str) {
+    let Some(base) = std::env::var_os("LOCALAPPDATA") else { return };
+    let dir = std::path::PathBuf::from(base).join("Ovelo");
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join(format!("last-{kind}.txt")), format!("unix={}\n{summary}\n", now_unix()));
+}
+
+fn ipc_outcome(r: &Result<String, ClientError>) -> &str {
+    match r {
+        Ok(reply) => reply,
+        Err(ClientError::NotRunning) => "Ovelo 沒有在執行",
+        Err(ClientError::Io(_)) => "連線失敗",
+    }
+}
+
+/// Claude Code hook：決定要不要通知，送出後一律結束代碼 0。
+fn run_hook() -> ! {
+    let j = read_stdin_json();
+    let event = j.as_ref().and_then(|j| j.str(&["hook_event_name"])).unwrap_or("（讀不到事件）").to_owned();
+    let outcome = match j.as_ref().and_then(claude::hook_notice) {
+        Some(notice) => {
+            let text = notice.text.clone();
+            format!("通知「{text}」：{}", ipc_outcome(&ipc::send(&Request::Notify(notice))))
+        }
+        None => "不需要通知".into(),
+    };
+    if let Some(req) = j.as_ref().and_then(claude::activity_request) {
+        let _ = ipc::send(&req);
+    }
+    record_last("hook", &format!("event={event}\n{outcome}"));
+    std::process::exit(0);
+}
+
+/// Claude Code status line：把用量送給 Ovelo，並印出狀態列文字。
+fn run_statusline() -> ! {
+    match read_stdin_json() {
+        Some(j) => {
+            let outcome = match claude::usage_request(&j, now_unix()) {
+                Some(req) => format!("送出用量：{}", ipc_outcome(&ipc::send(&req))),
+                None => "沒有 rate_limits（不是訂閱方案，或這個工作階段還沒有回應過）".into(),
+            };
+            let text = claude::status_text(&j);
+            record_last("statusline", &format!("{outcome}\n顯示：{text}"));
+            println!("{text}");
+        }
+        None => record_last("statusline", "讀不到 stdin 的 JSON"),
+    }
+    std::process::exit(0);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
+        Some("hook") => run_hook(),
+        Some("statusline") => run_statusline(),
+        _ => {}
+    }
     let req = match parse_args(&args) {
         Ok(r) => r,
         Err(e) => {

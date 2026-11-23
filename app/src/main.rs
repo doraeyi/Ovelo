@@ -18,6 +18,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateRectRgnIndirect, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, SetWindowRgn,
 };
+use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
@@ -62,7 +63,7 @@ const WM_APP_CONFIG: u32 = WM_APP + 3;
 const WM_APP_RECOVER: u32 = WM_APP + 4;
 /// AppBar 通知（全螢幕程式開啟／關閉）。
 const WM_APP_APPBAR: u32 = WM_APP + 5;
-/// 本機 API 收到通知請求（內容在 ipc::take_notices）。
+/// 本機 API 收到請求（內容在 ipc::take_inbound）。
 const WM_APP_NOTIFY: u32 = WM_APP + 6;
 /// 檔案總管重新啟動時系統廣播的訊息 id（執行時才知道），收到要重新註冊 AppBar。
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
@@ -98,8 +99,16 @@ fn module_timer_id(token: usize, id: u8) -> usize {
     TIMER_MODULE_BASE + token * MAX_TIMERS as usize + id as usize
 }
 
-/// 模組要求顯示的即時活動：文字、圓點顏色、顯示多久。
+/// 模組要求顯示的即時活動：文字、圓點顏色、顯示多久（0 = 停留到使用者展開面板看過為止）。
 type ActivityRequest = (String, Color, u32);
+
+/// 正在顯示的即時活動。
+struct ActiveNotice {
+    text: String,
+    color: Color,
+    /// 停留到使用者展開面板看過為止（例如「Claude 需要你回應」），沒有自動收回的時間。
+    sticky: bool,
+}
 
 /// 核心提供給模組的 Context。
 struct ModuleCx<'a> {
@@ -155,8 +164,8 @@ struct App {
     target: Target,
     /// 模組是否看得到。展開動畫開始前設為 true，收合動畫開始後設為 false。
     visible: bool,
-    /// 正在顯示的即時活動（文字、圓點顏色）。
-    activity: Option<(String, Color)>,
+    /// 正在顯示的即時活動。
+    activity: Option<ActiveNotice>,
     /// 模組在事件處理中要求的即時活動，處理完事件後才開始顯示。
     pending_activity: Option<ActivityRequest>,
     spring_open: Spring,
@@ -322,8 +331,8 @@ impl App {
         }
         self.draw_dirty()?;
         self.gfx.place_activity(&self.layout)?;
-        if let Some((text, color)) = &self.activity {
-            self.gfx.draw_activity(&self.layout, text, *color)?;
+        if let Some(a) = &self.activity {
+            self.gfx.draw_activity(&self.layout, &a.text, a.color, self.target == Target::Expanded)?;
         }
 
         // 排版後直接停在目前的目標狀態，不播動畫。
@@ -376,6 +385,23 @@ impl App {
             activity: &mut self.pending_activity,
         };
         slot.module.event(event, &mut cx);
+    }
+
+    /// 把本機 API 收到的資料交給指定模組。模組沒有啟用時直接忽略。
+    fn deliver(&mut self, module_id: &str, data: &ovelo_api::Table) -> Result<()> {
+        let Some(slot) = self.slots.iter_mut().find(|s| s.module.id() == module_id) else {
+            return Ok(());
+        };
+        let mut cx = ModuleCx {
+            hwnd: self.hwnd,
+            token: slot.token,
+            visible: self.visible,
+            dirty: &mut slot.dirty,
+            timers: &mut slot.timers,
+            activity: &mut self.pending_activity,
+        };
+        slot.module.receive(data, &mut cx);
+        self.flush()
     }
 
     fn dispatch_token(&mut self, token: usize, event: Event) {
@@ -456,7 +482,8 @@ impl App {
 
     // ── 即時活動 ──────────────────────────────────────────
 
-    /// 顯示一則即時活動。收合時膠囊會拉長；展開時顯示在面板上方的品牌列。新的取代舊的。
+    /// 顯示一則即時活動。收合時膠囊會拉長；展開時在面板頂端顯示醒目的標籤並閃兩下。新的取代舊的。
+    /// `ms` 為 0 代表停留到使用者展開面板看過為止。
     /// 全螢幕期間不顯示，先記下來，離開全螢幕後一次告訴使用者。
     fn start_activity(&mut self, text: String, color: Color, ms: u32) -> Result<()> {
         if self.fullscreen {
@@ -464,14 +491,32 @@ impl App {
             self.deferred_last = Some((text, color));
             return Ok(());
         }
-        self.gfx.draw_activity(&self.layout, &text, color)?;
+        let expanded = self.target == Target::Expanded;
+        self.gfx.draw_activity(&self.layout, &text, color, expanded)?;
         self.gfx.show_activity(true)?;
-        self.activity = Some((text, color));
-        unsafe { SetTimer(Some(self.hwnd), TIMER_ACTIVITY, ms.max(500), None) };
-        if self.target == Target::Collapsed {
-            self.animate_to(Target::Activity)
+        let sticky = ms == 0;
+        self.activity = Some(ActiveNotice { text, color, sticky });
+        if sticky {
+            self.kill_timer(TIMER_ACTIVITY);
         } else {
-            self.gfx.commit()
+            unsafe { SetTimer(Some(self.hwnd), TIMER_ACTIVITY, ms.max(500), None) };
+        }
+        match self.target {
+            Target::Collapsed => self.animate_to(Target::Activity),
+            Target::Expanded => {
+                // 展開時小小一行字很容易漏看：閃兩下
+                self.gfx.blink_activity()?;
+                self.gfx.commit()
+            }
+            Target::Activity => self.gfx.commit(),
+        }
+    }
+
+    /// 展開／收合時，活動在醒目樣式（展開）與簡潔樣式（收合時膠囊已拉長）之間切換。不提交。
+    fn restyle_activity(&mut self, expanded: bool) -> Result<()> {
+        match &self.activity {
+            Some(a) => self.gfx.draw_activity(&self.layout, &a.text, a.color, expanded),
+            None => Ok(()),
         }
     }
 
@@ -537,7 +582,12 @@ impl App {
         }
         self.expand_pending = false;
         self.tracking_mouse = false;
-        self.activity = None;
+        // 停留型的活動（例如「Claude 需要你回應」）使用者還沒看到，不能因為進入全螢幕就消失：算進延後的通知裡。
+        // 一般活動時間到本來就會消失，直接收掉。
+        if let Some(a) = self.activity.take().filter(|a| a.sticky) {
+            self.deferred += 1;
+            self.deferred_last = Some((a.text, a.color));
+        }
         self.gfx.show_activity(false)?;
 
         self.target = Target::Collapsed;
@@ -598,11 +648,17 @@ impl App {
             // 在動畫提交前畫好，展開的第一幀就是最新內容
             self.draw_dirty()?;
         }
+        self.restyle_activity(true)?;
         self.animate_to(Target::Expanded)?;
         self.flush()
     }
 
     fn collapse(&mut self) -> Result<()> {
+        // 停留型的通知：使用者已經展開看過了，收合時一起收掉
+        if self.activity.as_ref().is_some_and(|a| a.sticky) {
+            self.activity = None;
+        }
+        self.restyle_activity(false)?;
         self.animate_to(self.rest_target())?;
         if self.visible {
             self.visible = false;
@@ -773,9 +829,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_APP_RELAYOUT => check(hwnd, (*app).relayout()),
             WM_APP_NOTIFY => {
-                for n in ipc::take_notices() {
-                    let color = if n.danger { Color::Danger } else { Color::Accent };
-                    check(hwnd, (*app).start_activity(n.text, color, n.duration_ms));
+                for item in ipc::take_inbound() {
+                    match item {
+                        ipc::Inbound::Notice(n) => {
+                            let color = if n.danger { Color::Danger } else { Color::Accent };
+                            check(hwnd, (*app).start_activity(n.text, color, n.duration_ms));
+                        }
+                        ipc::Inbound::Send { module, data } => check(hwnd, (*app).deliver(&module, &data)),
+                    }
                 }
             }
             WM_APP_APPBAR if wp.0 as u32 == fullscreen::ABN_FULLSCREENAPP => {
@@ -831,6 +892,10 @@ fn main() -> Result<()> {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // Ovelo 沒有任何文字輸入。停用輸入法，避免系統在建立第一個視窗時初始化輸入法框架。
         let _ = ImmDisableIME(u32::MAX);
+        // 讓 COM 的 MTA 在整個程式執行期間都存在。windows crate 會把 WinRT 的工廠物件快取在全域變數；
+        // 若某個模組的背景執行緒結束時 CoUninitialize 讓 MTA 完全拆除，快取的物件就失效，
+        // 之後別的模組（或重新加入的同一個模組）再用就會存取違規。見 docs/decisions.md。
+        let _ = CoIncrementMTAUsage();
         trace::mark("設定 DPI、停用輸入法");
 
         config::ensure_exists();

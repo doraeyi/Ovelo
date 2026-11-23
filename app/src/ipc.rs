@@ -14,6 +14,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use ovelo_api::config::parse;
+use ovelo_api::{Table, Value};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
 };
@@ -44,10 +45,19 @@ pub struct Notice {
     pub duration_ms: u32,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Request {
     Ping,
     Notify(Notice),
+    /// 把資料交給指定模組（`Module::receive`）。`data` 是整則請求，模組只讀自己認得的欄位。
+    Send { module: String, data: Table },
+}
+
+/// 伺服器收到、還沒交給主執行緒處理的項目。
+#[derive(Debug)]
+pub enum Inbound {
+    Notice(Notice),
+    Send { module: String, data: Table },
 }
 
 fn pipe_name() -> Vec<u16> {
@@ -78,12 +88,25 @@ pub fn parse_request(src: &str) -> Result<Request, String> {
             };
             let duration_ms = match t.int("duration_ms")? {
                 None => DEFAULT_DURATION_MS,
+                // 0：停留到使用者展開面板看過為止
+                Some(0) => 0,
                 Some(ms) if (MIN_DURATION_MS..=MAX_DURATION_MS).contains(&ms) => ms as u32,
-                Some(ms) => return Err(format!("duration_ms = {ms} 超出範圍，請填 {MIN_DURATION_MS} 到 {MAX_DURATION_MS}")),
+                Some(ms) => {
+                    return Err(format!(
+                        "duration_ms = {ms} 超出範圍，請填 {MIN_DURATION_MS} 到 {MAX_DURATION_MS}，或 0（停留到展開面板看過為止）"
+                    ));
+                }
             };
             Ok(Request::Notify(Notice { text, danger, duration_ms }))
         }
-        Some(other) => Err(format!("不認得的指令「{other}」，可用：notify、ping")),
+        Some("send") => {
+            let module = t.str("module")?.ok_or("send 需要 module")?;
+            if module.is_empty() || !module.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+                return Err(format!("module「{module}」不是合法的模組 id"));
+            }
+            Ok(Request::Send { module: module.to_owned(), data: t.clone() })
+        }
+        Some(other) => Err(format!("不認得的指令「{other}」，可用：notify、send、ping")),
         None => Err("請求少了 cmd".into()),
     }
 }
@@ -107,9 +130,33 @@ fn toml_string(s: &str) -> String {
     out
 }
 
+fn toml_value(v: &Value) -> Option<String> {
+    match v {
+        Value::Str(s) => Some(toml_string(s)),
+        Value::Int(n) => Some(n.to_string()),
+        // 一定要帶小數點，否則讀回來會變成整數
+        Value::Float(f) if f.is_finite() => Some(format!("{f:?}")),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
 pub fn encode(req: &Request) -> String {
     match req {
         Request::Ping => "cmd = \"ping\"\n".into(),
+        Request::Send { module, data } => {
+            let mut out = format!("cmd = \"send\"\nmodule = {}\n", toml_string(module));
+            for key in data.keys().filter(|k| *k != "cmd" && *k != "module") {
+                // key 只允許英數、_、-，否則略過（不能讓 key 破壞格式）
+                if !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+                    continue;
+                }
+                if let Some(v) = data.get(key).and_then(toml_value) {
+                    out.push_str(&format!("{key} = {v}\n"));
+                }
+            }
+            out
+        }
         Request::Notify(n) => format!(
             "cmd = \"notify\"\ntext = {}\ncolor = \"{}\"\nduration_ms = {}\n",
             toml_string(&n.text),
@@ -121,12 +168,23 @@ pub fn encode(req: &Request) -> String {
 
 // ── 伺服器（ovelo.exe）──────────────────────────────────────
 
-/// 收到、還沒交給主執行緒的通知。
-static INBOX: Mutex<VecDeque<Notice>> = Mutex::new(VecDeque::new());
+/// 收到、還沒交給主執行緒的項目。
+static INBOX: Mutex<VecDeque<Inbound>> = Mutex::new(VecDeque::new());
 
-/// 主執行緒收到 `msg` 後呼叫，取走所有待處理的通知。
-pub fn take_notices() -> Vec<Notice> {
+/// 主執行緒收到通知訊息後呼叫，取走所有待處理的項目。
+pub fn take_inbound() -> Vec<Inbound> {
     INBOX.lock().map(|mut q| q.drain(..).collect()).unwrap_or_default()
+}
+
+fn push_inbound(item: Inbound, notify_main: &impl Fn()) {
+    if let Ok(mut q) = INBOX.lock() {
+        // 主執行緒卡住時不讓佇列無限長大
+        if q.len() >= 64 {
+            q.pop_front();
+        }
+        q.push_back(item);
+    }
+    notify_main();
 }
 
 /// 已建立、還沒開始服務的管道。
@@ -170,10 +228,11 @@ pub fn serve(server: Server, notify_main: impl Fn() + Send + 'static) {
                     Ok(src) => match parse_request(src) {
                         Ok(Request::Ping) => format!("ok Ovelo {}", env!("CARGO_PKG_VERSION")),
                         Ok(Request::Notify(n)) => {
-                            if let Ok(mut q) = INBOX.lock() {
-                                q.push_back(n);
-                            }
-                            notify_main();
+                            push_inbound(Inbound::Notice(n), &notify_main);
+                            "ok".into()
+                        }
+                        Ok(Request::Send { module, data }) => {
+                            push_inbound(Inbound::Send { module, data }, &notify_main);
                             "ok".into()
                         }
                         Err(e) => format!("error: {e}"),
@@ -287,6 +346,21 @@ mod tests {
             let e = parse_request(src).unwrap_err();
             assert!(e.contains(expect), "{src:?} → {e}");
         }
+    }
+
+    #[test]
+    fn send_round_trips_and_validates_module() {
+        let src = "cmd = \"send\"\nmodule = \"claude\"\nfive_hour_pct = 23.5\nfive_hour_resets_at = 1738425600\nmodel = \"Opus\"\n";
+        let req = parse_request(src).unwrap();
+        let Request::Send { module, data } = &req else { panic!() };
+        assert_eq!(module, "claude");
+        assert_eq!(data.float("five_hour_pct"), Ok(Some(23.5)));
+        assert_eq!(data.int("five_hour_resets_at"), Ok(Some(1738425600)));
+        // 整數百分比也要能正確往返（50.0 不能變成 50 整數之外的東西）
+        let again = parse_request(&encode(&req)).unwrap();
+        assert_eq!(again, req);
+        assert!(parse_request("cmd = \"send\"").unwrap_err().contains("module"));
+        assert!(parse_request("cmd = \"send\"\nmodule = \"Bad Id\"").unwrap_err().contains("不是合法"));
     }
 
     #[test]

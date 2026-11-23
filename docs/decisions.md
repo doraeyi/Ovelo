@@ -139,6 +139,58 @@ private bytes 在 16.6 MB 左右停住。
 **實測**：`ovelo-cli notify` 從執行到收到回應約 35 ms；8 個客戶端同時送出全部成功；第二個 Ovelo 啟動後自動結束；
 Ovelo 沒有執行時 `ovelo-cli` 回傳結束代碼 2。加入後閒置 CPU 仍為 0 ms、記憶體 6.73 MB；`ovelo-cli.exe` 130 KB。
 
+## 2026-11-23　Claude Code 整合走 ovelo-cli + 本機 API，不讀 Claude 的檔案
+
+**決定**：
+- 完成／需要回應提醒：Claude Code 的 `Stop`、`Notification` hook 以 exec 形式執行 `ovelo-cli hook`，由它決定要不要通知。
+- 用量：Claude Code 的 status line 執行 `ovelo-cli statusline`，把官方 `rate_limits` 透過本機 API 的新指令 `send`
+  交給 `claude` 模組（新增的 `Module::receive`），同時印出狀態列文字。
+- JSON 用 ovelo-cli 內建的小型解析器（約 150 行），不引入 serde。
+
+**理由**：status line 的 `rate_limits` 是官方提供、Pro/Max/Ultra 都有的資料；不需要讀 Claude 的對話紀錄或登入憑證。
+`send` 是通用機制，之後的外掛也能用同一條路把資料送進模組。exec 形式不經過 shell，啟動最快。
+
+**實測**：hook 的完成與權限提醒、status line 的用量卡片與 80% 警告都以模擬資料驗證；
+從 Windows PowerShell 管線送入時曾因編碼讀不到資料，已讓 ovelo-cli 接受 BOM 與 UTF-16。
+加入後閒置 CPU 0 ms、記憶體 8.06 MB；ovelo-cli.exe 208 KB。
+
+**未驗證**：真實 Claude Code 工作階段送來的資料（需要寫入使用者的 Claude Code 設定）。
+
+## 2026-11-23　啟動時 CoIncrementMTAUsage，讓 COM 的 MTA 在整個程式期間存在
+
+**問題**：從設定檔拿掉音樂模組、約 1 分鐘後再加回來，Ovelo 存取違規當掉（`0xc0000005`，偏移 `0x2bb77`，可穩定重現）。
+
+**原因（以反組譯確認）**：當掉的指令是透過一個**全域變數**裡的 COM 指標呼叫函式表第 7 個方法，對應音樂模組取得媒體管理器的
+`RequestAsync`。`windows` crate 會把 WinRT 的工廠物件快取在全域變數；音樂模組的背景執行緒結束時呼叫 `CoUninitialize`，
+而整個程式只有它用 COM，MTA 就被完全拆除，快取的工廠物件失效。系統過一段時間才卸載相關元件，
+所以 4 秒內加回不會當，等約 1 分鐘才會。
+
+**決定**：核心在 `main` 一開始呼叫 `CoIncrementMTAUsage()`（微軟建議的做法），MTA 在整個程式執行期間都不會被拆除。
+修在核心而不是音樂模組，因為任何用到 WinRT 的模組都可能踩到同一個問題。
+
+**驗證**：修正前「拿掉 → 等 70 秒 → 加回」必定當掉；修正後同樣步驟正常，加回的音樂模組運作正常。
+
+**怎麼查的**（之後遇到類似當機可以照做）：Windows 事件檢視器的「Application Error」會給出例外代碼與偏移量；
+用 `dumpbin /disasm /range:<基底+偏移>` 反組譯 release 版當掉位置附近的指令，從指令形狀推斷是哪個呼叫。
+
+## 2026-11-23　Claude 用量：桌面 App 用「探測」取得
+
+**背景**：Claude 桌面 App 不執行 status line；登入由桌面 App 保管，終端機版 Claude Code 的憑證檔沒有 token；
+本機也沒有任何快取或對話紀錄存有用量。Claude Session Browser 也因為終端機版登入過期，從 10/19 起就沒拿到用量。
+
+**決定**：`claude` 模組在設定 `probe = true` 時，執行 `claude -p --model haiku … -- "Reply with just: ok"`，
+從 stream-json 輸出的 `rate_limit_event.rate_limit_info.unifiedWindows` 讀取 5 小時與每週用量
+（`utilization` 為 0–1、`resetsAt` 為 Unix 秒）。參數停用所有 hooks（不會觸發「Claude 完成」）、不保存對話、不載入工具與 MCP。
+
+**成本與頻率**：實測每次約 7,600 個 Haiku token、約 0.0014 美元（大部分被快取）。
+只在「展開面板」或「Claude 剛回應完（Stop hook 通知模組）」時考慮，且同時滿足：資料超過 10 分鐘、
+5 小時週期正在進行（避免為了查用量開啟新週期）、沒有探測在進行。預設關閉，要使用者在設定檔開啟。
+
+**前提**：使用者要在終端機執行過 `claude /login`；之後 Claude Code 會自行更新登入。
+登入過期時卡片顯示「請在終端機執行 claude /login」，10 分鐘內不重試。
+
+**附帶**：新增每週用量 90% 提醒；JSON 解析器移到 `ovelo-api` 讓模組共用。
+
 ## 2026-11-23　日常使用版裝在 D:\Apps\Ovelo，與開發資料夾分開
 
 **決定**：`scripts/install-local.ps1` 把 release 版複製到 `D:\Apps\Ovelo\`（可用 `-InstallDir` 改），可選擇開機自動執行。
@@ -153,6 +205,13 @@ Ovelo 沒有執行時 `ovelo-cli` 回傳結束代碼 2。加入後閒置 CPU 仍
 
 **量測注意**：單一執行個體由管道判斷，行程被結束後系統要一點時間才回收管道，量測腳本會等管道消失再啟動測試版。
 有程式在全螢幕時膠囊會依設計隱藏，量測腳本會說明原因而不是只回報「沒有偵測到視窗」。
+
+**後續（同日）**：D 槽一樣：第一次安裝的檔案可以執行，用腳本複製覆蓋後就被拒絕（`ovelo.exe` 與 `ovelo-cli.exe` 都是）；
+而編譯器直接產生在 `target\release` 的同一個檔案一直都能執行。推測防護軟體擋的是「被腳本複製、覆蓋的未簽章執行檔」，與位置無關。
+不再嘗試換位置或換複製方式（那等於繞過公司的防護軟體），改為：
+- 開機捷徑與 Claude Code 的 hooks／status line 暫時指向 `D:\Workspace\Ovelo\target\release\`；
+- 請 IT 把 Ovelo 加入允許清單後，再執行 `scripts/install-local.ps1` 改回 `D:\Apps\Ovelo`（Claude Code 設定的路徑也要一起改回）。
+- 代價：編譯 release 版的那一瞬間檔案會被替換，剛好在那時觸發的 hook 會失敗（不影響 Claude Code，只是少一則提醒）。
 
 **附帶驗證**：量測時剛好 Chrome 在全螢幕（前景視窗 `Chrome_WidgetWin_1` 蓋滿主螢幕、通知狀態 QUNS_BUSY），
 Ovelo 正確以隱藏狀態啟動。這補上了「瀏覽器全螢幕」這個原本未實測的情況（啟動時的判斷路徑）。
