@@ -83,9 +83,64 @@ pub fn sane_rate(rate: Option<f64>) -> f64 {
     }
 }
 
+/// 點在音量條上的 x（模組座標）換算成音量 0.0 ~ 1.0，取到整數百分比。
+/// 點在條的左右兩端外一點點也算，分別是 0% 和 100%，比較好點到。
+pub fn volume_at(x: f32, bar_x: f32, bar_w: f32) -> f32 {
+    if bar_w <= 0.0 {
+        return 0.0;
+    }
+    (((x - bar_x) / bar_w).clamp(0.0, 1.0) * 100.0).round() / 100.0
+}
+
+/// 音量圖示（Segoe Fluent Icons）：靜音、0、低、中、高。
+pub fn volume_icon(level: f32, muted: bool) -> &'static str {
+    if muted {
+        "\u{E74F}"
+    } else if level <= 0.0 {
+        "\u{E992}"
+    } else if level < 0.34 {
+        "\u{E993}"
+    } else if level < 0.67 {
+        "\u{E994}"
+    } else {
+        "\u{E995}"
+    }
+}
+
+/// 「65%」。寫進既有緩衝區，不配置記憶體。
+pub fn format_percent(level: f32, out: &mut String) {
+    out.clear();
+    let _ = write!(out, "{}%", (level.clamp(0.0, 1.0) * 100.0).round() as u32);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_from_click() {
+        assert_eq!(volume_at(150.0, 100.0, 200.0), 0.25);
+        assert_eq!(volume_at(95.0, 100.0, 200.0), 0.0);
+        assert_eq!(volume_at(310.0, 100.0, 200.0), 1.0);
+        assert_eq!(volume_at(100.0 + 200.0 * 0.333, 100.0, 200.0), 0.33);
+        assert_eq!(volume_at(5.0, 100.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn volume_icons_and_percent() {
+        assert_eq!(volume_icon(0.8, true), "\u{E74F}");
+        assert_eq!(volume_icon(0.0, false), "\u{E992}");
+        assert_eq!(volume_icon(0.2, false), "\u{E993}");
+        assert_eq!(volume_icon(0.5, false), "\u{E994}");
+        assert_eq!(volume_icon(1.0, false), "\u{E995}");
+        let mut s = String::with_capacity(8);
+        format_percent(0.654, &mut s);
+        assert_eq!(s, "65%");
+        format_percent(1.2, &mut s);
+        assert_eq!(s, "100%");
+        format_percent(0.0, &mut s);
+        assert_eq!(s, "0%");
+    }
 
     const SEC: i64 = 10_000_000;
 

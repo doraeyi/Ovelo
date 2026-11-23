@@ -6,6 +6,8 @@
 //! - **面板收起時**：取消訂閱 `TimelinePropertiesChanged`（有些播放器每秒觸發），
 //!   播放狀態改變也只記下不喚醒；只有「換歌」會喚醒主執行緒（為了即時活動）。
 //! - 專輯封面在這裡用 WIC 解碼、裁成正方形、縮到顯示大小，只把像素交給主執行緒。
+//! - 系統音量用 Core Audio 的 `IAudioEndpointVolume`：音量改變、預設輸出裝置改變都由系統回呼通知，
+//!   不輪詢；收起時只記下、不喚醒。
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -19,16 +21,25 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 };
 use windows::Storage::Streams::IRandomAccessStreamReference;
+use windows::Win32::Foundation::PROPERTYKEY;
+use windows::Win32::Media::Audio::Endpoints::{
+    IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
+};
+use windows::Win32::Media::Audio::{
+    AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, EDataFlow, ERole, IMMDeviceEnumerator, IMMNotificationClient,
+    IMMNotificationClient_Impl, MMDeviceEnumerator, eMultimedia, eRender,
+};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, IWICPalette,
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
     WICRect,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize, IStream,
+    CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize, IStream,
 };
 use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
 use windows::Win32::System::WinRT::CreateStreamOverRandomAccessStream;
+use windows::core::{PCWSTR, implement};
 
 use crate::logic;
 
@@ -49,6 +60,14 @@ pub enum Cmd {
     Prev,
     TogglePlay,
     Next,
+    /// 開啟或關閉音量功能（設定 `show_volume`）。
+    Audio(bool),
+    /// 系統回報音量改變：(0.0 ~ 1.0, 靜音)。
+    VolumeChanged(f32, bool),
+    /// 預設輸出裝置換了（例如插上耳機），要重新綁定。
+    AudioDevice,
+    SetVolume(f32),
+    ToggleMute,
     Quit,
 }
 
@@ -83,6 +102,14 @@ pub struct Timeline {
     pub at: Instant,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Volume {
+    /// 有沒有可用的輸出裝置。
+    pub available: bool,
+    pub level: f32,
+    pub muted: bool,
+}
+
 /// 封面像素：premultiplied BGRA。
 pub struct Art {
     pub width: u32,
@@ -98,6 +125,7 @@ pub struct Inbox {
     pub art: Option<Option<Art>>,
     pub playback: Option<Playback>,
     pub timeline: Option<Timeline>,
+    pub volume: Option<Volume>,
 }
 
 pub type Shared = Arc<Mutex<Inbox>>;
@@ -107,18 +135,18 @@ pub fn take(shared: &Shared) -> Inbox {
 }
 
 /// 啟動背景執行緒，回傳送指令用的 Sender。
-pub fn spawn(shared: Shared, waker: Waker, visible: bool) -> std::io::Result<Sender<Cmd>> {
+pub fn spawn(shared: Shared, waker: Waker, visible: bool, audio: bool) -> std::io::Result<Sender<Cmd>> {
     let (tx, rx) = channel();
     let events = tx.clone();
     std::thread::Builder::new()
         .name("ovelo-media".into())
         // WinRT／WIC 呼叫比一般背景工作深一些；堆疊是保留位址，實際用到才配置
         .stack_size(256 * 1024)
-        .spawn(move || run(shared, waker, events, rx, visible))?;
+        .spawn(move || run(shared, waker, events, rx, visible, audio))?;
     Ok(tx)
 }
 
-fn run(shared: Shared, waker: Waker, events: Sender<Cmd>, rx: Receiver<Cmd>, visible: bool) {
+fn run(shared: Shared, waker: Waker, events: Sender<Cmd>, rx: Receiver<Cmd>, visible: bool, audio: bool) {
     // MTA：WinRT 的非同步呼叫可以直接在這條執行緒上等結果，事件也不需要訊息迴圈
     let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
     let mut w = Worker {
@@ -134,8 +162,10 @@ fn run(shared: Shared, waker: Waker, events: Sender<Cmd>, rx: Receiver<Cmd>, vis
         has_art: false,
         playback: Playback::default(),
         wic: None,
+        audio: None,
     };
     w.init();
+    w.set_audio(audio);
 
     let mut media_due: Option<Instant> = None;
     loop {
@@ -167,6 +197,11 @@ fn run(shared: Shared, waker: Waker, events: Sender<Cmd>, rx: Receiver<Cmd>, vis
             Cmd::Timeline => w.refresh_timeline(),
             Cmd::Visible(v) => w.set_visible(v),
             Cmd::Prev | Cmd::TogglePlay | Cmd::Next => w.control(&cmd),
+            Cmd::Audio(on) => w.set_audio(on),
+            Cmd::VolumeChanged(level, muted) => w.volume_changed(level, muted),
+            Cmd::AudioDevice => w.bind_endpoint(),
+            Cmd::SetVolume(level) => w.set_volume(level),
+            Cmd::ToggleMute => w.toggle_mute(),
             Cmd::Quit => break,
         }
     }
@@ -193,6 +228,59 @@ struct Worker {
     has_art: bool,
     playback: Playback,
     wic: Option<IWICImagingFactory>,
+    /// 音量功能關閉時是 None，不載入任何音訊元件。
+    audio: Option<Audio>,
+}
+
+struct Audio {
+    enumerator: IMMDeviceEnumerator,
+    /// 預設裝置變更通知。
+    client: IMMNotificationClient,
+    /// 目前預設輸出裝置的音量介面與註冊在上面的回呼。沒有輸出裝置時是 None。
+    endpoint: Option<(IAudioEndpointVolume, IAudioEndpointVolumeCallback)>,
+    last: Volume,
+}
+
+/// 系統音量改變的回呼（在系統的音訊執行緒觸發），只轉成指令。
+#[implement(IAudioEndpointVolumeCallback)]
+struct VolumeCallback {
+    tx: Sender<Cmd>,
+}
+
+impl IAudioEndpointVolumeCallback_Impl for VolumeCallback_Impl {
+    fn OnNotify(&self, data: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> windows::core::Result<()> {
+        if let Some(d) = unsafe { data.as_ref() } {
+            let _ = self.tx.send(Cmd::VolumeChanged(d.fMasterVolume, d.bMuted.as_bool()));
+        }
+        Ok(())
+    }
+}
+
+/// 預設輸出裝置變更的回呼。文件規定這裡不能做阻塞的事，所以只丟指令。
+#[implement(IMMNotificationClient)]
+struct DeviceCallback {
+    tx: Sender<Cmd>,
+}
+
+impl IMMNotificationClient_Impl for DeviceCallback_Impl {
+    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDeviceAdded(&self, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDeviceRemoved(&self, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _: &PCWSTR) -> windows::core::Result<()> {
+        if flow == eRender && role == eMultimedia {
+            let _ = self.tx.send(Cmd::AudioDevice);
+        }
+        Ok(())
+    }
+    fn OnPropertyValueChanged(&self, _: &PCWSTR, _: &PROPERTYKEY) -> windows::core::Result<()> {
+        Ok(())
+    }
 }
 
 /// 建立一個「收到事件就丟指令」的處理函式。
@@ -224,6 +312,7 @@ impl Worker {
     }
 
     fn shutdown(&mut self) {
+        self.set_audio(false);
         self.unsubscribe_session();
         if let Some(m) = self.manager.take() {
             let _ = m.RemoveCurrentSessionChanged(self.manager_tokens[0]);
@@ -302,6 +391,10 @@ impl Worker {
             // 收起期間沒有追蹤進度，展開時重新取一次最新狀態
             self.subscribe_timeline();
             self.refresh_playback(true);
+            if let Some(a) = &self.audio {
+                let volume = a.last;
+                self.publish(false, |i| i.volume = Some(volume));
+            }
         } else {
             self.unsubscribe_timeline();
         }
@@ -401,6 +494,87 @@ impl Worker {
             _ => return,
         };
     }
+
+    // ── 系統音量 ──────────────────────────────────────────
+
+    fn set_audio(&mut self, on: bool) {
+        if on && self.audio.is_none() {
+            let created = unsafe { CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) };
+            let Ok(enumerator) = created else {
+                self.publish(false, |i| i.volume = Some(Volume::default()));
+                return;
+            };
+            let client: IMMNotificationClient = DeviceCallback { tx: self.events.clone() }.into();
+            let _ = unsafe { enumerator.RegisterEndpointNotificationCallback(&client) };
+            self.audio = Some(Audio { enumerator, client, endpoint: None, last: Volume::default() });
+            self.bind_endpoint();
+        } else if !on && let Some(mut a) = self.audio.take() {
+            Self::unbind(&mut a);
+            let _ = unsafe { a.enumerator.UnregisterEndpointNotificationCallback(&a.client) };
+        }
+    }
+
+    fn unbind(a: &mut Audio) {
+        if let Some((vol, cb)) = a.endpoint.take() {
+            let _ = unsafe { vol.UnregisterControlChangeNotify(&cb) };
+        }
+    }
+
+    /// 綁定目前的預設輸出裝置，並回報一次音量。
+    fn bind_endpoint(&mut self) {
+        let Some(a) = self.audio.as_mut() else { return };
+        Self::unbind(a);
+        let endpoint = unsafe {
+            a.enumerator
+                .GetDefaultAudioEndpoint(eRender, eMultimedia)
+                .and_then(|d| d.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None))
+        };
+        let mut volume = Volume::default();
+        if let Ok(vol) = endpoint {
+            let cb: IAudioEndpointVolumeCallback = VolumeCallback { tx: self.events.clone() }.into();
+            if unsafe { vol.RegisterControlChangeNotify(&cb) }.is_ok() {
+                volume = Volume {
+                    available: true,
+                    level: unsafe { vol.GetMasterVolumeLevelScalar() }.unwrap_or(0.0),
+                    muted: unsafe { vol.GetMute() }.is_ok_and(|m| m.as_bool()),
+                };
+                a.endpoint = Some((vol, cb));
+            }
+        }
+        a.last = volume;
+        self.publish(false, |i| i.volume = Some(volume));
+    }
+
+    fn volume_changed(&mut self, level: f32, muted: bool) {
+        let Some(a) = self.audio.as_mut() else { return };
+        let volume = Volume { available: true, level, muted };
+        if volume == a.last {
+            return;
+        }
+        a.last = volume;
+        self.publish(false, |i| i.volume = Some(volume));
+    }
+
+    fn set_volume(&self, level: f32) {
+        let Some((vol, _)) = self.audio.as_ref().and_then(|a| a.endpoint.as_ref()) else { return };
+        unsafe {
+            // 拉音量時順便解除靜音，和 Windows 音量面板的行為一致
+            if vol.GetMute().is_ok_and(|m| m.as_bool()) {
+                let _ = vol.SetMute(false, std::ptr::null());
+            }
+            let _ = vol.SetMasterVolumeLevelScalar(level.clamp(0.0, 1.0), std::ptr::null());
+        }
+    }
+
+    fn toggle_mute(&self) {
+        let Some((vol, _)) = self.audio.as_ref().and_then(|a| a.endpoint.as_ref()) else { return };
+        unsafe {
+            let muted = vol.GetMute().is_ok_and(|m| m.as_bool());
+            let _ = vol.SetMute(!muted, std::ptr::null());
+        }
+    }
+
+    // ── 封面 ──────────────────────────────────────────────
 
     fn wic(&mut self) -> Option<&IWICImagingFactory> {
         if self.wic.is_none() {

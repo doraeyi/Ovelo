@@ -6,6 +6,8 @@
 //! - 面板收起時：不訂閱進度事件、播放狀態改變不喚醒；只有換歌會喚醒一次（為了即時活動）。
 //! - 進度條只在展開且正在播放時用計時器更新，對齊「下一個整秒」；位置用最後一次取樣加經過時間在本機推算。
 //! - 封面在背景執行緒用 WIC 解碼並縮到顯示大小，主執行緒用 [`Canvas::image`] 畫，裝置重建後自動重新上傳。
+//! - 系統音量（`show_volume`）：底部一列音量條，點哪裡就設成多少、點喇叭切換靜音。
+//!   音量改變由系統回呼通知（見 [`worker`]），收起時不喚醒。
 //! - `draw` 不配置記憶體：所有字串在事件處理時寫好。
 //!
 //! 已知限制：核心目前在面板第一次展開前不會送任何事件給模組，所以背景執行緒在第一次展開時才啟動，
@@ -20,18 +22,25 @@ use std::time::Instant;
 
 use ovelo_api::{Align, Canvas, Color, Context, Event, Image, Module, Rect, Size, Table, TextStyle};
 
-use worker::{Cmd, Shared};
+use worker::{Cmd, Shared, Volume};
 
 const PROGRESS: u8 = 0;
 
 const W: f32 = 380.0;
-const H: f32 = 96.0;
+/// 媒體區（封面、曲名、進度）的高度。
+const TOP_H: f32 = 96.0;
+/// 加上音量列的總高度。
+const H_WITH_VOLUME: f32 = 128.0;
 const PAD: f32 = 14.0;
 const ART: f32 = 68.0;
 const TEXT_X: f32 = PAD + ART + 12.0;
 const BTN: f32 = 32.0;
 const BTN_Y: f32 = 10.0;
 const BAR_Y: f32 = 64.0;
+const VOL_Y: f32 = 94.0;
+const VOL_H: f32 = 24.0;
+const VOL_BAR_X: f32 = PAD + 32.0;
+const VOL_BAR_W: f32 = W - PAD - 44.0 - VOL_BAR_X;
 
 const ICON_MUSIC: &str = "\u{E8D6}";
 const ICON_PREV: &str = "\u{E892}";
@@ -39,14 +48,22 @@ const ICON_NEXT: &str = "\u{E893}";
 const ICON_PLAY: &str = "\u{E768}";
 const ICON_PAUSE: &str = "\u{E769}";
 const EMPTY_TEXT: &str = "沒有播放中的媒體";
+const NO_OUTPUT_TEXT: &str = "沒有音訊輸出裝置";
 
 /// 三個按鈕的範圍（模組座標），由左到右：上一首、播放／暫停、下一首。
 fn button_rect(i: usize) -> Rect {
     Rect::new(W - PAD - 3.0 * BTN + i as f32 * BTN, BTN_Y, BTN, BTN)
 }
 
+/// 喇叭圖示（點了切換靜音）。點擊範圍比圖示大一點。
+const VOL_ICON: Rect = Rect::new(PAD, VOL_Y, 24.0, VOL_H);
+const VOL_ICON_HIT: Rect = Rect::new(PAD - 6.0, VOL_Y - 4.0, 30.0, VOL_H + 8.0);
+/// 音量條的點擊範圍：左右各多 8 DIP，點到兩端外面一點也能設成 0% 或 100%。
+const VOL_BAR_HIT: Rect = Rect::new(VOL_BAR_X - 8.0, VOL_Y - 4.0, VOL_BAR_W + 16.0, VOL_H + 8.0);
+
 pub struct Media {
     announce: bool,
+    show_volume: bool,
     shared: Shared,
     /// 背景執行緒的指令通道。第一次收到事件（拿得到 waker）時才啟動。
     tx: Option<Sender<Cmd>>,
@@ -72,6 +89,9 @@ pub struct Media {
     elapsed_text: String,
     total_text: String,
     activity: String,
+
+    volume: Volume,
+    volume_text: String,
 }
 
 impl Default for Media {
@@ -84,6 +104,7 @@ impl Media {
     pub fn new() -> Self {
         Media {
             announce: true,
+            show_volume: true,
             shared: Arc::new(Mutex::new(worker::Inbox::default())),
             tx: None,
             visible: false,
@@ -104,6 +125,8 @@ impl Media {
             elapsed_text: String::with_capacity(16),
             total_text: String::with_capacity(16),
             activity: String::with_capacity(128),
+            volume: Volume::default(),
+            volume_text: String::with_capacity(8),
         }
     }
 
@@ -116,7 +139,7 @@ impl Media {
     fn ensure_started(&mut self, cx: &dyn Context) {
         if self.tx.is_none() {
             // 建不出執行緒（資源耗盡）時維持空狀態，下次事件再試
-            self.tx = worker::spawn(self.shared.clone(), cx.waker(), self.visible).ok();
+            self.tx = worker::spawn(self.shared.clone(), cx.waker(), self.visible, self.show_volume).ok();
         }
     }
 
@@ -156,6 +179,14 @@ impl Media {
             self.base_at = tl.at;
             self.dur_ms = tl.dur_ms;
         }
+        if let Some(v) = inbox.volume {
+            self.set_volume_state(v);
+        }
+    }
+
+    fn set_volume_state(&mut self, v: Volume) {
+        self.volume = v;
+        logic::format_percent(v.level, &mut self.volume_text);
     }
 
     fn estimate(&self, now: Instant) -> u64 {
@@ -176,7 +207,23 @@ impl Media {
         }
     }
 
-    fn click(&mut self, x: f32, y: f32) {
+    fn click(&mut self, x: f32, y: f32, cx: &mut dyn Context) {
+        if self.show_volume && self.volume.available {
+            if VOL_ICON_HIT.contains(x, y) {
+                self.send(Cmd::ToggleMute);
+                // 先在畫面上反應，系統的通知稍後會帶回同樣的值
+                self.set_volume_state(Volume { muted: !self.volume.muted, ..self.volume });
+                cx.request_redraw();
+                return;
+            }
+            if VOL_BAR_HIT.contains(x, y) {
+                let level = logic::volume_at(x, VOL_BAR_X, VOL_BAR_W);
+                self.send(Cmd::SetVolume(level));
+                self.set_volume_state(Volume { available: true, level, muted: false });
+                cx.request_redraw();
+                return;
+            }
+        }
         if !self.present {
             return;
         }
@@ -203,13 +250,19 @@ impl Module for Media {
     }
 
     fn size(&self) -> Size {
-        Size { w: W, h: H }
+        Size { w: W, h: if self.show_volume { H_WITH_VOLUME } else { TOP_H } }
     }
 
     fn configure(&mut self, table: &Table) -> Result<(), String> {
         // 先全部驗證，有錯就不套用
         let announce = table.bool("announce")?.unwrap_or(true);
+        let show_volume = table.bool("show_volume")?.unwrap_or(true);
         self.announce = announce;
+        if show_volume != self.show_volume {
+            self.show_volume = show_volume;
+            // 關掉時背景執行緒會釋放所有音訊元件
+            self.send(Cmd::Audio(show_volume));
+        }
         Ok(())
     }
 
@@ -236,7 +289,7 @@ impl Module for Media {
                 self.tick(cx);
             }
             Event::Timer(PROGRESS) => self.tick(cx),
-            Event::Click { x, y } => self.click(x, y),
+            Event::Click { x, y } => self.click(x, y, cx),
             Event::Timer(_) => {}
         }
     }
@@ -254,8 +307,12 @@ impl Module for Media {
             }
         }
 
+        if self.show_volume {
+            self.draw_volume(c);
+        }
+
         if !self.present {
-            let r = Rect::new(TEXT_X, 0.0, W - TEXT_X - PAD, H);
+            let r = Rect::new(TEXT_X, 0.0, W - TEXT_X - PAD, TOP_H);
             c.text(EMPTY_TEXT, r, TextStyle::Body, Color::TextDim, Align::Leading);
             return;
         }
@@ -288,6 +345,32 @@ impl Module for Media {
     }
 }
 
+impl Media {
+    fn draw_volume(&self, c: &mut Canvas) {
+        let v = self.volume;
+        let icon_color = if v.available { Color::Text } else { Color::TextDim };
+        c.text(logic::volume_icon(v.level, v.muted || !v.available), VOL_ICON, TextStyle::Icon, icon_color, Align::Center);
+        if !v.available {
+            let r = Rect::new(VOL_BAR_X, VOL_Y, W - PAD - VOL_BAR_X, VOL_H);
+            c.text(NO_OUTPUT_TEXT, r, TextStyle::Small, Color::TextDim, Align::Leading);
+            return;
+        }
+        let bar_y = VOL_Y + VOL_H / 2.0 - 2.0;
+        c.fill(Rect::new(VOL_BAR_X, bar_y, VOL_BAR_W, 4.0), Color::Background, 2.0);
+        let done = VOL_BAR_W * v.level.clamp(0.0, 1.0);
+        if done > 0.5 {
+            // 靜音時進度改用暗色，一眼看得出聲音是關的
+            let color = if v.muted { Color::TextDim } else { Color::Accent };
+            c.fill(Rect::new(VOL_BAR_X, bar_y, done, 4.0), color, 2.0);
+        }
+        // 把手：小圓點標出目前位置
+        let knob = 10.0;
+        c.fill(Rect::new(VOL_BAR_X + done - knob / 2.0, bar_y + 2.0 - knob / 2.0, knob, knob), Color::Text, knob / 2.0);
+        let r = Rect::new(W - PAD - 40.0, VOL_Y, 40.0, VOL_H);
+        c.text(&self.volume_text, r, TextStyle::Small, Color::TextDim, Align::Trailing);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,6 +388,29 @@ mod tests {
         assert!(!m.announce, "設定有錯時保留原本的值");
         m.configure(&Table::default()).unwrap();
         assert!(m.announce, "沒寫就用預設值");
+    }
+
+    #[test]
+    fn show_volume_changes_size_and_validates() {
+        let mut m = Media::new();
+        assert!(m.show_volume);
+        assert_eq!(m.size().h, H_WITH_VOLUME);
+        m.configure(&ovelo_api::config::parse("show_volume = false").unwrap()).unwrap();
+        assert_eq!(m.size().h, TOP_H);
+        let bad = ovelo_api::config::parse("announce = false\nshow_volume = 1").unwrap();
+        assert!(m.configure(&bad).is_err());
+        assert!(m.announce && !m.show_volume, "有錯時兩項都不套用");
+    }
+
+    #[test]
+    fn volume_row_fits_and_does_not_overlap_media_area() {
+        // 全是常數，編譯時就檢查
+        const {
+            assert!(VOL_BAR_HIT.y >= BAR_Y + 24.0, "音量列不能蓋到進度時間文字");
+            assert!(VOL_BAR_HIT.y + VOL_BAR_HIT.h <= H_WITH_VOLUME);
+            assert!(VOL_ICON_HIT.x >= 0.0 && VOL_ICON_HIT.x + VOL_ICON_HIT.w <= VOL_BAR_HIT.x);
+            assert!(VOL_BAR_X + VOL_BAR_W <= W - PAD - 40.0);
+        }
     }
 
     #[test]

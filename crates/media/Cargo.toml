@@ -16,7 +16,14 @@ windows = { workspace = true, features = [
     "Storage_Streams",
     "Win32_Foundation",
     "Win32_Graphics_Imaging",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
     "Win32_System_SystemInformation",
+    "Win32_System_Variant",
     "Win32_System_WinRT",
 ] }
+# 實作 COM 回呼介面（系統音量、預設裝置變更通知）用的 #[implement] 巨集展開後會參考 windows_core。
+# windows crate 本來就依賴它，不增加執行檔大小。
+windows-core = { version = "0.62", default-features = false }

@@ -49,6 +49,7 @@ show_date = true    # 是否顯示日期與星期
 
 [module.media]
 announce = true     # 換歌時用即時活動顯示「♪ 曲名 – 歌手」
+show_volume = true  # 在音樂卡片底部顯示系統音量條：點音量條設定音量、點喇叭切換靜音
 "##;
 
 #[derive(Clone, Debug, PartialEq)]
