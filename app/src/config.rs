@@ -40,7 +40,7 @@ border = "#34343E"      # 膠囊外圈細邊框，深色桌布上靠它辨識；
 
 [modules]
 # 展開面板要顯示哪些模組，依順序由左到右排列。
-# 目前可用：clock
+# 目前可用：clock（時鐘）、media（音樂控制與音量）
 enabled = ["clock", "media"]
 
 [module.clock]

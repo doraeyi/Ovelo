@@ -253,15 +253,22 @@ impl App {
 
         if relayout {
             self.relayout()?;
-            // 面板開著時新加入的模組要馬上收到 Shown，才會開始更新
-            if self.visible {
-                for token in fresh {
-                    self.dispatch_token(token, Event::Shown);
-                }
-                self.flush()?;
+            // 新加入的模組要馬上收到第一個事件（開著是 Shown，收著是 Hidden），
+            // 才能取得 Waker、啟動背景工作；否則要等使用者展開過一次面板才會開始運作
+            let event = if self.visible { Event::Shown } else { Event::Hidden };
+            for token in fresh {
+                self.dispatch_token(token, event);
             }
+            self.flush()?;
         }
         Ok(())
+    }
+
+    /// 啟動完成後呼叫：每個模組都先收到一次 Hidden（面板此時是收著的），
+    /// 需要背景工作的模組（例如音樂）可以在這裡取得 Waker 開始監聽，不必等第一次展開。
+    fn start_modules(&mut self) -> Result<()> {
+        self.dispatch_all(Event::Hidden);
+        self.flush()
     }
 
     fn reload_config(&mut self) -> Result<()> {
@@ -859,6 +866,9 @@ fn main() -> Result<()> {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
         trace::mark("顯示視窗");
+        // 放在顯示視窗之後：模組啟動背景工作不會拖慢膠囊出現
+        (*app).start_modules()?;
+        trace::mark("通知模組啟動");
         config::watch(hwnd, WM_APP_CONFIG);
         trace::mark("啟動設定檔監看");
         trace::flush();
