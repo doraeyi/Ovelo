@@ -421,7 +421,8 @@ impl Gfx {
     // ── 背景 ──────────────────────────────────────────────
 
     /// 背景：底色、品牌列、空狀態提示、錯誤訊息；並更新邊框大小。只在排版或設定改變時重畫。
-    pub fn draw_background(&mut self, l: &Layout, empty: bool, error: Option<&str>) -> Result<()> {
+    /// `pinned`：面板被使用者固定住時，右上角畫一個圖釘。
+    pub fn draw_background(&mut self, l: &Layout, empty: bool, error: Option<&str>, pinned: bool) -> Result<()> {
         let surface = unsafe {
             let surface = self.r.surface(l.surf_w, l.surf_h)?;
             self.content.SetContent(&surface)?;
@@ -441,6 +442,11 @@ impl Gfx {
             let dot = 7.0;
             c.fill(Rect::new(cap.x + 16.0, (cap.h - dot) / 2.0, dot, dot), Color::Accent, dot / 2.0);
             c.text("Ovelo", cap, TextStyle::Label, Color::Text, Align::Center);
+            if pinned {
+                // Segoe Fluent Icons「Pinned」，放在面板右上角、與品牌列同高
+                let pin = Rect::new(content.x + content.w - 24.0, (cap.h - 24.0) / 2.0 + 4.0, 24.0, 24.0);
+                c.text("\u{E840}", pin, TextStyle::Icon, Color::Accent, Align::Center);
+            }
             if empty {
                 c.text("沒有啟用任何模組：在設定檔的 [modules] enabled 加入模組", content, TextStyle::Small, Color::TextDim, Align::Center);
             }

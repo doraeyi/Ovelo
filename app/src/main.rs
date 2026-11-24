@@ -183,6 +183,8 @@ struct App {
     /// 全螢幕期間被延後的通知數量，以及最後一則。
     deferred: u32,
     deferred_last: Option<(String, Color)>,
+    /// 使用者點了瀏海把面板固定住：滑鼠離開也不收合，再點一下才收回。
+    pinned: bool,
 }
 
 impl App {
@@ -212,6 +214,7 @@ impl App {
             fullscreen: false,
             deferred: 0,
             deferred_last: None,
+            pinned: false,
         };
         app.apply_config(config, errors, false)?;
         trace::mark("建立模組");
@@ -324,7 +327,7 @@ impl App {
             let l = &self.layout;
             SetWindowPos(self.hwnd, Some(HWND_TOPMOST), l.win_x, l.win_y, l.win_w, l.win_h, SWP_NOACTIVATE)?;
         }
-        self.gfx.draw_background(&self.layout, self.slots.is_empty(), self.error.as_deref())?;
+        self.gfx.draw_background(&self.layout, self.slots.is_empty(), self.error.as_deref(), self.pinned)?;
         for (slot, rect) in self.slots.iter_mut().zip(&self.layout.slots) {
             self.gfx.place_slot(&mut slot.visual, &self.layout, *rect)?;
             slot.dirty = true;
@@ -466,16 +469,36 @@ impl App {
         Ok(())
     }
 
+    /// 點擊：模組上交給模組；其他地方（瀏海、面板空白處）切換「固定」。
+    /// 收合時點一下：立刻展開並固定；固定時再點一下：收回瀏海。
     fn on_click(&mut self, lp: LPARAM) -> Result<()> {
-        if !self.visible {
-            return Ok(());
-        }
         let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
         let (x, y) = self.layout.client_to_dip(x, y);
+        if self.target != Target::Expanded {
+            self.expand_pending = false;
+            self.kill_timer(TIMER_EXPAND);
+            self.set_pinned(true)?;
+            return self.expand();
+        }
         if let Some(i) = self.layout.slots.iter().position(|r| r.contains(x, y)) {
             let r = self.layout.slots[i];
             self.dispatch(i, Event::Click { x: x - r.x, y: y - r.y });
-            self.flush()?;
+            return self.flush();
+        }
+        if self.pinned {
+            self.collapse()
+        } else {
+            self.kill_timer(TIMER_COLLAPSE);
+            self.set_pinned(true)?;
+            self.gfx.commit()
+        }
+    }
+
+    /// 改變固定狀態並重畫背景上的圖釘（不提交）。
+    fn set_pinned(&mut self, pinned: bool) -> Result<()> {
+        if self.pinned != pinned {
+            self.pinned = pinned;
+            self.gfx.draw_background(&self.layout, self.slots.is_empty(), self.error.as_deref(), pinned)?;
         }
         Ok(())
     }
@@ -590,6 +613,7 @@ impl App {
         }
         self.gfx.show_activity(false)?;
 
+        self.pinned = false;
         self.target = Target::Collapsed;
         let shape = self.layout.collapsed;
         let spring = self.spring_close;
@@ -654,6 +678,7 @@ impl App {
     }
 
     fn collapse(&mut self) -> Result<()> {
+        self.set_pinned(false)?;
         // 停留型的通知：使用者已經展開看過了，收合時一起收掉
         if self.activity.as_ref().is_some_and(|a| a.sticky) {
             self.activity = None;
@@ -777,7 +802,7 @@ impl App {
             self.expand_pending = false;
             self.kill_timer(TIMER_EXPAND);
         }
-        if self.target == Target::Expanded {
+        if self.target == Target::Expanded && !self.pinned {
             unsafe { SetTimer(Some(self.hwnd), TIMER_COLLAPSE, self.config.leave_delay_ms.max(1), None) };
         }
     }
