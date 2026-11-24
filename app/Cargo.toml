@@ -16,6 +16,7 @@ ovelo-api = { path = "../crates/api" }
 ovelo-clock = { path = "../crates/clock" }
 ovelo-media = { path = "../crates/media" }
 ovelo-claude = { path = "../crates/claude" }
+ovelo-apps = { path = "../crates/apps" }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
