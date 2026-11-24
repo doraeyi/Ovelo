@@ -40,7 +40,7 @@ border = "#34343E"      # 膠囊外圈細邊框，深色桌布上靠它辨識；
 
 [modules]
 # 展開面板要顯示哪些模組，依順序由左到右排列。
-# 目前可用：clock（時鐘）、media（音樂控制與音量）、claude（Claude 用量，需搭配 Claude Code 設定，見 docs/claude-code.md）、
+# 目前可用：clock（時鐘）、media（音樂控制與音量）、claude（Claude 用量，需搭配 Claude Code 設定，見 docs/claude-code.md）、apps（程式切換，可以把工作列設成自動隱藏）、
 # ime（輸入法中／英：收合膠囊右側顯示「中」「英」，切換程式或輸入框時更新；同一程式內按 Shift 要等下次切換才更新）
 enabled = ["clock", "media"]
 
@@ -62,6 +62,9 @@ probe = false
 
 [module.ime]
 badge = true        # 在收合膠囊右側顯示「中」「英」
+
+[module.apps]
+show_titles = true  # 圖示下方顯示視窗標題；false 只顯示圖示。點圖示切過去，點目前在最前面的程式則最小化
 "##;
 
 #[derive(Clone, Debug, PartialEq)]

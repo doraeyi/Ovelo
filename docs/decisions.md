@@ -297,3 +297,32 @@ Ovelo 正確以隱藏狀態啟動。這補上了「瀏覽器全螢幕」這個�
 - **展開時保留**：展開後標記留在品牌列（膠囊原位置的右側），打字時仍看得到；即時活動顯示時被活動蓋住（活動 visual 在上層）。
 - **ime 模組**：背景執行緒用 `SetWinEventHook`（前景、焦點）收事件，事件停 60 ms（最多 300 ms）後讀一次，結果改變才喚醒主執行緒；讀取用 `SendMessageTimeoutW`（200 ms），不阻塞主執行緒。同一程式內按 Shift 切換不會即時更新（見上一則）。已驗證 Ovelo 呼叫 `ImmDisableIME` 後仍讀得到別的程式。
 - 已知小限制：設定檔把 `badge` 改成 false 時，要等下一次切換程式才會收掉標記。
+
+## 2026-11-24　程式切換模組：用 Shell hook，不用 SetWinEventHook
+
+**做了什麼**：`crates/apps` 列出工作列會顯示的視窗（看得見、沒被 cloak、沒有 owner 且不是工具視窗，或標了
+`WS_EX_APPWINDOW`），點一下切過去（最小化的先還原；點已經在最前面的就最小化，和工作列一樣）。
+視窗變動用背景執行緒上一個不顯示的視窗 `RegisterShellHookWindow` 接收。
+
+**為什麼選 Shell hook**：
+- `SetWinEventHook` 要監看開關視窗得訂 `EVENT_OBJECT_SHOW/HIDE/DESTROY`，這些是**全系統所有 UI 物件**的事件
+  （每個按鈕、選單、游標、提示框），即使設了 `WINEVENT_SKIPOWNPROCESS`，別的程式畫 UI 時我們的執行緒也一直被喚醒、
+  再自己過濾，違反「閒置 0 喚醒」。
+- Shell hook 是 Explorer 自己給工作列用的通知，只在「工作列層級」的事件才送：程式視窗開啟、關閉、切到前景、標題改變
+  （`HSHELL_WINDOWCREATED/DESTROYED/WINDOWACTIVATED/REDRAW/WINDOWREPLACED`）。事件數量和使用者的實際操作同級。
+- 代價：要一個頂層視窗（message-only 視窗收不到）與一條執行緒。視窗在背景執行緒建立，不影響啟動時間。
+- 已知限制：Explorer 沒在跑時收不到通知（那時也沒有工作列）。
+
+**怎麼守住效能**：
+- 收起時通知只把 `dirty` 設起來，不喚醒主執行緒、不列舉、不重繪；展開時看到 dirty 才 `EnumWindows` 一次。
+- 圖示只在展開時讀、只讀目前那一頁，依視窗快取，視窗關掉時一起丟。`WM_GETICON` 要等對方程式回應，
+  放在背景執行緒用 `SendMessageTimeout(SMTO_ABORTIFHUNG, 100 ms)`；順序：`WM_GETICON` → 類別圖示 → 執行檔圖示
+  （`SHGetFileInfo`）→ 通用圖示。HICON 用 WIC 的 `CreateBitmapFromHICON` 轉成 premultiplied BGRA。
+- 標題用 `GetWindowText`：對其他行程的視窗直接讀系統保存的標題，不送訊息，不會被沒回應的程式卡住。
+
+**已知限制**：
+- 商店 App（UWP，外框類別 `ApplicationFrameWindow`）拿不到自己的圖示，顯示通用圖示。要拿正確圖示得透過
+  AppUserModelID 查套件資訊，之後再做。
+- 一般程式的圖示多半只有 32 px，高 DPI 下稍微模糊。
+- 核心沒有 tooltip 機制，按鈕沒有 tooltip；以圖示下方的標題代替（`show_titles`）。已回報主 session。
+- 每頁 8 個（4 × 2），超過時右側出現上下翻頁。
