@@ -51,6 +51,8 @@ pub enum Request {
     Notify(Notice),
     /// 把資料交給指定模組（`Module::receive`）。`data` 是整則請求，模組只讀自己認得的欄位。
     Send { module: String, data: Table },
+    /// 偷懶模式：顯示正在播放 `title` 的視窗（子母畫面）。
+    Lazy { title: String },
 }
 
 /// 伺服器收到、還沒交給主執行緒處理的項目。
@@ -58,6 +60,7 @@ pub enum Request {
 pub enum Inbound {
     Notice(Notice),
     Send { module: String, data: Table },
+    Lazy { title: String },
 }
 
 fn pipe_name() -> Vec<u16> {
@@ -106,7 +109,14 @@ pub fn parse_request(src: &str) -> Result<Request, String> {
             }
             Ok(Request::Send { module: module.to_owned(), data: t.clone() })
         }
-        Some(other) => Err(format!("不認得的指令「{other}」，可用：notify、send、ping")),
+        Some("lazy") => {
+            let title = t.str("title")?.unwrap_or("").trim();
+            if title.is_empty() {
+                return Err("lazy 需要 title（正在播放的曲名或影片標題）".into());
+            }
+            Ok(Request::Lazy { title: title.chars().take(MAX_TEXT_CHARS).collect() })
+        }
+        Some(other) => Err(format!("不認得的指令「{other}」，可用：notify、send、lazy、ping")),
         None => Err("請求少了 cmd".into()),
     }
 }
@@ -157,6 +167,7 @@ pub fn encode(req: &Request) -> String {
             }
             out
         }
+        Request::Lazy { title } => format!("cmd = \"lazy\"\ntitle = {}\n", toml_string(title)),
         Request::Notify(n) => format!(
             "cmd = \"notify\"\ntext = {}\ncolor = \"{}\"\nduration_ms = {}\n",
             toml_string(&n.text),
@@ -233,6 +244,10 @@ pub fn serve(server: Server, notify_main: impl Fn() + Send + 'static) {
                         }
                         Ok(Request::Send { module, data }) => {
                             push_inbound(Inbound::Send { module, data }, &notify_main);
+                            "ok".into()
+                        }
+                        Ok(Request::Lazy { title }) => {
+                            push_inbound(Inbound::Lazy { title }, &notify_main);
                             "ok".into()
                         }
                         Err(e) => format!("error: {e}"),

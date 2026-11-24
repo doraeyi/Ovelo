@@ -70,6 +70,21 @@ cx.show_activity("Claude 任務完成", Color::Accent, 3000);
 - 一般訊息用 `Color::Accent`，警告用 `Color::Danger`。文字要短（大約 20 個中文字以內），太長會以「…」截斷。
 - 不要濫用：只用在使用者真的會想知道的事件，例如任務完成、狀態改變，不要用在定期更新。
 
+### 偷懶模式（子母畫面）
+
+模組可以請核心把膠囊變成長方形，即時顯示另一個視窗的畫面（DWM 縮圖，Ovelo 不碰影格，CPU 為 0）：
+
+```rust
+// 判斷能不能用：找得到「標題包含曲名、可見、沒縮到最小、不是 DRM 來源」的視窗才顯示按鈕
+self.lazy_source = ovelo_api::lazy::find_video_window(&title);
+// 使用者按下按鈕
+if let Some(hwnd) = self.lazy_source { cx.start_lazy(hwnd); }
+```
+
+- `find_video_window` 會列舉視窗、配置字串：在媒體資訊改變等事件裡呼叫，不要放在 `draw`。
+- 第一次用到某個來源（執行檔 + 網站）時，核心會先讓使用者框選影片範圍並記住；之後直接顯示。
+- 開始後面板會收起（模組收到 `Hidden`）。固定、重新框選、關閉都由核心處理，模組不用管。
+
 ## 五、繪圖
 
 `draw` 拿到的 `Canvas` 已經填好背景色，原點是模組左上角，單位 DIP（核心處理 DPI 縮放）。

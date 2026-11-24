@@ -21,12 +21,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use ovelo_api::{Align, Canvas, Color, Context, Event, Image, Module, Rect, Size, Table, TextStyle};
+use windows::Win32::Foundation::HWND;
 
 use worker::{Cmd, Shared, Volume};
 
 const PROGRESS: u8 = 0;
 
-const W: f32 = 380.0;
+/// 比只有三個播放按鈕時寬 32 DIP，放偷懶模式按鈕時曲名仍有原本的寬度。
+const W: f32 = 412.0;
 /// 媒體區（封面、曲名、進度）的高度。
 const TOP_H: f32 = 96.0;
 /// 加上音量列的總高度。
@@ -47,12 +49,23 @@ const ICON_PREV: &str = "\u{E892}";
 const ICON_NEXT: &str = "\u{E893}";
 const ICON_PLAY: &str = "\u{E768}";
 const ICON_PAUSE: &str = "\u{E769}";
+/// 偷懶模式（子母畫面）：「在新視窗開啟」圖示。
+const ICON_LAZY: &str = "\u{E8A7}";
 const EMPTY_TEXT: &str = "沒有播放中的媒體";
 const NO_OUTPUT_TEXT: &str = "沒有音訊輸出裝置";
 
 /// 三個按鈕的範圍（模組座標），由左到右：上一首、播放／暫停、下一首。
 fn button_rect(i: usize) -> Rect {
     Rect::new(W - PAD - 3.0 * BTN + i as f32 * BTN, BTN_Y, BTN, BTN)
+}
+
+/// 偷懶模式按鈕：在三個播放按鈕左邊，中間留 4 DIP。
+const LAZY_RECT: Rect = Rect::new(W - PAD - 4.0 * BTN - 4.0, BTN_Y, BTN, BTN);
+
+/// 曲名、歌手的寬度：有偷懶模式按鈕時讓出它的位置。
+fn text_width(lazy: bool) -> f32 {
+    let right = if lazy { LAZY_RECT.x } else { button_rect(0).x };
+    right - 8.0 - TEXT_X
 }
 
 /// 喇叭圖示（點了切換靜音）。點擊範圍比圖示大一點。
@@ -92,6 +105,9 @@ pub struct Media {
 
     volume: Volume,
     volume_text: String,
+
+    /// 偷懶模式的來源視窗。None 時不顯示按鈕（找不到可用的視窗：影片在背景分頁、縮到最小、DRM 來源…）。
+    lazy_source: Option<HWND>,
 }
 
 impl Default for Media {
@@ -127,6 +143,7 @@ impl Media {
             activity: String::with_capacity(128),
             volume: Volume::default(),
             volume_text: String::with_capacity(8),
+            lazy_source: None,
         }
     }
 
@@ -143,9 +160,10 @@ impl Media {
         }
     }
 
-    /// 取走背景執行緒的最新結果並套用。
-    fn apply_inbox(&mut self, cx: &mut dyn Context) {
+    /// 取走背景執行緒的最新結果並套用。回傳曲目資訊是否有更新。
+    fn apply_inbox(&mut self, cx: &mut dyn Context) -> bool {
         let inbox = worker::take(&self.shared);
+        let track_updated = inbox.track.is_some();
         if let Some(t) = inbox.track {
             let changed = t.present && (t.title != self.title || t.artist != self.artist);
             if changed && self.seen_first_track && self.announce && !t.title.is_empty() {
@@ -181,6 +199,16 @@ impl Media {
         }
         if let Some(v) = inbox.volume {
             self.set_volume_state(v);
+        }
+        track_updated
+    }
+
+    /// 重新判斷偷懶模式能不能用。會列舉視窗，只在展開時、事件裡呼叫（不在 draw）。
+    fn refresh_lazy(&mut self, cx: &mut dyn Context) {
+        let source = if self.visible && self.present { ovelo_api::lazy::find_video_window(&self.title) } else { None };
+        if source != self.lazy_source {
+            self.lazy_source = source;
+            cx.request_redraw();
         }
     }
 
@@ -225,6 +253,14 @@ impl Media {
             }
         }
         if !self.present {
+            return;
+        }
+        if self.lazy_source.is_some() && LAZY_RECT.contains(x, y) {
+            // 按下時再確認一次：使用者可能剛切走分頁或把視窗縮到最小
+            self.refresh_lazy(cx);
+            if let Some(source) = self.lazy_source {
+                cx.start_lazy(source);
+            }
             return;
         }
         let actions = [(self.can_prev, Cmd::Prev), (self.can_toggle, Cmd::TogglePlay), (self.can_next, Cmd::Next)];
@@ -276,6 +312,8 @@ impl Module for Media {
                     self.ensure_started(cx);
                 }
                 self.apply_inbox(cx);
+                // 使用者可能剛切換分頁，展開時重新判斷一次
+                self.refresh_lazy(cx);
                 self.tick(cx);
             }
             Event::Hidden => {
@@ -284,7 +322,9 @@ impl Module for Media {
                 self.send(Cmd::Visible(false));
             }
             Event::Wake => {
-                self.apply_inbox(cx);
+                if self.apply_inbox(cx) && self.visible {
+                    self.refresh_lazy(cx);
+                }
                 // 收起時只更新狀態（draw 不會被呼叫），不排計時器
                 self.tick(cx);
             }
@@ -317,7 +357,7 @@ impl Module for Media {
             return;
         }
 
-        let text_w = W - TEXT_X - PAD - 3.0 * BTN - 8.0;
+        let text_w = text_width(self.lazy_source.is_some());
         c.text(&self.title, Rect::new(TEXT_X, 12.0, text_w, 22.0), TextStyle::Title, Color::Text, Align::Leading);
         c.text(&self.artist, Rect::new(TEXT_X, 34.0, text_w, 18.0), TextStyle::Small, Color::TextDim, Align::Leading);
 
@@ -329,6 +369,9 @@ impl Module for Media {
         for (i, (icon, enabled)) in buttons.into_iter().enumerate() {
             let color = if enabled { Color::Text } else { Color::TextDim };
             c.text(icon, button_rect(i), TextStyle::Icon, color, Align::Center);
+        }
+        if self.lazy_source.is_some() {
+            c.text(ICON_LAZY, LAZY_RECT, TextStyle::Icon, Color::Text, Align::Center);
         }
 
         let bar_w = W - TEXT_X - PAD;
@@ -420,6 +463,10 @@ mod tests {
             assert!(r.x >= TEXT_X && r.x + r.w <= W - PAD + 0.01 && r.y + r.h <= BAR_Y);
         }
         assert!(button_rect(0).contains(button_rect(0).x + 1.0, BTN_Y + 1.0));
+        assert!(LAZY_RECT.x + LAZY_RECT.w < button_rect(0).x, "偷懶模式按鈕不能和上一首重疊");
+        const { assert!(LAZY_RECT.x > TEXT_X) };
+        assert!(text_width(true) >= 160.0, "有偷懶模式按鈕時曲名仍要夠寬");
+        assert!(text_width(false) > text_width(true));
         assert!(!button_rect(1).contains(button_rect(0).x + 1.0, BTN_Y + 1.0));
     }
 }

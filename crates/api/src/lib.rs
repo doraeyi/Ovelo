@@ -12,6 +12,7 @@
 mod canvas;
 pub mod config;
 pub mod json;
+pub mod lazy;
 
 pub use canvas::{Align, Canvas, Color, Image, Rect, Resources, Size, TextStyle, Theme, rgb};
 pub use config::{Table, Value};
@@ -53,6 +54,11 @@ pub trait Context {
     /// 面板收起時也能用（這正是它的用途）。新的活動會取代正在顯示的活動。
     /// `color` 是訊息前小圓點的顏色，通常用 `Accent`（一般）或 `Danger`（警告）。
     fn show_activity(&mut self, text: &str, color: Color, duration_ms: u32);
+    /// 偷懶模式（子母畫面）：膠囊變成長方形，即時顯示 `source` 視窗的畫面（DWM 縮圖，不佔 CPU）。
+    /// 第一次用到某個來源時，核心會先讓使用者框選影片範圍並記住。
+    /// `source` 通常來自 [`lazy::find_video_window`]；找不到可用的視窗時不要提供這個功能。
+    /// 事件處理結束後才開始。
+    fn start_lazy(&mut self, _source: HWND) {}
 }
 
 /// 功能模組。

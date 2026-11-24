@@ -105,7 +105,19 @@ pub struct Gfx {
     activity_blink: IDCompositionAnimation,
     /// 文字轉 UTF-16 用的共用緩衝區，長到夠大之後就不再配置。
     scratch: Vec<u16>,
+    /// 子母畫面的底與控制列，蓋在模組上面。只在偷懶模式時存在，結束就釋放。
+    pip: Option<SlotVisual>,
 }
+
+/// 子母畫面控制列要顯示的內容。
+pub struct PipView<'a> {
+    pub pinned: bool,
+    /// 偷懶模式期間收到的即時活動，顯示在控制列中間。
+    pub notice: Option<(&'a str, Color)>,
+}
+
+/// 子母畫面控制列上的按鈕寬度（DIP）。核心用同樣的數字判斷點到哪個按鈕。
+pub const PIP_BUTTON_W: f32 = 76.0;
 
 /// 一個模組（或即時活動）在畫面上的位置與 surface。
 pub struct SlotVisual {
@@ -192,6 +204,7 @@ impl Gfx {
                 activity_fx,
                 activity_blink,
                 scratch: Vec::with_capacity(128),
+                pip: None,
             };
             gfx.draw_border_color(theme.border)?;
             Ok(gfx)
@@ -210,6 +223,9 @@ impl Gfx {
         self.background = None;
         self.activity.surface = None;
         self.border_surface = None;
+        if let Some(pip) = &mut self.pip {
+            pip.surface = None;
+        }
         self.draw_border_color(theme.border)?;
         unsafe {
             if let Ok(ctx) = old.d3d.GetImmediateContext() {
@@ -416,6 +432,60 @@ impl Gfx {
         }
         self.activity_attached = show;
         Ok(())
+    }
+
+    // ── 子母畫面 ──────────────────────────────────────────
+
+    /// 依版面建立（或重建）子母畫面的底，疊在所有模組與即時活動上面。內容另外畫。不提交。
+    pub fn place_pip(&mut self, l: &Layout) -> Result<()> {
+        let Some(p) = l.pip else { return Ok(()) };
+        if self.pip.is_none() {
+            let visual = unsafe { self.dcomp.CreateVisual()? };
+            unsafe { self.content.AddVisual(&visual, true, None)? };
+            self.pip = Some(SlotVisual { visual, surface: None, size: Size::default() });
+        }
+        let mut slot = self.pip.take().expect("剛確認過");
+        let result = self.place_slot(&mut slot, l, p.panel);
+        self.pip = Some(slot);
+        result
+    }
+
+    /// 畫子母畫面的底（影片由 DWM 縮圖蓋在上面）與下方的控制列。不提交。
+    pub fn draw_pip(&mut self, l: &Layout, view: &PipView) -> Result<()> {
+        let (Some(p), Some(slot)) = (l.pip, &self.pip) else { return Ok(()) };
+        let Some(surface) = slot.surface.clone() else { return Ok(()) };
+        let size = slot.size;
+        // 控制列相對於底的位置
+        let bar = Rect::new(p.bar.x - p.panel.x, p.bar.y - p.panel.y, p.bar.w, p.bar.h);
+        self.with_canvas(&surface, l, size, |c| {
+            c.fill(Rect::new(0.0, 0.0, size.w, size.h), Color::Background, 0.0);
+            let left = Rect::new(bar.x, bar.y, PIP_BUTTON_W, bar.h);
+            let right = Rect::new(bar.x + bar.w - PIP_BUTTON_W, bar.y, PIP_BUTTON_W, bar.h);
+            c.text("重新框選", left, TextStyle::Small, Color::TextDim, Align::Leading);
+            c.text("關閉", right, TextStyle::Small, Color::TextDim, Align::Trailing);
+            let middle = Rect::new(left.x + left.w, bar.y, bar.w - 2.0 * PIP_BUTTON_W, bar.h);
+            match view.notice {
+                Some((text, dot)) => {
+                    let d = 7.0;
+                    c.fill(Rect::new(middle.x, middle.y + (middle.h - d) / 2.0, d, d), dot, d / 2.0);
+                    let t = Rect::new(middle.x + 14.0, middle.y, middle.w - 14.0, middle.h);
+                    c.text(text, t, TextStyle::Label, Color::Text, Align::Leading);
+                }
+                None => {
+                    let hint = if view.pinned { "已固定・再點一下回到動態島" } else { "點一下畫面固定" };
+                    c.text(hint, middle, TextStyle::Small, Color::TextDim, Align::Center);
+                }
+            }
+        })
+    }
+
+    /// 拿掉子母畫面的底並釋放 surface。不提交。
+    pub fn remove_pip(&mut self) {
+        if let Some(slot) = self.pip.take() {
+            unsafe {
+                let _ = self.content.RemoveVisual(&slot.visual);
+            }
+        }
     }
 
     // ── 背景 ──────────────────────────────────────────────

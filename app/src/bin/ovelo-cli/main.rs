@@ -3,6 +3,7 @@
 //! 用法：
 //!   ovelo-cli notify <文字> [--danger] [--ms <毫秒>]
 //!   ovelo-cli ping
+//!   ovelo-cli lazy <影片標題>
 //!   ovelo-cli hook          （給 Claude Code hooks 用，從 stdin 讀事件）
 //!   ovelo-cli statusline    （給 Claude Code status line 用，從 stdin 讀資料）
 //!
@@ -26,6 +27,7 @@ use ipc::{ClientError, DEFAULT_DURATION_MS, Notice, Request};
 const USAGE: &str = "用法：
   ovelo-cli notify <文字> [--danger] [--ms <毫秒> | --sticky]   讓膠囊顯示一則通知
   ovelo-cli ping                                    確認 Ovelo 是否在執行
+  ovelo-cli lazy <影片標題>                         偷懶模式：在膠囊顯示正在播放這部影片的視窗
   ovelo-cli hook                                    Claude Code hooks 用（從 stdin 讀事件）
   ovelo-cli statusline                              Claude Code status line 用（從 stdin 讀資料）
 
@@ -41,6 +43,8 @@ const USAGE: &str = "用法：
 fn parse_args(args: &[String]) -> Result<Request, String> {
     match args.first().map(String::as_str) {
         Some("ping") if args.len() == 1 => Ok(Request::Ping),
+        Some("lazy") if args.len() == 2 => Ok(Request::Lazy { title: args[1].clone() }),
+        Some("lazy") => Err("lazy 需要一個參數：影片標題（有空白時用引號包起來）".into()),
         Some("notify") => {
             let mut text: Option<String> = None;
             let mut danger = false;

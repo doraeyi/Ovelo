@@ -10,6 +10,7 @@
 ovelo-cli notify "Claude 任務完成"
 ovelo-cli notify "建置失敗：3 個錯誤" --danger --ms 5000
 ovelo-cli ping
+ovelo-cli lazy "影片標題"     # 偷懶模式：在膠囊顯示正在播放這部影片的視窗
 ```
 
 | 選項 | 說明 |
@@ -48,6 +49,14 @@ module = "claude"
 five_hour_pct = 23.5
 five_hour_resets_at = 1738425600
 ```
+
+```toml
+# 偷懶模式（子母畫面）：找出標題包含 title 的視窗，在膠囊裡即時顯示它的畫面
+cmd = "lazy"
+title = "影片標題"
+```
+
+`lazy` 找不到可見、未縮到最小的視窗，或來源是已知有 DRM 的網站時，膠囊會顯示錯誤（仍回 `ok`）。
 
 `send` 的欄位值只能是字串、整數、小數、true/false。模組沒有啟用時，資料會被直接忽略（仍回 `ok`）。
 

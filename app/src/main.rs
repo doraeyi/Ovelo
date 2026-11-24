@@ -6,6 +6,7 @@ mod fullscreen;
 mod gfx;
 mod ipc;
 mod layout;
+mod lazy;
 mod modules;
 mod spring;
 mod trace;
@@ -49,6 +50,8 @@ const TIMER_COLLAPSE: usize = 2;
 const TIMER_REGION: usize = 3;
 const TIMER_CONFIG: usize = 4;
 const TIMER_ACTIVITY: usize = 5;
+/// 子母畫面的變形動畫播完，才掛上影片縮圖（縮圖不能跟著 DirectComposition 動畫變形）。
+const TIMER_PIP_SHOW: usize = 6;
 /// 模組計時器：BASE + 模組代號 × 16 + 模組自訂 id。
 const TIMER_MODULE_BASE: usize = 0x1000;
 
@@ -65,6 +68,10 @@ const WM_APP_RECOVER: u32 = WM_APP + 4;
 const WM_APP_APPBAR: u32 = WM_APP + 5;
 /// 本機 API 收到請求（內容在 ipc::take_inbound）。
 const WM_APP_NOTIFY: u32 = WM_APP + 6;
+/// 框選影片範圍的視窗結束了（結果在 lazy::take_picked）。
+const WM_APP_LAZY_PICKED: u32 = WM_APP + 7;
+/// 偷懶模式的來源視窗移動／縮放結束或縮到最小。wParam 為 lazy::SOURCE_*。
+const WM_APP_LAZY_SOURCE: u32 = WM_APP + 8;
 /// 檔案總管重新啟動時系統廣播的訊息 id（執行時才知道），收到要重新註冊 AppBar。
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 /// 全螢幕期間累積的通知，離開後的摘要顯示多久。
@@ -81,6 +88,23 @@ enum Target {
     Activity,
     /// 完整面板。
     Expanded,
+    /// 偷懶模式：長方形的子母畫面，顯示正在播放的影片。
+    Pip,
+}
+
+/// 偷懶模式的狀態。
+struct Lazy {
+    source: HWND,
+    /// 記住影片範圍用的來源名稱（例如 `chrome.exe|YouTube`）。
+    key: String,
+    region: lazy::Region,
+    /// 固定懸浮：滑鼠離開也不收起。
+    pinned: bool,
+    /// 影片縮圖。變形動畫播完才建立。
+    thumb: Option<lazy::Thumb>,
+    _watch: Option<lazy::SourceWatch>,
+    /// 正在播放縮回動畫；播完才把視窗縮回原本大小（不在動畫中改視窗大小）。
+    exiting: bool,
 }
 
 /// 一個執行中的模組。
@@ -118,6 +142,7 @@ struct ModuleCx<'a> {
     dirty: &'a mut bool,
     timers: &'a mut u16,
     activity: &'a mut Option<ActivityRequest>,
+    lazy: &'a mut Option<HWND>,
 }
 
 impl Context for ModuleCx<'_> {
@@ -149,6 +174,10 @@ impl Context for ModuleCx<'_> {
 
     fn show_activity(&mut self, text: &str, color: Color, duration_ms: u32) {
         *self.activity = Some((text.to_owned(), color, duration_ms));
+    }
+
+    fn start_lazy(&mut self, source: HWND) {
+        *self.lazy = Some(source);
     }
 }
 
@@ -183,6 +212,12 @@ struct App {
     /// 全螢幕期間被延後的通知數量，以及最後一則。
     deferred: u32,
     deferred_last: Option<(String, Color)>,
+    /// 偷懶模式（子母畫面）。
+    lazy: Option<Lazy>,
+    /// 模組在事件處理中要求的偷懶模式來源，處理完事件後才開始。
+    pending_lazy: Option<HWND>,
+    /// 正在找影片範圍的來源、名稱，以及是自動偵測（true）還是使用者框選（false）。
+    picking: Option<(HWND, String, bool)>,
 }
 
 impl App {
@@ -192,7 +227,7 @@ impl App {
         let mut app = App {
             hwnd,
             gfx,
-            layout: Layout::compute(RECT::default(), 96, &[], false),
+            layout: Layout::compute(RECT::default(), 96, &[], false, None),
             config: Config::default(),
             error: None,
             slots: Vec::new(),
@@ -212,6 +247,9 @@ impl App {
             fullscreen: false,
             deferred: 0,
             deferred_last: None,
+            lazy: None,
+            pending_lazy: None,
+            picking: None,
         };
         app.apply_config(config, errors, false)?;
         trace::mark("建立模組");
@@ -319,8 +357,13 @@ impl App {
             let (mut dpi_x, mut dpi_y) = (96, 96);
             GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)?;
 
+            // 縮回動畫播到一半就要重新排版（例如換了 DPI）：直接結束偷懶模式，回到原本的視窗大小
+            if self.lazy.as_ref().is_some_and(|l| l.exiting) {
+                self.lazy = None;
+            }
             let sizes: Vec<_> = self.slots.iter().map(|s| s.module.size()).collect();
-            self.layout = Layout::compute(info.rcMonitor, dpi_x, &sizes, self.error.is_some());
+            let pip = self.lazy.as_ref().map(|l| lazy::pip_size(l.source, l.region));
+            self.layout = Layout::compute(info.rcMonitor, dpi_x, &sizes, self.error.is_some(), pip);
             let l = &self.layout;
             SetWindowPos(self.hwnd, Some(HWND_TOPMOST), l.win_x, l.win_y, l.win_w, l.win_h, SWP_NOACTIVATE)?;
         }
@@ -333,6 +376,13 @@ impl App {
         self.gfx.place_activity(&self.layout)?;
         if let Some(a) = &self.activity {
             self.gfx.draw_activity(&self.layout, &a.text, a.color, self.target == Target::Expanded)?;
+        }
+        if self.layout.pip.is_some() {
+            self.gfx.place_pip(&self.layout)?;
+            self.draw_pip()?;
+            self.update_thumb();
+        } else {
+            self.gfx.remove_pip();
         }
 
         // 排版後直接停在目前的目標狀態，不播動畫。
@@ -383,6 +433,7 @@ impl App {
             dirty: &mut slot.dirty,
             timers: &mut slot.timers,
             activity: &mut self.pending_activity,
+            lazy: &mut self.pending_lazy,
         };
         slot.module.event(event, &mut cx);
     }
@@ -399,6 +450,7 @@ impl App {
             dirty: &mut slot.dirty,
             timers: &mut slot.timers,
             activity: &mut self.pending_activity,
+            lazy: &mut self.pending_lazy,
         };
         slot.module.receive(data, &mut cx);
         self.flush()
@@ -435,6 +487,9 @@ impl App {
     /// 處理完模組事件後呼叫：開始模組要求的即時活動、重畫有變動的模組，有變動才提交。
     fn flush(&mut self) -> Result<()> {
         let drawn = self.draw_dirty()?;
+        if let Some(source) = self.pending_lazy.take() {
+            self.start_lazy(source)?;
+        }
         if let Some((text, color, ms)) = self.pending_activity.take() {
             self.start_activity(text, color, ms)
         } else if drawn {
@@ -442,6 +497,25 @@ impl App {
         } else {
             Ok(())
         }
+    }
+
+    /// 停掉所有模組計時器並通知模組面板已收起。之後要呼叫 flush。
+    fn hide_modules(&mut self) {
+        if !self.visible {
+            return;
+        }
+        self.visible = false;
+        for slot in &mut self.slots {
+            for id in 0..MAX_TIMERS {
+                if slot.timers & (1 << id) != 0 {
+                    unsafe {
+                        let _ = KillTimer(Some(self.hwnd), module_timer_id(slot.token, id));
+                    }
+                }
+            }
+            slot.timers = 0;
+        }
+        self.dispatch_all(Event::Hidden);
     }
 
     fn kill_module_timers(&self, slot: &Slot) {
@@ -467,11 +541,14 @@ impl App {
     }
 
     fn on_click(&mut self, lp: LPARAM) -> Result<()> {
+        let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
+        let (x, y) = self.layout.client_to_dip(x, y);
+        if self.target == Target::Pip {
+            return self.on_pip_click(x, y);
+        }
         if !self.visible {
             return Ok(());
         }
-        let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
-        let (x, y) = self.layout.client_to_dip(x, y);
         if let Some(i) = self.layout.slots.iter().position(|r| r.contains(x, y)) {
             let r = self.layout.slots[i];
             self.dispatch(i, Event::Click { x: x - r.x, y: y - r.y });
@@ -491,16 +568,22 @@ impl App {
             self.deferred_last = Some((text, color));
             return Ok(());
         }
-        let expanded = self.target == Target::Expanded;
-        self.gfx.draw_activity(&self.layout, &text, color, expanded)?;
-        self.gfx.show_activity(true)?;
         let sticky = ms == 0;
-        self.activity = Some(ActiveNotice { text, color, sticky });
         if sticky {
             self.kill_timer(TIMER_ACTIVITY);
         } else {
             unsafe { SetTimer(Some(self.hwnd), TIMER_ACTIVITY, ms.max(500), None) };
         }
+        if self.target == Target::Pip {
+            // 子母畫面：影片蓋住上方，活動顯示在下方的控制列
+            self.activity = Some(ActiveNotice { text, color, sticky });
+            self.draw_pip()?;
+            return self.gfx.commit();
+        }
+        let expanded = self.target == Target::Expanded;
+        self.gfx.draw_activity(&self.layout, &text, color, expanded)?;
+        self.gfx.show_activity(true)?;
+        self.activity = Some(ActiveNotice { text, color, sticky });
         match self.target {
             Target::Collapsed => self.animate_to(Target::Activity),
             Target::Expanded => {
@@ -508,7 +591,7 @@ impl App {
                 self.gfx.blink_activity()?;
                 self.gfx.commit()
             }
-            Target::Activity => self.gfx.commit(),
+            Target::Activity | Target::Pip => self.gfx.commit(),
         }
     }
 
@@ -525,6 +608,10 @@ impl App {
         match self.target {
             // 等收合動畫播完（TIMER_REGION）才拿掉文字，避免縮回途中文字突然消失
             Target::Activity => self.animate_to(Target::Collapsed),
+            Target::Pip => {
+                self.draw_pip()?;
+                self.gfx.commit()
+            }
             Target::Collapsed | Target::Expanded => {
                 self.gfx.show_activity(false)?;
                 self.gfx.commit()
@@ -577,9 +664,12 @@ impl App {
     /// 進入全螢幕：立刻收起（不播動畫）、停掉所有計時器、隱藏視窗。之後完全不繪製、不喚醒。
     fn enter_fullscreen(&mut self) -> Result<()> {
         self.fullscreen = true;
-        for id in [TIMER_EXPAND, TIMER_COLLAPSE, TIMER_REGION, TIMER_ACTIVITY] {
+        for id in [TIMER_EXPAND, TIMER_COLLAPSE, TIMER_REGION, TIMER_ACTIVITY, TIMER_PIP_SHOW] {
             self.kill_timer(id);
         }
+        // 偷懶模式直接結束（通常就是來源影片切成全螢幕了），視窗縮回原本大小
+        let had_lazy = self.lazy.take().is_some();
+        self.gfx.remove_pip();
         self.expand_pending = false;
         self.tracking_mouse = false;
         // 停留型的活動（例如「Claude 需要你回應」）使用者還沒看到，不能因為進入全螢幕就消失：算進延後的通知裡。
@@ -596,20 +686,12 @@ impl App {
         self.tracks = [shape.left, shape.right, shape.bottom, shape.radius].map(|v| Track::still(v, spring));
         self.gfx.set_shape(shape, self.layout.border)?;
         self.set_hit_region(Target::Collapsed);
+        if had_lazy {
+            self.relayout()?;
+        }
 
         if self.visible {
-            self.visible = false;
-            for slot in &mut self.slots {
-                for id in 0..MAX_TIMERS {
-                    if slot.timers & (1 << id) != 0 {
-                        unsafe {
-                            let _ = KillTimer(Some(self.hwnd), module_timer_id(slot.token, id));
-                        }
-                    }
-                }
-                slot.timers = 0;
-            }
-            self.dispatch_all(Event::Hidden);
+            self.hide_modules();
             // 模組在 Hidden 裡要求的活動會被 start_activity 延後
             self.flush()?;
         }
@@ -661,18 +743,7 @@ impl App {
         self.restyle_activity(false)?;
         self.animate_to(self.rest_target())?;
         if self.visible {
-            self.visible = false;
-            for slot in &mut self.slots {
-                for id in 0..MAX_TIMERS {
-                    if slot.timers & (1 << id) != 0 {
-                        unsafe {
-                            let _ = KillTimer(Some(self.hwnd), module_timer_id(slot.token, id));
-                        }
-                    }
-                }
-                slot.timers = 0;
-            }
-            self.dispatch_all(Event::Hidden);
+            self.hide_modules();
             self.flush()?;
         }
         Ok(())
@@ -683,18 +754,202 @@ impl App {
             Target::Collapsed => self.layout.collapsed,
             Target::Activity => self.layout.activity,
             Target::Expanded => self.layout.expanded,
+            Target::Pip => self.layout.pip.map_or(self.layout.expanded, |p| p.shape),
         }
+    }
+
+    // ── 偷懶模式 ──────────────────────────────────────────
+
+    /// 模組（或本機 API）要求開子母畫面。這個來源還沒框選過影片範圍時，先讓使用者框選。
+    fn start_lazy(&mut self, source: HWND) -> Result<()> {
+        if self.fullscreen || self.picking.is_some() {
+            return Ok(());
+        }
+        if self.lazy.as_ref().is_some_and(|l| l.source == source && !l.exiting) {
+            return Ok(());
+        }
+        let usable = unsafe { IsWindow(Some(source)).as_bool() && !IsIconic(source).as_bool() };
+        if !usable || lazy::client_size(source).is_none() {
+            return self.start_activity("找不到可以顯示的影片視窗".into(), Color::Danger, CONFIG_ERROR_MS);
+        }
+        // 先自動找影片位置（每次都找：同一個網站的影片位置也會變，例如 YouTube 的劇院模式）；
+        // 找不到才用之前手動框選的範圍，再沒有才請使用者框選
+        let key = ovelo_api::lazy::source_key(source);
+        lazy::detect_region(self.hwnd, source, WM_APP_LAZY_PICKED);
+        self.picking = Some((source, key, true));
+        Ok(())
+    }
+
+    fn open_picker(&mut self, source: HWND, key: String) -> Result<()> {
+        if lazy::open_picker(self.hwnd, source, WM_APP_LAZY_PICKED).is_ok() {
+            self.picking = Some((source, key, false));
+        }
+        Ok(())
+    }
+
+    /// 自動偵測或框選結束：開始（或更新）子母畫面。手動框選的範圍會記住。
+    fn on_picked(&mut self) -> Result<()> {
+        let Some((source, key, auto)) = self.picking.take() else { return Ok(()) };
+        let region = match (lazy::take_picked(), auto) {
+            (Some(r), true) => r,
+            (Some(r), false) => {
+                lazy::save_region(&key, r);
+                r
+            }
+            (None, true) => match lazy::load_region(&key) {
+                Some(r) => r,
+                None => return self.open_picker(source, key),
+            },
+            (None, false) => return Ok(()),
+        };
+        match &mut self.lazy {
+            Some(l) if l.source == source && !l.exiting => {
+                l.region = region;
+                // 長寬比可能變了：重新排版（目前沒有動畫，可以直接改視窗大小）
+                self.relayout()
+            }
+            _ => self.begin_pip(source, key, region),
+        }
+    }
+
+    fn begin_pip(&mut self, source: HWND, key: String, region: lazy::Region) -> Result<()> {
+        if self.fullscreen {
+            return Ok(());
+        }
+        self.kill_timer(TIMER_COLLAPSE);
+        self.kill_timer(TIMER_EXPAND);
+        self.expand_pending = false;
+        // 先拿掉舊的（包含縮回途中的），再建立新的監看（舊的監看結束時會清掉共用狀態）
+        self.lazy = None;
+        let watch = lazy::watch_source(self.hwnd, source, WM_APP_LAZY_SOURCE);
+        // 使用者要一邊做別的事一邊看：滑鼠離開不收起。點一下畫面「固定」，再點一下才回到動態島
+        self.lazy = Some(Lazy { source, key, region, pinned: false, thumb: None, _watch: watch, exiting: false });
+        // 放大視窗（目前沒有在播動畫），再從目前的形狀變形成長方形
+        self.relayout()?;
+        self.animate_to(Target::Pip)?;
+        let end = self.tracks.iter().map(Track::end_time).fold(0.0, f32::max);
+        unsafe { SetTimer(Some(self.hwnd), TIMER_PIP_SHOW, (end * 1000.0).ceil() as u32 + 16, None) };
+        self.hide_modules();
+        // 不在這裡啟動「滑鼠離開就收起」：從框選視窗或本機 API 開始時滑鼠本來就不在上面，
+        // 要等滑鼠移上來再離開（on_mouse_leave）才算
+        self.flush()
+    }
+
+    /// 變形動畫播完：掛上影片縮圖。
+    fn show_thumb(&mut self) -> Result<()> {
+        if self.target != Target::Pip {
+            return Ok(());
+        }
+        let Some(l) = &mut self.lazy else { return Ok(()) };
+        if l.thumb.is_none() {
+            match lazy::Thumb::register(self.hwnd, l.source) {
+                Ok(t) => l.thumb = Some(t),
+                Err(_) => {
+                    self.exit_lazy()?;
+                    return self.start_activity("無法顯示這個視窗的畫面".into(), Color::Danger, CONFIG_ERROR_MS);
+                }
+            }
+        }
+        self.update_thumb();
+        Ok(())
+    }
+
+    /// 依目前版面與來源視窗大小更新縮圖位置。來源視窗已經關閉時結束偷懶模式。
+    fn update_thumb(&mut self) {
+        let (Some(l), Some(p)) = (&self.lazy, self.layout.pip) else { return };
+        if let Some(t) = &l.thumb
+            && t.update(l.source, p.video_px, l.region).is_err()
+        {
+            // 不能在這裡直接結束（呼叫端可能正在排版），排到訊息佇列
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_APP_LAZY_SOURCE, WPARAM(lazy::SOURCE_MINIMIZED), LPARAM(0));
+            }
+        }
+    }
+
+    fn draw_pip(&mut self) -> Result<()> {
+        let Some(l) = &self.lazy else { return Ok(()) };
+        let view = gfx::PipView { pinned: l.pinned, notice: self.activity.as_ref().map(|a| (a.text.as_str(), a.color)) };
+        self.gfx.draw_pip(&self.layout, &view)
+    }
+
+    /// 結束偷懶模式：拿掉縮圖，縮回動態島。動畫播完（on_shrink_done）才把視窗縮回原本大小。
+    fn exit_lazy(&mut self) -> Result<()> {
+        let Some(l) = &mut self.lazy else { return Ok(()) };
+        if l.exiting {
+            return Ok(());
+        }
+        l.thumb = None;
+        l._watch = None;
+        self.kill_timer(TIMER_PIP_SHOW);
+        self.kill_timer(TIMER_COLLAPSE);
+        self.gfx.remove_pip();
+        // 回到收合或即時活動：活動文字改回簡潔樣式
+        match &self.activity {
+            Some(a) => {
+                self.gfx.draw_activity(&self.layout, &a.text, a.color, false)?;
+                self.gfx.show_activity(true)?;
+            }
+            None => self.gfx.show_activity(false)?,
+        }
+        self.animate_to(self.rest_target())?;
+        // 放在 animate_to 之後：animate_to 看到 exiting 會當成「縮回途中被打斷」
+        if let Some(l) = &mut self.lazy {
+            l.exiting = true;
+        }
+        Ok(())
+    }
+
+    /// 縮回途中又要播別的動畫（例如滑鼠又移上來要展開）：先把視窗縮回原本大小。
+    fn finish_lazy_exit(&mut self) -> Result<()> {
+        if self.lazy.as_ref().is_some_and(|l| l.exiting) {
+            self.lazy = None;
+            self.relayout()?;
+        }
+        Ok(())
+    }
+
+    /// 來源視窗發生變化。
+    fn on_lazy_source(&mut self, what: usize) -> Result<()> {
+        match what {
+            lazy::SOURCE_MOVED => {
+                self.update_thumb();
+                Ok(())
+            }
+            _ => self.exit_lazy(),
+        }
+    }
+
+    /// 子母畫面上的點擊：控制列左邊「重新框選」、右邊「關閉」；其他地方：沒固定就固定，已固定就回到動態島。
+    fn on_pip_click(&mut self, x: f32, y: f32) -> Result<()> {
+        let (Some(p), Some(l)) = (self.layout.pip, &mut self.lazy) else { return Ok(()) };
+        if l.exiting {
+            return Ok(());
+        }
+        if p.bar.contains(x, y) && x < p.bar.x + gfx::PIP_BUTTON_W {
+            let (source, key) = (l.source, l.key.clone());
+            self.kill_timer(TIMER_COLLAPSE);
+            return self.open_picker(source, key);
+        }
+        if (p.bar.contains(x, y) && x > p.bar.x + p.bar.w - gfx::PIP_BUTTON_W) || l.pinned {
+            return self.exit_lazy();
+        }
+        l.pinned = true;
+        self.draw_pip()?;
+        self.gfx.commit()
     }
 
     /// 播放動畫到目標狀態。中途被打斷時，從目前的位置接續，不會跳動。
     fn animate_to(&mut self, target: Target) -> Result<()> {
+        self.finish_lazy_exit()?;
         let now = self.anim_start.elapsed().as_secs_f32();
         let current = self.tracks.map(|t| t.value_at(now));
         let dest = self.shape_of(target);
         // 變大用有一點回彈的彈簧，變小用不回彈的彈簧
-        let grows = target == Target::Expanded || (target == Target::Activity && self.target == Target::Collapsed);
+        let grows = matches!(target, Target::Expanded | Target::Pip)
+            || (target == Target::Activity && self.target == Target::Collapsed);
         let (spring, width_lag, height_lag) = match (grows, target) {
-            (true, Target::Expanded) => (self.spring_open, 0.0, OPEN_HEIGHT_LAG),
+            (true, Target::Expanded | Target::Pip) => (self.spring_open, 0.0, OPEN_HEIGHT_LAG),
             (true, _) => (self.spring_open, 0.0, 0.0),
             (false, _) => (self.spring_close, CLOSE_WIDTH_LAG, 0.0),
         };
@@ -724,6 +979,8 @@ impl App {
 
     /// 縮小動畫播完：縮小可點擊範圍；活動已結束的話拿掉活動文字。
     fn on_shrink_done(&mut self) -> Result<()> {
+        // 偷懶模式的縮回動畫播完：視窗縮回原本大小
+        self.finish_lazy_exit()?;
         self.set_hit_region(self.target);
         if self.activity.is_none() {
             self.gfx.show_activity(false)?;
@@ -738,6 +995,7 @@ impl App {
             Target::Collapsed => l.capsule_hit_rect(&l.collapsed),
             Target::Activity => l.capsule_hit_rect(&l.activity),
             Target::Expanded => l.expanded_hit_rect(),
+            Target::Pip => l.pip_hit_rect(),
         };
         // 設定成功後區域歸系統管理，不用（也不能）自己刪除。
         unsafe {
@@ -763,8 +1021,15 @@ impl App {
                 dwHoverTime: 0,
             };
             self.tracking_mouse = unsafe { TrackMouseEvent(&mut tme) }.is_ok();
+            // 滑鼠移到子母畫面上：順便確認來源視窗大小（範圍是比例，視窗最大化等不會發出移動結束的事件）
+            if self.target == Target::Pip {
+                self.update_thumb();
+            }
         }
         self.kill_timer(TIMER_COLLAPSE);
+        if self.target == Target::Pip {
+            return;
+        }
         if self.target != Target::Expanded && !self.expand_pending {
             self.expand_pending = true;
             unsafe { SetTimer(Some(self.hwnd), TIMER_EXPAND, self.config.hover_delay_ms.max(1), None) };
@@ -789,8 +1054,10 @@ impl App {
                 self.expand_pending = false;
                 self.expand()
             }
+            TIMER_COLLAPSE if self.target == Target::Pip => self.exit_lazy(),
             TIMER_COLLAPSE => self.collapse(),
             TIMER_REGION => self.on_shrink_done(),
+            TIMER_PIP_SHOW => self.show_thumb(),
             TIMER_CONFIG => self.reload_config(),
             TIMER_ACTIVITY => self.end_activity(),
             id if id >= TIMER_MODULE_BASE => self.on_module_timer(id),
@@ -828,6 +1095,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 SetTimer(Some(hwnd), TIMER_CONFIG, CONFIG_DEBOUNCE_MS, None);
             }
             WM_APP_RELAYOUT => check(hwnd, (*app).relayout()),
+            WM_APP_LAZY_PICKED => check(hwnd, (*app).on_picked()),
+            WM_APP_LAZY_SOURCE => check(hwnd, (*app).on_lazy_source(wp.0)),
             WM_APP_NOTIFY => {
                 for item in ipc::take_inbound() {
                     match item {
@@ -836,6 +1105,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                             check(hwnd, (*app).start_activity(n.text, color, n.duration_ms));
                         }
                         ipc::Inbound::Send { module, data } => check(hwnd, (*app).deliver(&module, &data)),
+                        ipc::Inbound::Lazy { title } => match ovelo_api::lazy::find_video_window(&title) {
+                            Some(source) => check(hwnd, (*app).start_lazy(source)),
+                            None => check(
+                                hwnd,
+                                (*app).start_activity(format!("找不到正在顯示「{title}」的視窗"), Color::Danger, CONFIG_ERROR_MS),
+                            ),
+                        },
                     }
                 }
             }
