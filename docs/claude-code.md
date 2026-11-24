@@ -37,7 +37,7 @@ alerts = true       # 用量達 80%、95% 時提醒
 ### 2. Claude Code 設定檔
 
 `%USERPROFILE%\.claude\settings.json`。路徑以日常版安裝位置 `D:\Apps\Ovelo` 為例。
-（開發機目前因防護軟體限制，暫時指向 `D:/Workspace/Ovelo/target/release/ovelo-cli.exe`，見 `docs/decisions.md`。）
+（開發機目前因防護軟體限制，暫時指向 `D:/Ovelo/target/release/ovelo-cli.exe`，見 `docs/decisions.md`。）
 
 **桌面 App 的限制**：Claude 桌面 App 會執行 hooks（完成與需要回應的提醒正常），但實測**不會執行 status line**。
 這時可以開啟「探測」：

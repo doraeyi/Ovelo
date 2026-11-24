@@ -89,7 +89,7 @@ mod tests {
 
     #[test]
     fn project_names() {
-        assert_eq!(project_name(r"D:\Workspace\Ovelo"), "Ovelo");
+        assert_eq!(project_name(r"D:\Ovelo"), "Ovelo");
         assert_eq!(project_name("/home/me/app/"), "app");
         assert_eq!(project_name(""), "");
     }

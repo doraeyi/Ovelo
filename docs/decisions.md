@@ -199,7 +199,7 @@ Ovelo 沒有執行時 `ovelo-cli` 回傳結束代碼 2。加入後閒置 CPU 仍
 **理由**：使用者要邊開發邊使用。直接執行 `target\release\ovelo.exe` 會鎖住檔案，導致重新編譯失敗。
 
 **為什麼不是 `%LOCALAPPDATA%\Programs`**：一開始裝在那裡，前兩次安裝都能執行，第三次更新後被拒絕執行（存取被拒）。
-同一個檔案（Hash 相同）在 `D:\Workspace\...\target\release` 可以執行。這台開發機裝有 Trend Micro 安全代理程式，
+同一個檔案（Hash 相同）在 `D:\Ovelo\target\release` 可以執行。這台開發機裝有 Trend Micro 安全代理程式，
 推測是它對 AppData 底下被替換過的未簽章執行檔有限制，但無法讀取它的紀錄確認。經使用者同意改裝到 D 槽。
 之後若要給其他人使用，應考慮程式碼簽章與正式安裝程式。
 
@@ -209,7 +209,7 @@ Ovelo 沒有執行時 `ovelo-cli` 回傳結束代碼 2。加入後閒置 CPU 仍
 **後續（同日）**：D 槽一樣：第一次安裝的檔案可以執行，用腳本複製覆蓋後就被拒絕（`ovelo.exe` 與 `ovelo-cli.exe` 都是）；
 而編譯器直接產生在 `target\release` 的同一個檔案一直都能執行。推測防護軟體擋的是「被腳本複製、覆蓋的未簽章執行檔」，與位置無關。
 不再嘗試換位置或換複製方式（那等於繞過公司的防護軟體），改為：
-- 開機捷徑與 Claude Code 的 hooks／status line 暫時指向 `D:\Workspace\Ovelo\target\release\`；
+- 開機捷徑與 Claude Code 的 hooks／status line 暫時指向 `D:\Ovelo\target\release\`；
 - 請 IT 把 Ovelo 加入允許清單後，再執行 `scripts/install-local.ps1` 改回 `D:\Apps\Ovelo`（Claude Code 設定的路徑也要一起改回）。
 - 代價：編譯 release 版的那一瞬間檔案會被替換，剛好在那時觸發的 hook 會失敗（不影響 Claude Code，只是少一則提醒）。
 
