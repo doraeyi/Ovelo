@@ -1,0 +1,19 @@
+[package]
+name = "ovelo-ime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ovelo 輸入法中／英指示模組"
+
+[lints]
+workspace = true
+
+[dependencies]
+ovelo-api = { path = "../api" }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Input_Ime",
+    "Win32_UI_WindowsAndMessaging",
+] }

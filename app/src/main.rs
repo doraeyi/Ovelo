@@ -13,7 +13,7 @@ mod trace;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
-use ovelo_api::{Color, Context, Event, MAX_TIMERS, Module, Waker};
+use ovelo_api::{Badge, Color, Context, Event, MAX_TIMERS, Module, Waker};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateRectRgnIndirect, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, SetWindowRgn,
@@ -118,6 +118,9 @@ struct ModuleCx<'a> {
     dirty: &'a mut bool,
     timers: &'a mut u16,
     activity: &'a mut Option<ActivityRequest>,
+    badge: &'a mut Badge,
+    badge_dirty: &'a mut bool,
+    badge_owner: &'a mut Option<usize>,
 }
 
 impl Context for ModuleCx<'_> {
@@ -149,6 +152,13 @@ impl Context for ModuleCx<'_> {
 
     fn show_activity(&mut self, text: &str, color: Color, duration_ms: u32) {
         *self.activity = Some((text.to_owned(), color, duration_ms));
+    }
+
+    fn set_badge(&mut self, text: &str) {
+        *self.badge_owner = Some(self.token);
+        if self.badge.set(text) {
+            *self.badge_dirty = true;
+        }
     }
 }
 
@@ -185,6 +195,12 @@ struct App {
     deferred_last: Option<(String, Color)>,
     /// 使用者點了瀏海把面板固定住：滑鼠離開也不收合，再點一下才收回。
     pinned: bool,
+    /// 收合膠囊右側的標記（模組用 set_badge 設定）。
+    badge: Badge,
+    /// 標記改變了還沒畫（全螢幕期間只記住，恢復時畫一次）。
+    badge_dirty: bool,
+    /// 最後設定標記的模組代號。那個模組被移除時清掉標記，免得留下過期的值。
+    badge_owner: Option<usize>,
 }
 
 impl App {
@@ -215,6 +231,9 @@ impl App {
             deferred: 0,
             deferred_last: None,
             pinned: false,
+            badge: Badge::default(),
+            badge_dirty: false,
+            badge_owner: None,
         };
         app.apply_config(config, errors, false)?;
         trace::mark("建立模組");
@@ -251,6 +270,10 @@ impl App {
         for slot in old.into_iter().flatten() {
             self.kill_module_timers(&slot);
             self.gfx.remove_slot(&slot.visual);
+            if self.badge_owner == Some(slot.token) {
+                self.badge_owner = None;
+                self.badge_dirty |= self.badge.set("");
+            }
         }
         for slot in &mut self.slots {
             if let Err(e) = slot.module.configure(&cfg.module_table(slot.module.id())) {
@@ -337,6 +360,9 @@ impl App {
         if let Some(a) = &self.activity {
             self.gfx.draw_activity(&self.layout, &a.text, a.color, self.target == Target::Expanded)?;
         }
+        self.gfx.place_badge(&self.layout)?;
+        self.gfx.draw_badge(&self.layout, self.badge.as_str())?;
+        self.badge_dirty = false;
 
         // 排版後直接停在目前的目標狀態，不播動畫。
         let shape = self.shape_of(self.target);
@@ -386,6 +412,9 @@ impl App {
             dirty: &mut slot.dirty,
             timers: &mut slot.timers,
             activity: &mut self.pending_activity,
+            badge: &mut self.badge,
+            badge_dirty: &mut self.badge_dirty,
+            badge_owner: &mut self.badge_owner,
         };
         slot.module.event(event, &mut cx);
     }
@@ -402,6 +431,9 @@ impl App {
             dirty: &mut slot.dirty,
             timers: &mut slot.timers,
             activity: &mut self.pending_activity,
+            badge: &mut self.badge,
+            badge_dirty: &mut self.badge_dirty,
+            badge_owner: &mut self.badge_owner,
         };
         slot.module.receive(data, &mut cx);
         self.flush()
@@ -437,7 +469,7 @@ impl App {
 
     /// 處理完模組事件後呼叫：開始模組要求的即時活動、重畫有變動的模組，有變動才提交。
     fn flush(&mut self) -> Result<()> {
-        let drawn = self.draw_dirty()?;
+        let drawn = self.draw_badge()? | self.draw_dirty()?;
         if let Some((text, color, ms)) = self.pending_activity.take() {
             self.start_activity(text, color, ms)
         } else if drawn {
@@ -445,6 +477,16 @@ impl App {
         } else {
             Ok(())
         }
+    }
+
+    /// 標記有改變就重畫那一小塊（不提交）。全螢幕時視窗已隱藏，不畫，等恢復時再畫。
+    fn draw_badge(&mut self) -> Result<bool> {
+        if !self.badge_dirty || self.fullscreen {
+            return Ok(false);
+        }
+        self.badge_dirty = false;
+        self.gfx.draw_badge(&self.layout, self.badge.as_str())?;
+        Ok(true)
     }
 
     fn kill_module_timers(&self, slot: &Slot) {
@@ -649,6 +691,9 @@ impl App {
         self.fullscreen = false;
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        }
+        if self.draw_badge()? {
+            self.gfx.commit()?;
         }
         let count = std::mem::take(&mut self.deferred);
         match (count, self.deferred_last.take()) {

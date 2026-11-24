@@ -268,3 +268,32 @@ Ovelo 正確以隱藏狀態啟動。這補上了「瀏覽器全螢幕」這個�
 **已知限制（需要核心配合）**：核心在面板第一次展開前不會送任何事件給模組，模組拿不到 `Waker`，
 所以背景執行緒在第一次展開時才啟動；在那之前換歌不會有即時活動。建議核心在建立模組後送一次事件
 （例如啟動時對所有模組送 `Hidden`，或新增 `Event::Started`）。
+
+## 2026-11-24　輸入法中／英指示：跨程式讀取（已驗證）
+
+**原型**：`app/examples/imeprobe.rs`（`watch <秒>`、`toggle <視窗標題>`）。
+
+**讀取方式（已驗證）**：前景視窗 → `GetGUIThreadInfo` 取**焦點視窗** → `ImmGetDefaultIMEWnd` → `SendMessageTimeoutW(WM_IME_CONTROL, IMC_GETOPENSTATUS / IMC_GETCONVERSIONMODE)`，`IME_CMODE_NATIVE` 位元為 1 就是「中」。
+- 記事本、Chrome、Claude 桌面 App（Electron）讀得到微軟注音的中／英模式。VS Code、Windows Terminal、Office、UWP 尚未測到。
+- 一定要讀焦點視窗：記事本頂層視窗回報「輸入法關閉」，裡面的 RichEdit 才回報「中」。
+- 剛切到前景時焦點常常還沒過去、或對方忙碌，`SendMessageTimeout` 會逾時（實測 Claude App 切回來後約 1 秒內讀不到）。要以之後的 `EVENT_OBJECT_FOCUS` 為準，逾時一律用 200 ms 以下的 `SMTO_ABORTIFHUNG`，不能用 `SendMessage`。
+- 讀取端呼叫 `ImmDisableIME` 不影響讀別的程式（原型有 `noime` 參數可比較，待補測）。
+- TSF（`ITfCompartmentMgr`）只能讀自己執行緒的狀態，跨程式要注入 DLL，不採用。
+
+**得知變化**：
+- 切換程式：`SetWinEventHook(EVENT_SYSTEM_FOREGROUND)` + `EVENT_OBJECT_FOCUS`，`WINEVENT_OUTOFCONTEXT`，已驗證收得到。
+- 在同一程式內按 Shift 切中英：**實測沒有事件**。記事本在前景、使用者按 Shift 數次（依使用者回報；紀錄中這段期間沒有任何事件，也看不到按鍵本身），180 秒內 `EVENT_OBJECT_IME_SHOW/HIDE/CHANGE` 一次都沒觸發（微軟注音走 TSF，不發這些 IMM 事件）。只測過一次、一個程式，其他程式沒測。程式模擬的 Shift（`SendInput`，含掃描碼）切不動微軟注音；在 Claude App 的終端機面板裡執行 hook 收不到任何事件，要用獨立行程跑。
+- 若沒有事件，替代方案：(a) 只在切換程式／焦點時更新，成本 0，但同程式內按 Shift 不會更新；(b) `WH_KEYBOARD_LL` 只在 Shift / Ctrl+Space 放開時讀一次，但每次按鍵都會喚醒 Ovelo，且 hook 慢了系統會移除它。
+
+**成本（已驗證）**：三個 out-of-context hook，閒置 300 秒 CPU 時間 0 ms；只在事件發生時喚醒。
+
+## 2026-11-24　膠囊標記（Context::set_badge）與輸入法模組
+
+**決定**：`ovelo-api` 加 `Context::set_badge(&str)`，核心在收合膠囊右側畫一個小標記；第一個使用者是 `crates/ime`（輸入法中／英）。
+
+- **零配置**：值存在固定大小的 `Badge`（12 位元組），相同就直接返回；不同才重畫。
+- **只重畫一小塊**：標記是獨立的 DirectComposition visual 與 36×34 DIP 的 surface，不重畫背景、不改視窗大小與 `SetWindowRgn`。收合膠囊 188 DIP 寬放得下（品牌名置中，標記在右側 10 DIP 內）。
+- **全螢幕**：期間只記住，恢復顯示時畫一次。
+- **展開時保留**：展開後標記留在品牌列（膠囊原位置的右側），打字時仍看得到；即時活動顯示時被活動蓋住（活動 visual 在上層）。
+- **ime 模組**：背景執行緒用 `SetWinEventHook`（前景、焦點）收事件，事件停 60 ms（最多 300 ms）後讀一次，結果改變才喚醒主執行緒；讀取用 `SendMessageTimeoutW`（200 ms），不阻塞主執行緒。同一程式內按 Shift 切換不會即時更新（見上一則）。已驗證 Ovelo 呼叫 `ImmDisableIME` 後仍讀得到別的程式。
+- 已知小限制：設定檔把 `badge` 改成 false 時，要等下一次切換程式才會收掉標記。

@@ -14,6 +14,9 @@ const COLLAPSED_W: f32 = 188.0;
 const COLLAPSED_H: f32 = 34.0;
 /// 即時活動時膠囊拉長後的寬度（高度與收合時相同）。
 const ACTIVITY_W: f32 = 340.0;
+/// 收合膠囊右側標記的寬度與右邊距（放得下兩個中文字）。
+const BADGE_W: f32 = 36.0;
+const BADGE_RIGHT: f32 = 10.0;
 /// 膠囊外圈邊框寬度。
 const BORDER: f32 = 1.0;
 const EXPANDED_MIN_W: f32 = 420.0;
@@ -152,6 +155,12 @@ impl Layout {
         self.shape_dip(&self.activity)
     }
 
+    /// 收合膠囊右側標記的範圍（visual 座標，DIP）：與左邊的綠點對稱，不會碰到置中的品牌名。
+    pub fn badge_dip(&self) -> Rect {
+        let cap = self.collapsed_dip();
+        Rect::new(cap.x + cap.w - BADGE_RIGHT - BADGE_W, 0.0, BADGE_W, cap.h)
+    }
+
     fn shape_dip(&self, c: &Shape) -> Rect {
         let s = self.scale;
         Rect::new(c.left / s, 0.0, (c.right - c.left) / s, c.bottom / s)
@@ -197,6 +206,9 @@ mod tests {
             assert!(l.activity.left >= l.expanded.left && l.activity.right <= l.expanded.right);
             assert!((l.activity.left + l.activity.right - l.collapsed.left - l.collapsed.right).abs() < 1.0);
             assert!(l.border >= 1.0);
+            // 標記在收合膠囊內、品牌名右側
+            let (cap, b) = (l.collapsed_dip(), l.badge_dip());
+            assert!(b.x > cap.x + cap.w / 2.0 + 25.0 && b.x + b.w < cap.x + cap.w - 8.0);
         }
     }
 

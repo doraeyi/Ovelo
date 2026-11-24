@@ -53,6 +53,46 @@ pub trait Context {
     /// 面板收起時也能用（這正是它的用途）。新的活動會取代正在顯示的活動。
     /// `color` 是訊息前小圓點的顏色，通常用 `Accent`（一般）或 `Danger`（警告）。
     fn show_activity(&mut self, text: &str, color: Color, duration_ms: u32);
+    /// 收合膠囊右側的小標記（例如輸入法的「中」「英」），面板收起時也看得到。
+    /// 最多 [`BADGE_MAX`] 位元組（UTF-8，超過會在字元邊界截斷），空字串＝不顯示。
+    /// 值跟目前一樣時什麼都不做；不同時核心只重畫標記那一小塊，全螢幕期間只記住、恢復時畫一次。
+    /// 整個膠囊只有一個標記，多個模組都設定時以最後一次為準。
+    fn set_badge(&mut self, text: &str);
+}
+
+/// 標記最多幾個位元組（UTF-8）。中文字一個 3 位元組。
+pub const BADGE_MAX: usize = 12;
+
+/// 固定大小的標記文字緩衝區：更新與繪製都不配置記憶體。核心用它保存 [`Context::set_badge`] 的值。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Badge {
+    buf: [u8; BADGE_MAX],
+    len: u8,
+}
+
+impl Badge {
+    /// 設成 `text`（超過 [`BADGE_MAX`] 時在字元邊界截斷）。值有改變時回傳 true。
+    pub fn set(&mut self, text: &str) -> bool {
+        let mut n = text.len().min(BADGE_MAX);
+        while !text.is_char_boundary(n) {
+            n -= 1;
+        }
+        if self.buf[..self.len as usize] == text.as_bytes()[..n] {
+            return false;
+        }
+        self.buf[..n].copy_from_slice(&text.as_bytes()[..n]);
+        self.len = n as u8;
+        true
+    }
+
+    pub fn as_str(&self) -> &str {
+        // set 只會寫入完整字元，所以一定是合法 UTF-8
+        std::str::from_utf8(&self.buf[..self.len as usize]).unwrap_or("")
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
 }
 
 /// 功能模組。
@@ -101,5 +141,25 @@ impl Waker {
         unsafe {
             let _ = PostMessageW(Some(HWND(self.hwnd as _)), self.msg, WPARAM(self.slot), LPARAM(0));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn badge_reports_changes_and_truncates_on_char_boundary() {
+        let mut b = Badge::default();
+        assert!(b.is_empty());
+        assert!(b.set("中"));
+        assert!(!b.set("中"), "相同的值不算改變");
+        assert_eq!(b.as_str(), "中");
+        assert!(b.set("英"));
+        // 5 個中文字 = 15 位元組，截成 4 個字（12 位元組），不會切到半個字
+        assert!(b.set("一二三四五"));
+        assert_eq!(b.as_str(), "一二三四");
+        assert!(b.set(""));
+        assert!(b.is_empty());
     }
 }

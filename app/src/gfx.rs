@@ -103,6 +103,8 @@ pub struct Gfx {
     /// 活動的透明度效果與閃爍動畫（面板展開時收到通知，閃兩下吸引注意）。由 DWM 執行，不佔 CPU。
     activity_fx: IDCompositionEffectGroup,
     activity_blink: IDCompositionAnimation,
+    /// 收合膠囊右側的標記（輸入法「中／英」等）。獨立的小 surface，改變時只重畫這一塊。
+    badge: SlotVisual,
     /// 文字轉 UTF-16 用的共用緩衝區，長到夠大之後就不再配置。
     scratch: Vec<u16>,
 }
@@ -162,6 +164,9 @@ impl Gfx {
             activity_fx.SetOpacity2(1.0)?;
             activity.visual.SetEffect(&activity_fx)?;
             let activity_blink = dcomp.CreateAnimation()?;
+            // 標記在建立時就掛上，之後才掛的活動 visual 會疊在它上面（活動拉長時蓋住標記）
+            let badge = SlotVisual { visual: dcomp.CreateVisual()?, surface: None, size: Size::default() };
+            content.AddVisual(&badge.visual, true, None)?;
             let anims = [
                 dcomp.CreateAnimation()?,
                 dcomp.CreateAnimation()?,
@@ -191,6 +196,7 @@ impl Gfx {
                 activity_attached: false,
                 activity_fx,
                 activity_blink,
+                badge,
                 scratch: Vec::with_capacity(128),
             };
             gfx.draw_border_color(theme.border)?;
@@ -209,6 +215,7 @@ impl Gfx {
         // 舊 surface 綁在舊裝置上，全部換掉
         self.background = None;
         self.activity.surface = None;
+        self.badge.surface = None;
         self.border_surface = None;
         self.draw_border_color(theme.border)?;
         unsafe {
@@ -244,6 +251,7 @@ impl Gfx {
             let _ = self.content.SetClip(None);
             self.background = None;
             self.activity.surface = None;
+            self.badge.surface = None;
             let _ = self.dcomp.Commit();
             if let Ok(ctx) = self.r.d3d.GetImmediateContext() {
                 ctx.ClearState();
@@ -416,6 +424,31 @@ impl Gfx {
         }
         self.activity_attached = show;
         Ok(())
+    }
+
+    // ── 標記 ──────────────────────────────────────────────
+
+    /// 依版面建立標記的 surface（內容另外畫）。
+    pub fn place_badge(&mut self, l: &Layout) -> Result<()> {
+        let mut slot = SlotVisual { visual: self.badge.visual.clone(), surface: None, size: Size::default() };
+        self.place_slot(&mut slot, l, l.badge_dip())?;
+        self.badge = slot;
+        Ok(())
+    }
+
+    /// 畫標記（不提交）。空字串時只填底色，等於不顯示。
+    pub fn draw_badge(&mut self, l: &Layout, text: &str) -> Result<()> {
+        let Some(surface) = self.badge.surface.clone() else { return Ok(()) };
+        let size = self.badge.size;
+        self.with_canvas(&surface, l, size, |c| {
+            c.fill(Rect::new(0.0, 0.0, size.w, size.h), Color::Background, 0.0);
+            if !text.is_empty() {
+                let h = 22.0;
+                let chip = Rect::new(0.0, (size.h - h) / 2.0, size.w, h);
+                c.fill(chip, Color::Surface, 8.0);
+                c.text(text, chip, TextStyle::Label, Color::Text, Align::Center);
+            }
+        })
     }
 
     // ── 背景 ──────────────────────────────────────────────

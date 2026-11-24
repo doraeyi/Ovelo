@@ -40,7 +40,8 @@ border = "#34343E"      # 膠囊外圈細邊框，深色桌布上靠它辨識；
 
 [modules]
 # 展開面板要顯示哪些模組，依順序由左到右排列。
-# 目前可用：clock（時鐘）、media（音樂控制與音量）、claude（Claude 用量，需搭配 Claude Code 設定，見 docs/claude-code.md）
+# 目前可用：clock（時鐘）、media（音樂控制與音量）、claude（Claude 用量，需搭配 Claude Code 設定，見 docs/claude-code.md）、
+# ime（輸入法中／英：收合膠囊右側顯示「中」「英」，切換程式或輸入框時更新；同一程式內按 Shift 要等下次切換才更新）
 enabled = ["clock", "media"]
 
 [module.clock]
@@ -58,6 +59,9 @@ alerts = true       # 5 小時用量達 80%、95%，每週用量達 90% 時用�
 # 需要先在終端機執行 claude /login。
 probe = false
 # claude_path = 'C:\path\to\claude.exe'   # 通常不用填，會自動找 Claude 桌面 App 內建或 PATH 上的 claude.exe
+
+[module.ime]
+badge = true        # 在收合膠囊右側顯示「中」「英」
 "##;
 
 #[derive(Clone, Debug, PartialEq)]

@@ -17,3 +17,4 @@
 | 2026-11-23 13:02 | 889dab3* | 276 | 7.34 | 15.6 / 60s | 0.36 | 16 / 268 | Claude Code 整合：用量模組 + hook/statusline 橋接 + 本機 API send；啟用 clock、media、claude。閒置 CPU 15.6 ms 為 60 秒內被喚醒一次（Windows CPU 時間最小單位），來源是測試用的瀏覽器媒體分頁仍開著；關掉後重測為 0 ms、記憶體 8.06 MB |
 | 2026-11-23 14:22 | 889dab3* | 296 | 11.45 | 62.5 / 60s | 0.46 | 26 / 348 | Claude 用量探測（probe = true，閒置時不探測）+ 每週提醒 + 醒目／停留型通知；啟用 clock、media、claude。閒置 CPU 62.5 ms（約 4 次喚醒）未能重現：之後 3 次 45 秒量測與下一筆 60 秒量測皆為 0 ms，推測是量測期間剛好換歌或啟動初期封面解碼；記憶體 11.45 MB 也高於下一筆的 7.54 MB，原因未確認 |
 | 2026-11-23 14:34 | 889dab3* | 470 | 7.54 | 0 / 60s | 0.46 | 15 / 301 | 修正 COM MTA 被拆除導致的當機（CoIncrementMTAUsage）；啟用 clock、media、claude，Chrome 播放影片中。啟動 470 ms 為剛編譯完的第一次執行（防毒掃描），與先前相同情況 |
+| 2026-11-24 23:16 | d6422ba* | 291 | 7.41 | 0 / 60s | 0.47 | 16 / 306 | 膠囊標記（Context::set_badge）+ 輸入法中／英模組（ime：背景執行緒 + 2 個 WinEvent hook）；啟用 clock、media、ime，用臨時設定檔。與上一筆比：記憶體 -0.1 MB、執行緒 +1（ime 監聽執行緒）、handle +5，閒置 CPU 仍為 0。註：measure.ps1 -NoLog 的實際輸出，手動寫入 |

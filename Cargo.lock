@@ -9,6 +9,7 @@ dependencies = [
  "ovelo-api",
  "ovelo-claude",
  "ovelo-clock",
+ "ovelo-ime",
  "ovelo-media",
  "windows",
 ]
@@ -30,6 +31,14 @@ dependencies = [
 
 [[package]]
 name = "ovelo-clock"
+version = "0.1.0"
+dependencies = [
+ "ovelo-api",
+ "windows",
+]
+
+[[package]]
+name = "ovelo-ime"
 version = "0.1.0"
 dependencies = [
  "ovelo-api",
