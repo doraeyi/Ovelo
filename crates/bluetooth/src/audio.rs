@@ -76,3 +76,55 @@ unsafe fn set_connected_inner(container: GUID, connect: bool) -> windows::core::
         Ok(ok)
     }
 }
+
+/// 低延遲模式：對這個裝置的播放端點開一條靜音串流，讓藍牙音訊通道一直開著，按播放時不用等它醒來。
+/// 只在開始時寫一次靜音，之後不再補資料（串流 underrun 時音訊引擎自己補靜音），所以我們的執行緒不會被週期性叫醒。
+/// 丟掉就停止。
+pub struct KeepAlive {
+    client: windows::Win32::Media::Audio::IAudioClient,
+}
+
+impl Drop for KeepAlive {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.client.Stop();
+        }
+    }
+}
+
+/// 找到這個 ContainerId 的「已連線」播放端點並開始靜音串流。找不到或失敗時回傳 None。
+pub fn keep_alive(container: GUID) -> Option<KeepAlive> {
+    unsafe { keep_alive_inner(container).ok().flatten() }
+}
+
+unsafe fn keep_alive_inner(container: GUID) -> windows::core::Result<Option<KeepAlive>> {
+    use windows::Win32::Media::Audio::{
+        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, IAudioClient, IAudioRenderClient, eRender,
+    };
+    unsafe {
+        let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let list = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+        for i in 0..list.GetCount()? {
+            let Ok(dev) = list.Item(i) else { continue };
+            let Ok(store) = dev.OpenPropertyStore(STGM_READ) else { continue };
+            let Ok(v) = store.GetValue(&PKEY_DEVICE_CONTAINER_ID) else { continue };
+            let raw = &v.Anonymous.Anonymous;
+            if raw.vt != VT_CLSID || raw.Anonymous.puuid.is_null() || *(raw.Anonymous.puuid as *const GUID) != container {
+                continue;
+            }
+            let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
+            let fmt = client.GetMixFormat()?;
+            // 1 秒緩衝（單位 100ns）；只填一次
+            let r = client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 10_000_000, 0, fmt, None);
+            windows::Win32::System::Com::CoTaskMemFree(Some(fmt as _));
+            r?;
+            let frames = client.GetBufferSize()?;
+            let render: IAudioRenderClient = client.GetService()?;
+            render.GetBuffer(frames)?;
+            render.ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
+            client.Start()?;
+            return Ok(Some(KeepAlive { client }));
+        }
+        Ok(None)
+    }
+}

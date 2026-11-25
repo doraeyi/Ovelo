@@ -10,9 +10,11 @@ use windows::Win32::Graphics::Direct2D::Common::{
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_EXTEND_MODE_CLAMP, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, D2D1_ROUNDED_RECT, ID2D1BitmapBrush1,
-    ID2D1DeviceContext, ID2D1SolidColorBrush,
+    D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
+    D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, ID2D1BitmapBrush1, ID2D1DeviceContext, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle,
 };
+use windows_numerics::Vector2;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_numerics::Matrix3x2;
 use windows::Win32::Graphics::DirectWrite::{
@@ -118,10 +120,15 @@ pub const fn rgb(c: u32) -> D2D1_COLOR_F {
     }
 }
 
+/// [`Canvas::ring`] 一整圈分成幾段。64 段在 40 DIP 的圓環上看不出折角。
+pub const RING_SEGMENTS: u32 = 64;
+
 /// 核心預先建立的繪圖資源。文字樣式以 DIP 定義，與 DPI 無關，只建一次；brush 隨主題重建。
 pub struct Resources {
     brushes: [ID2D1SolidColorBrush; 6],
     formats: [IDWriteTextFormat; 6],
+    /// 圓頭線條（[`Canvas::ring`] 的弧線用），建立一次重複使用。
+    round: ID2D1StrokeStyle,
     /// 每次建立（也就是每個繪圖裝置）都不同。[`Image`] 用它判斷快取的 D2D 點陣圖是否還屬於目前的裝置。
     generation: u64,
 }
@@ -167,6 +174,14 @@ impl Resources {
                 text_format(dwrite, &text, 11.5, DWRITE_FONT_WEIGHT_NORMAL)?,
                 text_format(dwrite, &icons, 16.0, DWRITE_FONT_WEIGHT_NORMAL)?,
             ],
+            round: unsafe {
+                let props = D2D1_STROKE_STYLE_PROPERTIES {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    ..Default::default()
+                };
+                dc.GetFactory()?.CreateStrokeStyle(&props, None)?
+            },
             generation: GENERATION.fetch_add(1, Ordering::Relaxed),
         })
     }
@@ -297,6 +312,35 @@ impl<'a> Canvas<'a> {
             } else {
                 self.dc.FillRectangle(&rect, brush);
             }
+        }
+    }
+
+    /// 圓環進度（例如電量）：以 `center`（模組座標）為圓心、`radius` 為半徑，先畫一整圈 `track` 色的底環，
+    /// 再從 12 點鐘方向順時針畫 `fraction`（0–1）的 `color` 弧線，線寬 `thickness`。
+    ///
+    /// 弧線用固定段數（一圈 [`RING_SEGMENTS`] 段）的圓頭短線組成，不建立 path geometry，繪製時不配置任何物件。
+    pub fn ring(&mut self, center: (f32, f32), radius: f32, thickness: f32, fraction: f32, color: Color, track: Color) {
+        let (ox, oy) = (self.origin_x + center.0, self.origin_y + center.1);
+        let ellipse = D2D1_ELLIPSE { point: Vector2 { X: ox, Y: oy }, radiusX: radius, radiusY: radius };
+        unsafe {
+            self.dc.DrawEllipse(&ellipse, self.res.brush(track), thickness, None);
+        }
+        let f = fraction.clamp(0.0, 1.0);
+        let n = (f * RING_SEGMENTS as f32).ceil() as u32;
+        if n == 0 {
+            return;
+        }
+        let brush = self.res.brush(color);
+        let end = f * std::f32::consts::TAU;
+        let point = |a: f32| Vector2 { X: ox + radius * a.sin(), Y: oy - radius * a.cos() };
+        let mut prev = point(0.0);
+        for i in 1..=n {
+            let a = (i as f32 / n as f32) * end;
+            let next = point(a);
+            unsafe {
+                self.dc.DrawLine(prev, next, brush, thickness, &self.res.round);
+            }
+            prev = next;
         }
     }
 

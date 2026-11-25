@@ -185,6 +185,15 @@ fn adv(secs: u64) -> windows::core::Result<()> {
     if std::env::var_os("NOFILTER").is_none() {
         w.SetAdvertisementFilter(&filter)?;
     }
+    // THROTTLE=秒：讓藍牙堆疊丟掉弱訊號（別人的耳機），且同一裝置每 N 秒最多通知一次
+    if let Some(s) = std::env::var("THROTTLE").ok().and_then(|s| s.parse::<i64>().ok()) {
+        let f = w.SignalStrengthFilter()?;
+        use windows::Foundation::{IReference, PropertyValue, TimeSpan};
+        let db = |v: i16| PropertyValue::CreateInt16(v)?.cast::<IReference<i16>>();
+        f.SetInRangeThresholdInDBm(&db(-70)?)?;
+        f.SetOutOfRangeThresholdInDBm(&db(-80)?)?;
+        f.SetSamplingInterval(&PropertyValue::CreateTimeSpan(TimeSpan { Duration: s * 10_000_000 })?.cast::<IReference<TimeSpan>>()?)?;
+    }
     let mode = std::env::args().nth(3).unwrap_or_default();
     w.SetScanningMode(if mode == "active" { BluetoothLEScanningMode::Active } else { BluetoothLEScanningMode::Passive })?;
     w.Received(&TypedEventHandler::new(move |_, a: windows::core::Ref<BluetoothLEAdvertisementReceivedEventArgs>| {
@@ -204,7 +213,10 @@ fn adv(secs: u64) -> windows::core::Result<()> {
             }
             if let Some(s) = parse(&v) {
                 APPLE.fetch_add(1, Ordering::Relaxed);
-                println!("[{:>6} ms] rssi={rssi} addr={:012X} {s}", t0.elapsed().as_millis(), a.BluetoothAddress()?);
+                // QUIET：量 CPU 時不印，免得把輸出的成本算進去
+                if std::env::var_os("QUIET").is_none() {
+                    println!("[{:>6} ms] rssi={rssi} addr={:012X} {s}", t0.elapsed().as_millis(), a.BluetoothAddress()?);
+                }
             }
         }
         Ok(())
@@ -232,6 +244,19 @@ fn main() -> windows::core::Result<()> {
             let t = Instant::now();
             let ok = ovelo_bluetooth::audio::set_connected(g, args.get(3).map(String::as_str) != Some("off"));
             println!("結果 {ok}，{} ms", t.elapsed().as_millis());
+            Ok(())
+        }
+        // btprobe keepalive <ContainerId> 秒數：低延遲模式原型，量自己的 CPU
+        Some("keepalive") => {
+            let g = windows::core::GUID::try_from(args[2].as_str()).expect("ContainerId");
+            let secs: u64 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(60);
+            let c0 = cpu_ms();
+            let k = ovelo_bluetooth::audio::keep_alive(g);
+            println!("開始：{}，設定 {} ms", k.is_some(), cpu_ms() - c0);
+            let c1 = cpu_ms();
+            std::thread::sleep(Duration::from_secs(secs));
+            println!("--- {secs} 秒：CPU {} ms", cpu_ms() - c1);
+            drop(k);
             Ok(())
         }
         _ => list(),

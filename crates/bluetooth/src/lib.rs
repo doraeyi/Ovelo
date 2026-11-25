@@ -4,6 +4,7 @@
 //! - 連線狀態與電量都靠系統推送（DeviceWatcher），不輪詢；閒置時 0 喚醒。
 //! - AirPods 的左右耳電量要聽 BLE 廣播，只在「Apple 耳機剛連上」（最多 10 秒，收到電量就停）
 //!   與「面板展開中」（最多 30 秒，收起就停）才掃描。
+//! - 開盒自動連線：只在 Apple 耳機已配對但沒連上時常駐開盒偵測，由藍牙堆疊過濾與節流，連上就停。
 //! - 繪製時不配置記憶體：每列的文字在資料改變時寫好，`draw` 只畫。
 
 #[doc(hidden)]
@@ -52,6 +53,18 @@ pub struct Bluetooth {
     airpods: bool,
     rssi_min: i32,
     notify: bool,
+    /// 打開充電盒時自動連到這台電腦（會把耳機從 iPhone 搶過來）。
+    auto_connect: bool,
+    /// 目前開盒偵測在聽的型號（只在變化時送指令）。
+    listening: Option<u16>,
+    /// 低延遲模式：連著 Apple 耳機時開一條靜音串流，按播放馬上有聲（代價見 decisions.md，預設關）。
+    low_latency: bool,
+    /// 目前開著靜音串流的裝置。
+    keeping: Option<GUID>,
+    /// 入耳偵測：拿下耳機自動暫停、戴回去恢復（戴著時每分鐘約 50 ms CPU，預設關）。
+    ear_detection: bool,
+    /// 目前入耳偵測在聽的型號。
+    ear_listening: Option<u16>,
 
     shared: Arc<Shared>,
     tx: Option<Sender<Cmd>>,
@@ -61,6 +74,90 @@ pub struct Bluetooth {
     /// 等 AirPods 電量出來才顯示「已連線」提示的裝置。
     pending_notice: Option<GUID>,
     msg: String,
+    /// AirPods 連線時用卡片（大型即時活動）顯示；false 時用一行文字。
+    card: bool,
+    card_data: Card,
+}
+
+/// AirPods 卡片顯示多久。
+const CARD_MS: u32 = 5000;
+
+/// 卡片要畫的內容，事先寫好字串，`draw_activity` 不配置記憶體。
+#[derive(Default)]
+struct Card {
+    title: String,
+    /// 第二行：「已連線」「連線中…」，空字串就不畫。
+    status: String,
+    /// 左耳、右耳、充電盒。
+    parts: [CardPart; 3],
+}
+
+#[derive(Default)]
+struct CardPart {
+    level: Option<u8>,
+    /// 「80%」，不明時「--」。
+    pct: String,
+    charging: bool,
+    low: bool,
+}
+
+impl Card {
+    fn set(&mut self, name: &str, status: &str, p: &Pods, low: u8) {
+        self.title.clear();
+        self.title.push_str(name);
+        self.status.clear();
+        self.status.push_str(status);
+        for (slot, part) in self.parts.iter_mut().zip([p.left, p.right, p.case]) {
+            slot.level = part.level;
+            slot.pct.clear();
+            match part.level {
+                Some(l) => {
+                    let _ = write!(slot.pct, "{l}%");
+                }
+                None => slot.pct.push_str("--"),
+            }
+            slot.charging = part.charging;
+            slot.low = !part.charging && part.level.is_some_and(|l| l <= low);
+        }
+    }
+}
+
+/// 自己畫的耳機（不使用 Apple 的產品圖）：圓形耳塞頭 + 往下的柄。`flip` 為右耳（柄在左側）。
+fn draw_bud(c: &mut Canvas, x: f32, y: f32, flip: bool) {
+    let head = 22.0;
+    c.fill(Rect::new(x - head / 2.0, y, head, head), Color::Text, head / 2.0);
+    // 耳塞的黑色網孔
+    let mesh_x = if flip { x - 7.0 } else { x + 1.0 };
+    c.fill(Rect::new(mesh_x, y + 6.0, 6.0, 6.0), Color::Background, 3.0);
+    let stem_x = if flip { x - 1.0 } else { x - 7.0 };
+    c.fill(Rect::new(stem_x, y + head - 6.0, 8.0, 36.0), Color::Text, 4.0);
+}
+
+/// 自己畫的充電盒：圓角方塊 + 蓋子接縫 + 指示燈。
+fn draw_case(c: &mut Canvas, cx: f32, y: f32) {
+    let (w, h) = (60.0, 50.0);
+    c.fill(Rect::new(cx - w / 2.0, y, w, h), Color::Text, 16.0);
+    c.fill(Rect::new(cx - w / 2.0, y + 14.0, w, 1.5), Color::Background, 0.0);
+    c.fill(Rect::new(cx - 2.0, y + 30.0, 4.0, 4.0), Color::Accent, 2.0);
+}
+
+/// 橫向電池：外框 + 依電量填滿，充電中在右邊加 ⚡，百分比在下面。
+fn draw_battery(c: &mut Canvas, cx: f32, y: f32, part: &CardPart) {
+    let (w, h) = (30.0, 13.0);
+    let x = cx - w / 2.0;
+    c.fill(Rect::new(x, y, w, h), Color::TextDim, 4.0);
+    c.fill(Rect::new(x + 1.5, y + 1.5, w - 3.0, h - 3.0), Color::Background, 3.0);
+    c.fill(Rect::new(x + w + 1.0, y + 4.0, 2.0, h - 8.0), Color::TextDim, 1.0);
+    if let Some(l) = part.level {
+        let fw = ((w - 5.0) * l as f32 / 100.0).max(2.0);
+        let color = if part.low { Color::Danger } else { Color::Accent };
+        c.fill(Rect::new(x + 2.5, y + 2.5, fw, h - 5.0), color, 2.0);
+    }
+    if part.charging {
+        c.text("⚡", Rect::new(x + w + 4.0, y - 2.0, 14.0, h + 4.0), TextStyle::Small, Color::Text, Align::Leading);
+    }
+    let fg = if part.level.is_some() { Color::Text } else { Color::TextDim };
+    c.text(&part.pct, Rect::new(cx - 30.0, y + h + 3.0, 60.0, 16.0), TextStyle::Small, fg, Align::Center);
 }
 
 impl Default for Bluetooth {
@@ -76,6 +173,12 @@ impl Bluetooth {
             airpods: true,
             rssi_min: -70,
             notify: true,
+            auto_connect: true,
+            listening: None,
+            low_latency: false,
+            keeping: None,
+            ear_detection: false,
+            ear_listening: None,
             shared: Arc::new(Shared::default()),
             tx: None,
             visible: false,
@@ -83,6 +186,8 @@ impl Bluetooth {
             pods: None,
             pending_notice: None,
             msg: String::with_capacity(96),
+            card: true,
+            card_data: Card::default(),
         }
     }
 
@@ -123,6 +228,12 @@ impl Bluetooth {
         let Ok(mut st) = self.shared.state.lock() else { return };
         let scan_ended = std::mem::take(&mut st.scan_ended);
         let failed = st.connect_failed.take();
+        let lid = st.lid_opened.take();
+        let ear = st.ear.take();
+        if std::mem::take(&mut st.keep_alive_failed) {
+            // 端點還沒準備好：下次狀態更新（電量、連線事件）再試
+            self.keeping = None;
+        }
         let new_pods = st.pods;
         let mut rows: Vec<Row> = st
             .devices
@@ -203,8 +314,17 @@ impl Bluetooth {
         {
             self.pending_notice = None;
             if let Some(r) = self.rows.iter().find(|r| r.container == c) {
-                logic::activity(&mut self.msg, &r.name, "已連線", r.battery, pods.as_ref());
-                self.notice(cx, Color::Accent);
+                match pods {
+                    // 有左右耳電量：用卡片（左耳、右耳、充電盒三個電量環）
+                    Some(p) if self.notify && self.card => {
+                        self.card_data.set(&r.name, "已連線", &p, self.low_battery);
+                        cx.show_rich_activity(CARD_MS);
+                    }
+                    _ => {
+                        logic::activity(&mut self.msg, &r.name, "已連線", r.battery, pods.as_ref());
+                        self.notice(cx, Color::Accent);
+                    }
+                }
             }
             if !self.visible {
                 self.send(Cmd::StopScan);
@@ -213,8 +333,65 @@ impl Bluetooth {
         if let Some(model) = scan {
             self.send(Cmd::Scan { model, ms: SCAN_ON_CONNECT_MS });
         }
+
+        // 開盒：自己那副還沒連上就連過來；連上之後照原本流程跳出電量卡片
+        // 開盒：馬上用廣播裡的電量跳出卡片；還沒連上就順便連過來（連上後卡片會換成「已連線」重畫一次）
+        if let Some(p) = lid
+            && let Some(i) = self.rows.iter().position(|r| r.model == Some(p.model))
+        {
+            let (connected, container) = (self.rows[i].connected, self.rows[i].container);
+            let connect = !connected && self.auto_connect;
+            if self.notify && self.card {
+                let status = if connected { "" } else if connect { "連線中…" } else { "未連線" };
+                self.card_data.set(&self.rows[i].name, status, &p, self.low_battery);
+                cx.show_rich_activity(CARD_MS);
+            }
+            if connect {
+                // 背景自動連線不標「連線中…」：沒被接受（耳機被別台佔著、又收回盒子）時沒有事件能把標記清掉
+                self.send(Cmd::Connect { container, connect: true });
+            }
+        }
+        self.update_listen();
+        self.update_keep_alive();
+        self.update_ear();
+        if let Some(worn) = ear
+            && self.ear_listening.is_some()
+        {
+            self.send(Cmd::EarMedia(worn));
+        }
         self.write_status();
         cx.request_redraw();
+    }
+
+    /// 有已配對的 Apple 耳機、且要自動連線或開盒卡片時開著開盒偵測。
+    /// 連著時耳機戴在耳上也會廣播，但同一位址被藍牙堆疊節流成每 60 秒最多一次，代價很小（見 decisions.md）。
+    fn update_listen(&mut self) {
+        let want = if self.airpods && (self.auto_connect || self.notify && self.card) {
+            self.rows.iter().find_map(|r| r.model)
+        } else {
+            None
+        };
+        if want != self.listening {
+            self.listening = want;
+            self.send(Cmd::Listen(want));
+        }
+    }
+
+    /// 入耳偵測只在 Apple 耳機連著、且開了設定時聽廣播。
+    fn update_ear(&mut self) {
+        let want = if self.ear_detection && self.airpods { self.connected_apple().map(|(_, m)| m) } else { None };
+        if want != self.ear_listening {
+            self.ear_listening = want;
+            self.send(Cmd::Ear(want));
+        }
+    }
+
+    fn update_keep_alive(&mut self) {
+        let want = if self.low_latency { self.connected_apple().map(|(c, _)| c) } else { None };
+        if want != self.keeping {
+            self.keeping = want;
+            self.send(Cmd::KeepAlive(want));
+        }
     }
 
     fn write_status(&mut self) {
@@ -250,7 +427,8 @@ impl Bluetooth {
         }
         let Some(r) = self.rows.get_mut(i) else { return };
         // 只有音訊裝置能從 Ovelo 連線／中斷（見 audio.rs）
-        if r.kind != Kind::Audio || r.busy {
+        // 連線中再按一次就重送：上一次可能沒被接受（例如耳機當時正被 iPhone 佔著），不能讓「連線中…」卡住按鈕
+        if r.kind != Kind::Audio || (r.busy && r.connected) {
             return;
         }
         r.busy = true;
@@ -292,10 +470,20 @@ impl Module for Bluetooth {
             return Err("module.bluetooth.rssi_min 要在 -100 到 -30 之間".into());
         }
         let notify = table.bool("notify")?.unwrap_or(true);
+        let card = table.bool("card")?.unwrap_or(true);
+        let auto_connect = table.bool("auto_connect")?.unwrap_or(true);
+        let low_latency = table.bool("low_latency")?.unwrap_or(false);
+        let ear_detection = table.bool("ear_detection")?.unwrap_or(false);
         self.low_battery = low as u8;
         self.airpods = airpods;
         self.rssi_min = rssi as i32;
         self.notify = notify;
+        self.card = card;
+        self.auto_connect = auto_connect;
+        self.low_latency = low_latency;
+        self.ear_detection = ear_detection;
+        self.update_keep_alive();
+        self.update_ear();
         self.shared.set_rssi_min(self.rssi_min);
         Ok(())
     }
@@ -314,12 +502,38 @@ impl Module for Bluetooth {
             Event::Shown => {
                 self.visible = true;
                 self.start(cx);
+                // 上次按的「連線中…」若一直沒結果（沒有事件會清它），重新打開面板時清掉
+                if self.rows.iter().any(|r| r.busy) {
+                    self.rows.iter_mut().for_each(|r| r.busy = false);
+                    self.write_status();
+                    cx.request_redraw();
+                }
                 self.scan_for_panel();
             }
             Event::Wake => self.update(cx),
             Event::Click { x, y } => self.click(x, y, cx),
             Event::Timer(_) => {}
         }
+    }
+
+    fn draw_activity(&mut self, c: &mut Canvas) {
+        let Size { w, .. } = c.size();
+        let card = &self.card_data;
+        // 上方 34 DIP 是收合膠囊原本的位置：放標題；狀態放在下一行
+        c.text(&card.title, Rect::new(16.0, 4.0, w - 32.0, 30.0), TextStyle::Title, Color::Text, Align::Center);
+        if !card.status.is_empty() {
+            c.text(&card.status, Rect::new(16.0, 32.0, w - 32.0, 16.0), TextStyle::Small, Color::TextDim, Align::Center);
+        }
+        // 左邊一對耳機、右邊充電盒（與 iPhone 的配置相同）
+        let (buds_x, case_x) = (w * 0.34, w * 0.70);
+        let top = 58.0;
+        draw_bud(c, buds_x - 18.0, top, false);
+        draw_bud(c, buds_x + 18.0, top, true);
+        draw_case(c, case_x, top + 2.0);
+        let by = top + 66.0;
+        draw_battery(c, buds_x - 22.0, by, &card.parts[0]);
+        draw_battery(c, buds_x + 22.0, by, &card.parts[1]);
+        draw_battery(c, case_x, by, &card.parts[2]);
     }
 
     fn draw(&mut self, c: &mut Canvas) {
@@ -367,6 +581,22 @@ mod tests {
         assert!(m.configure(&section("[module.bluetooth]\nlow_battery = \"x\"\n")).is_err());
         assert!(m.configure(&section("[module.bluetooth]\nrssi_min = -10\n")).is_err());
         assert_eq!(m.low_battery, 15, "錯誤時保留原本的設定");
+    }
+
+    #[test]
+    fn card_text() {
+        let mut card = Card::default();
+        let p = Pods {
+            model: 0x2024,
+            left: logic::Part { level: Some(80), charging: false },
+            right: logic::Part { level: Some(10), charging: false },
+            case: logic::Part { level: None, charging: true },
+        };
+        card.set("AirPods Pro", "已連線", &p, 20);
+        assert_eq!((card.title.as_str(), card.status.as_str()), ("AirPods Pro", "已連線"));
+        assert_eq!((card.parts[0].pct.as_str(), card.parts[0].low), ("80%", false));
+        assert!(card.parts[1].low, "10% 低於門檻");
+        assert_eq!((card.parts[2].pct.as_str(), card.parts[2].charging), ("--", true));
     }
 
     #[test]

@@ -14,6 +14,7 @@ windows = { workspace = true, features = [
     "Devices_Bluetooth_Advertisement",
     "Devices_Enumeration",
     "Foundation",
+    "Media_Control",
     "Foundation_Collections",
     "Storage_Streams",
     "Win32_Foundation",

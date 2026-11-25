@@ -70,6 +70,34 @@ cx.show_activity("Claude 任務完成", Color::Accent, 3000);
 - 一般訊息用 `Color::Accent`，警告用 `Color::Danger`。文字要短（大約 20 個中文字以內），太長會以「…」截斷。
 - 不要濫用：只用在使用者真的會想知道的事件，例如任務完成、狀態改變，不要用在定期更新。
 
+### 大型即時活動（卡片，`show_rich_activity`）
+
+一行字放不下、需要圖形的事件（例如 AirPods 連線時的左耳、右耳、充電盒電量），用卡片：
+
+```rust
+// 事件裡：先把要畫的內容寫好（字串事先寫入，draw_activity 不配置記憶體），再要求顯示
+self.card.set(&name, &pods);
+cx.show_rich_activity(5000);
+
+// 核心呼叫：Canvas 大小為 ovelo_api::RICH_ACTIVITY（340 × 176 DIP），已填好背景色
+fn draw_activity(&mut self, c: &mut Canvas) {
+    c.text(&self.card.title, Rect::new(16.0, 0.0, 308.0, 34.0), TextStyle::Label, Color::Text, Align::Center);
+    c.ring((57.0, 68.0), 20.0, 4.0, 0.8, Color::Accent, Color::Surface);   // 電量環：80%
+}
+```
+
+- 膠囊用同一套彈簧動畫往下展開成卡片（寬度先動、高度再跟上），時間到自動收回；視窗大小不變。
+- 上方約 34 DIP 是收合膠囊原本的位置，建議放標題。
+- 只在顯示當下畫一次；資料變了（例如電量更新）就再呼叫一次 `show_rich_activity`，核心會重畫並重新計時。
+- **面板展開時不顯示**（模組自己的內容就看得到）、**全螢幕期間直接丟棄**（內容是當下的狀態，事後補看沒有意義）。
+  使用者展開面板或任何模組送出新的即時活動時，卡片會被取代。需要「一定要讓使用者知道」時，請改用 `show_activity`。
+- 收回後核心釋放卡片的 surface，閒置時不佔記憶體。範例見 [`crates/bluetooth`](../crates/bluetooth/src/lib.rs)。
+
+### 圓環（`Canvas::ring`）
+
+`c.ring(圓心, 半徑, 線寬, 比例 0–1, 顏色, 底環顏色)`：先畫一整圈底環，再從 12 點鐘方向順時針畫比例的弧線。
+用固定段數（`RING_SEGMENTS` = 64）的圓頭短線組成，不建立 path geometry，繪製時不配置記憶體。
+
 ### 膠囊標記（`set_badge`）
 
 需要在**收合的膠囊上**一直看得到的短狀態（例如輸入法的「中」「英」），用標記：

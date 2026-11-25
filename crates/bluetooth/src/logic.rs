@@ -29,6 +29,20 @@ pub struct Pods {
 /// 格式（社群逆向，AirPodsDesktop、OpenPods 相同）：
 /// `[0]=0x07 [1]=長度 [2]=0x01 [3..5]=型號(小端) [5]=狀態 [6]=左右電量 nibble [7]=充電旗標(高) | 盒電量(低)`
 /// 狀態 bit5（0x20）為 0 時「發出廣播的是左耳」，電量高低 nibble 要對調。電量 0–10 代表 0–100%，15 代表未知。
+/// 充電盒蓋子打開時回傳蓋子位元組（d[8]），蓋著或看不出來時回傳 None。
+/// 第 3 位元 = 1 表示蓋著（實測：開盒 0x11、0x31、0x51，關盒 0x39、0x59、0x5A）。
+/// 注意：耳機戴在耳上時也是「開」（0x11），要搭配「有充電盒電量」才代表盒子真的打開。
+pub fn lid_open(d: &[u8]) -> Option<u8> {
+    let lid = *d.get(8)?;
+    (d.first() == Some(&PROXIMITY_PAIRING) && lid & 0x08 == 0).then_some(lid)
+}
+
+/// 有沒有任何一耳戴在耳上：狀態位元組 d[5] 的 bit1（發廣播的那耳）與 bit3（另一耳）。
+/// 實測：單耳戴著 0x02，拿下 0x00，收在盒裡 0x11／0x14／0x15／0x34／0x71／0x75。
+pub fn in_ear(d: &[u8]) -> Option<bool> {
+    (d.len() > 5 && d[0] == PROXIMITY_PAIRING).then(|| d[5] & 0x0A != 0)
+}
+
 pub fn parse_proximity(d: &[u8]) -> Option<Pods> {
     if d.len() < 8 || d[0] != PROXIMITY_PAIRING || d[2] != 0x01 {
         return None;
@@ -239,5 +253,26 @@ mod tests {
         assert_eq!(Kind::from_class(Some(5), Some(0x10), None), Kind::Keyboard);
         assert_eq!(Kind::from_class(None, None, Some(0x0F)), Kind::Mouse);
         assert_eq!(Kind::from_class(None, None, None), Kind::Other);
+    }
+
+    #[test]
+    fn lid() {
+        let mut d = [0u8; 27];
+        d[0] = PROXIMITY_PAIRING;
+        for (byte, open) in [(0x11, true), (0x51, true), (0x58, false), (0x31, true)] {
+            d[8] = byte;
+            assert_eq!(lid_open(&d).is_some(), open, "{byte:02X}");
+        }
+        assert_eq!(lid_open(&d[..8]), None);
+    }
+
+    #[test]
+    fn ear() {
+        let mut d = [0u8; 27];
+        d[0] = PROXIMITY_PAIRING;
+        for (status, worn) in [(0x02, true), (0x00, false), (0x14, false), (0x75, false), (0x22, true)] {
+            d[5] = status;
+            assert_eq!(in_ear(&d), Some(worn), "{status:02X}");
+        }
     }
 }

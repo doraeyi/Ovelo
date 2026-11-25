@@ -8,7 +8,8 @@
 //!    ├─ 背景 surface：底色、品牌列、空狀態提示、錯誤訊息
 //!    ├─ 模組 1 visual + surface
 //!    ├─ 模組 2 visual + surface …
-//!    └─ 即時活動 visual（只在有活動時掛上）
+//!    ├─ 即時活動 visual（只在有活動時掛上）
+//!    └─ 大型即時活動（卡片）visual（只在顯示時存在，收回後連 surface 一起釋放）
 //! ```
 //! 外層與內層 clip 用同一組彈簧軌道、差一個邊框寬度，邊框就會跟著動畫一起變形。
 //! 每個模組有自己的 surface，某個模組要求重繪時只重畫那一塊（CLAUDE.md 第 2 節第 2 點）。
@@ -105,6 +106,8 @@ pub struct Gfx {
     activity_blink: IDCompositionAnimation,
     /// 收合膠囊右側的標記（輸入法「中／英」等）。獨立的小 surface，改變時只重畫這一塊。
     badge: SlotVisual,
+    /// 大型即時活動（卡片）。只在顯示期間存在，收回後整個釋放，閒置時不佔 surface 記憶體。
+    rich: Option<SlotVisual>,
     /// 文字轉 UTF-16 用的共用緩衝區，長到夠大之後就不再配置。
     scratch: Vec<u16>,
 }
@@ -198,6 +201,7 @@ impl Gfx {
                 activity_blink,
                 badge,
                 scratch: Vec::with_capacity(128),
+                rich: None,
             };
             gfx.draw_border_color(theme.border)?;
             Ok(gfx)
@@ -217,6 +221,7 @@ impl Gfx {
         self.activity.surface = None;
         self.badge.surface = None;
         self.border_surface = None;
+        self.hide_rich();
         self.draw_border_color(theme.border)?;
         unsafe {
             if let Ok(ctx) = old.d3d.GetImmediateContext() {
@@ -252,6 +257,7 @@ impl Gfx {
             self.background = None;
             self.activity.surface = None;
             self.badge.surface = None;
+            self.rich = None;
             let _ = self.dcomp.Commit();
             if let Ok(ctx) = self.r.d3d.GetImmediateContext() {
                 ctx.ClearState();
@@ -424,6 +430,35 @@ impl Gfx {
         }
         self.activity_attached = show;
         Ok(())
+    }
+
+    // ── 大型即時活動（卡片）────────────────────────────────
+
+    /// 顯示（或重畫）卡片：第一次時建立 visual 與 surface，呼叫模組的 `draw_activity`，掛在最上層。不提交。
+    pub fn show_rich(&mut self, l: &Layout, module: &mut dyn Module) -> Result<()> {
+        if self.rich.is_none() {
+            let mut slot = unsafe { SlotVisual { visual: self.dcomp.CreateVisual()?, surface: None, size: Size::default() } };
+            self.place_slot(&mut slot, l, l.rich_dip())?;
+            // 沒有參考 visual 時，insertAbove = false 才是放在所有兄弟之上（true 反而是最底層），
+            // 卡片要蓋住面板模組與收合膠囊上的標記
+            unsafe { self.content.AddVisual(&slot.visual, false, None)? };
+            self.rich = Some(slot);
+        }
+        let slot = self.rich.as_ref().expect("剛建立");
+        let (Some(surface), size) = (slot.surface.clone(), slot.size) else { return Ok(()) };
+        self.with_canvas(&surface, l, size, |c| {
+            c.fill(Rect::new(0.0, 0.0, size.w, size.h), Color::Background, 0.0);
+            module.draw_activity(c);
+        })
+    }
+
+    /// 拿掉卡片並釋放 surface（不提交）。
+    pub fn hide_rich(&mut self) {
+        if let Some(slot) = self.rich.take() {
+            unsafe {
+                let _ = self.content.RemoveVisual(&slot.visual);
+            }
+        }
     }
 
     // ── 標記 ──────────────────────────────────────────────

@@ -13,7 +13,7 @@ mod canvas;
 pub mod config;
 pub mod json;
 
-pub use canvas::{Align, Canvas, Color, Image, Rect, Resources, Size, TextStyle, Theme, rgb};
+pub use canvas::{Align, Canvas, Color, Image, RING_SEGMENTS, Rect, Resources, Size, TextStyle, Theme, rgb};
 pub use config::{Table, Value};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -58,7 +58,17 @@ pub trait Context {
     /// 值跟目前一樣時什麼都不做；不同時核心只重畫標記那一小塊，全螢幕期間只記住、恢復時畫一次。
     /// 整個膠囊只有一個標記，多個模組都設定時以最後一次為準。
     fn set_badge(&mut self, text: &str);
+    /// 大型即時活動（卡片）：膠囊往下展開成 [`RICH_ACTIVITY`] 大小，內容由 [`Module::draw_activity`] 畫，
+    /// `duration_ms` 後自動收回（最少 500 ms）。例如 AirPods 連線時顯示左右耳與充電盒電量。
+    /// - 只在顯示的當下畫一次；資料變了（例如電量更新）就再呼叫一次，核心會重畫並重新計時。
+    /// - 面板展開時不顯示（模組自己的內容就看得到）；全螢幕期間直接丟棄（內容是當下的狀態，事後補看沒有意義）。
+    /// - 使用者展開面板、或有新的即時活動（任何模組）時被取代。收回後核心釋放它的 surface。
+    fn show_rich_activity(&mut self, duration_ms: u32);
 }
+
+/// 大型即時活動的大小（DIP）。核心保證視窗放得下；模組在 [`Module::draw_activity`] 裡以這個大小排版。
+/// 上方約 34 DIP 是收合膠囊原本的位置，建議放標題。
+pub const RICH_ACTIVITY: Size = Size { w: 340.0, h: 176.0 };
 
 /// 標記最多幾個位元組（UTF-8）。中文字一個 3 位元組。
 pub const BADGE_MAX: usize = 12;
@@ -119,6 +129,10 @@ pub trait Module {
 
     /// 畫出模組內容。Canvas 已經填好背景色，座標原點是模組左上角（DIP）。
     fn draw(&mut self, canvas: &mut Canvas);
+
+    /// 畫大型即時活動（[`Context::show_rich_activity`]）的內容。Canvas 大小為 [`RICH_ACTIVITY`]，已填好背景色。
+    /// 只在顯示當下、再次要求、或重新排版時呼叫。預設不畫。
+    fn draw_activity(&mut self, _canvas: &mut Canvas) {}
 }
 
 /// 讓背景執行緒喚醒模組。可以複製、跨執行緒傳遞。

@@ -108,7 +108,12 @@ struct ActiveNotice {
     color: Color,
     /// 停留到使用者展開面板看過為止（例如「Claude 需要你回應」），沒有自動收回的時間。
     sticky: bool,
+    /// 大型即時活動（卡片）：由這個模組代號的 `draw_activity` 畫，膠囊展開成 `layout.rich`。
+    rich: Option<usize>,
 }
+
+/// 模組要求的大型即時活動：模組代號、顯示多久。
+type RichRequest = (usize, u32);
 
 /// 核心提供給模組的 Context。
 struct ModuleCx<'a> {
@@ -118,6 +123,7 @@ struct ModuleCx<'a> {
     dirty: &'a mut bool,
     timers: &'a mut u16,
     activity: &'a mut Option<ActivityRequest>,
+    rich: &'a mut Option<RichRequest>,
     badge: &'a mut Badge,
     badge_dirty: &'a mut bool,
     badge_owner: &'a mut Option<usize>,
@@ -154,6 +160,10 @@ impl Context for ModuleCx<'_> {
         *self.activity = Some((text.to_owned(), color, duration_ms));
     }
 
+    fn show_rich_activity(&mut self, duration_ms: u32) {
+        *self.rich = Some((self.token, duration_ms));
+    }
+
     fn set_badge(&mut self, text: &str) {
         *self.badge_owner = Some(self.token);
         if self.badge.set(text) {
@@ -178,6 +188,8 @@ struct App {
     activity: Option<ActiveNotice>,
     /// 模組在事件處理中要求的即時活動，處理完事件後才開始顯示。
     pending_activity: Option<ActivityRequest>,
+    /// 模組在事件處理中要求的大型即時活動。
+    pending_rich: Option<RichRequest>,
     spring_open: Spring,
     spring_close: Spring,
     /// 四條軌道依序為：左緣、右緣、下緣、圓角。
@@ -219,6 +231,7 @@ impl App {
             visible: false,
             activity: None,
             pending_activity: None,
+            pending_rich: None,
             spring_open: Spring::new(0.45, 0.75),
             spring_close,
             tracks: [Track::still(0.0, spring_close); 4],
@@ -360,6 +373,20 @@ impl App {
         if let Some(a) = &self.activity {
             self.gfx.draw_activity(&self.layout, &a.text, a.color, self.target == Target::Expanded)?;
         }
+        // 卡片：依新版面重建；畫它的模組已被移除的話直接結束
+        self.gfx.hide_rich();
+        if let Some(token) = self.activity.as_ref().and_then(|a| a.rich) {
+            match self.slots.iter_mut().find(|s| s.token == token) {
+                Some(slot) => self.gfx.show_rich(&self.layout, slot.module.as_mut())?,
+                None => {
+                    self.activity = None;
+                    self.kill_timer(TIMER_ACTIVITY);
+                    if self.target == Target::Activity {
+                        self.target = Target::Collapsed;
+                    }
+                }
+            }
+        }
         self.gfx.place_badge(&self.layout)?;
         self.gfx.draw_badge(&self.layout, self.badge.as_str())?;
         self.badge_dirty = false;
@@ -391,7 +418,7 @@ impl App {
                 }
                 // 舊的模組 visual 已經換掉，現在才能把舊管線清乾淨
                 old.dispose();
-                if self.activity.is_some() {
+                if self.activity.as_ref().is_some_and(|a| a.rich.is_none()) {
                     self.gfx.show_activity(true)?;
                 }
                 self.relayout()
@@ -412,6 +439,7 @@ impl App {
             dirty: &mut slot.dirty,
             timers: &mut slot.timers,
             activity: &mut self.pending_activity,
+            rich: &mut self.pending_rich,
             badge: &mut self.badge,
             badge_dirty: &mut self.badge_dirty,
             badge_owner: &mut self.badge_owner,
@@ -431,6 +459,7 @@ impl App {
             dirty: &mut slot.dirty,
             timers: &mut slot.timers,
             activity: &mut self.pending_activity,
+            rich: &mut self.pending_rich,
             badge: &mut self.badge,
             badge_dirty: &mut self.badge_dirty,
             badge_owner: &mut self.badge_owner,
@@ -470,7 +499,13 @@ impl App {
     /// 處理完模組事件後呼叫：開始模組要求的即時活動、重畫有變動的模組，有變動才提交。
     fn flush(&mut self) -> Result<()> {
         let drawn = self.draw_badge()? | self.draw_dirty()?;
-        if let Some((text, color, ms)) = self.pending_activity.take() {
+        let text = self.pending_activity.take();
+        // 同一輪事件裡都有要求時，卡片優先（它本身就包含文字活動的資訊）
+        if let Some((token, ms)) = self.pending_rich.take()
+            && self.start_rich(token, ms)?
+        {
+            Ok(())
+        } else if let Some((text, color, ms)) = text {
             self.start_activity(text, color, ms)
         } else if drawn {
             self.gfx.commit()
@@ -557,10 +592,12 @@ impl App {
             return Ok(());
         }
         let expanded = self.target == Target::Expanded;
+        let was_rich = self.is_rich();
+        self.gfx.hide_rich();
         self.gfx.draw_activity(&self.layout, &text, color, expanded)?;
         self.gfx.show_activity(true)?;
         let sticky = ms == 0;
-        self.activity = Some(ActiveNotice { text, color, sticky });
+        self.activity = Some(ActiveNotice { text, color, sticky, rich: None });
         if sticky {
             self.kill_timer(TIMER_ACTIVITY);
         } else {
@@ -573,15 +610,34 @@ impl App {
                 self.gfx.blink_activity()?;
                 self.gfx.commit()
             }
+            // 從卡片換成一行文字：形狀變了，縮回活動膠囊
+            Target::Activity if was_rich => self.animate_to(Target::Activity),
             Target::Activity => self.gfx.commit(),
         }
+    }
+
+    /// 顯示模組要求的大型即時活動（卡片）。回傳 false 表示沒有顯示（面板展開中、全螢幕、模組不存在），
+    /// 這時什麼都沒改。全螢幕期間直接丟棄：卡片是當下的狀態（例如剛連上的電量），事後補看沒有意義。
+    fn start_rich(&mut self, token: usize, ms: u32) -> Result<bool> {
+        if self.fullscreen || self.target == Target::Expanded {
+            return Ok(false);
+        }
+        let Some(slot) = self.slots.iter_mut().find(|s| s.token == token) else { return Ok(false) };
+        // 文字活動與卡片不同時存在：新的取代舊的
+        self.gfx.show_activity(false)?;
+        self.gfx.show_rich(&self.layout, slot.module.as_mut())?;
+        self.activity = Some(ActiveNotice { text: String::new(), color: Color::Accent, sticky: false, rich: Some(token) });
+        unsafe { SetTimer(Some(self.hwnd), TIMER_ACTIVITY, ms.max(500), None) };
+        // 同一張卡片只是重畫（例如電量更新）時形狀不變，animate_to 會原地停住
+        self.animate_to(Target::Activity)?;
+        Ok(true)
     }
 
     /// 展開／收合時，活動在醒目樣式（展開）與簡潔樣式（收合時膠囊已拉長）之間切換。不提交。
     fn restyle_activity(&mut self, expanded: bool) -> Result<()> {
         match &self.activity {
-            Some(a) => self.gfx.draw_activity(&self.layout, &a.text, a.color, expanded),
-            None => Ok(()),
+            Some(a) if a.rich.is_none() => self.gfx.draw_activity(&self.layout, &a.text, a.color, expanded),
+            _ => Ok(()),
         }
     }
 
@@ -592,6 +648,7 @@ impl App {
             Target::Activity => self.animate_to(Target::Collapsed),
             Target::Collapsed | Target::Expanded => {
                 self.gfx.show_activity(false)?;
+                self.gfx.hide_rich();
                 self.gfx.commit()
             }
         }
@@ -654,6 +711,7 @@ impl App {
             self.deferred_last = Some((a.text, a.color));
         }
         self.gfx.show_activity(false)?;
+        self.gfx.hide_rich();
 
         self.pinned = false;
         self.target = Target::Collapsed;
@@ -717,6 +775,12 @@ impl App {
             // 在動畫提交前畫好，展開的第一幀就是最新內容
             self.draw_dirty()?;
         }
+        // 展開面板就取代卡片：模組自己的內容就看得到了
+        if self.is_rich() {
+            self.activity = None;
+            self.kill_timer(TIMER_ACTIVITY);
+            self.gfx.hide_rich();
+        }
         self.restyle_activity(true)?;
         self.animate_to(Target::Expanded)?;
         self.flush()
@@ -751,9 +815,14 @@ impl App {
     fn shape_of(&self, target: Target) -> Shape {
         match target {
             Target::Collapsed => self.layout.collapsed,
+            Target::Activity if self.is_rich() => self.layout.rich,
             Target::Activity => self.layout.activity,
             Target::Expanded => self.layout.expanded,
         }
+    }
+
+    fn is_rich(&self) -> bool {
+        self.activity.as_ref().is_some_and(|a| a.rich.is_some())
     }
 
     /// 播放動畫到目標狀態。中途被打斷時，從目前的位置接續，不會跳動。
@@ -761,11 +830,13 @@ impl App {
         let now = self.anim_start.elapsed().as_secs_f32();
         let current = self.tracks.map(|t| t.value_at(now));
         let dest = self.shape_of(target);
-        // 變大用有一點回彈的彈簧，變小用不回彈的彈簧
-        let grows = target == Target::Expanded || (target == Target::Activity && self.target == Target::Collapsed);
-        let (spring, width_lag, height_lag) = match (grows, target) {
-            (true, Target::Expanded) => (self.spring_open, 0.0, OPEN_HEIGHT_LAG),
-            (true, _) => (self.spring_open, 0.0, 0.0),
+        // 變大用有一點回彈的彈簧，變小用不回彈的彈簧。用形狀比較而不是狀態名稱：
+        // 同樣是 Activity，卡片比一行文字的膠囊大（CLAUDE.md 第 7 節：寬度先動、高度再跟上）
+        let grows = dest.right - dest.left > current[1] - current[0] + 0.5 || dest.bottom > current[2] + 0.5;
+        let taller = dest.bottom > current[2] + 0.5;
+        let (spring, width_lag, height_lag) = match (grows, taller) {
+            (true, true) => (self.spring_open, 0.0, OPEN_HEIGHT_LAG),
+            (true, false) => (self.spring_open, 0.0, 0.0),
             (false, _) => (self.spring_close, CLOSE_WIDTH_LAG, 0.0),
         };
         let to = [dest.left, dest.right, dest.bottom, dest.radius];
@@ -797,6 +868,7 @@ impl App {
         self.set_hit_region(self.target);
         if self.activity.is_none() {
             self.gfx.show_activity(false)?;
+            self.gfx.hide_rich();
             self.gfx.commit()?;
         }
         Ok(())
@@ -806,6 +878,7 @@ impl App {
         let l = &self.layout;
         let rect = match target {
             Target::Collapsed => l.capsule_hit_rect(&l.collapsed),
+            Target::Activity if self.is_rich() => l.capsule_hit_rect(&l.rich),
             Target::Activity => l.capsule_hit_rect(&l.activity),
             Target::Expanded => l.expanded_hit_rect(),
         };

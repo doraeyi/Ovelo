@@ -5,10 +5,13 @@
 //!   兩邊用 ContainerId 對起來。兩個 watcher 閒置時都是 0 喚醒（見 docs/decisions.md）。
 //! - AirPods 廣播：`BluetoothLEAdvertisementWatcher` 只在主執行緒要求時開，到期自動停；
 //!   用位元組樣式過濾（`4C 00 07`），別人的一般 BLE 廣播在藍牙堆疊裡就被擋掉，不會叫醒我們。
+//! - 開盒偵測（`Cmd::Listen`）：只在「有已配對、但沒連上的 Apple 耳機」時常駐另一個廣播 watcher，
+//!   由藍牙堆疊丟掉弱訊號並對每個位址節流（`SignalStrengthFilter`），只有開盒那一刻（AirPods 換新位址）會叫醒我們。
+//!   連上後就停（連著時的電量改由上面的短掃描取得）。
 //! - 這條執行緒本身只等指令（`recv`）；掃描中才用 `recv_timeout` 等到期，不輪詢。
 //! - WinRT 事件在系統執行緒池呼叫，只更新 `Shared` 並喚醒主執行緒。
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -71,6 +74,12 @@ pub struct State {
     pub pods: Option<Pods>,
     /// 掃描結束（到期或被停止）時設為 true，主執行緒看到後清掉。
     pub scan_ended: bool,
+    /// 附近有自己型號的 AirPods 打開了充電盒（每開一次只設一次），主執行緒處理後清掉。
+    pub lid_opened: Option<Pods>,
+    /// 入耳狀態改變：true＝戴上、false＝拿下，主執行緒處理後清掉。
+    pub ear: Option<bool>,
+    /// 低延遲模式的靜音串流開不起來（端點還沒準備好），主執行緒看到後清掉、下次狀態更新再試。
+    pub keep_alive_failed: bool,
     /// 連線指令失敗（不是音訊裝置、或驅動拒絕），主執行緒顯示提示後清掉。
     pub connect_failed: Option<GUID>,
 }
@@ -94,6 +103,14 @@ pub struct Shared {
     best_rssi: AtomicI32,
     rssi_min: AtomicI32,
     stopped: AtomicBool,
+    /// 開盒偵測要找的型號（0 = 沒在聽）與上次觸發的廣播位址（AirPods 每次開盒換新位址）。
+    lid_model: AtomicU32,
+    last_addr: AtomicU64,
+    /// 入耳偵測要找的型號（0 = 沒在聽）與上次的狀態（0 不明、1 拿下、2 戴著）。
+    ear_model: AtomicU32,
+    last_ear: AtomicU32,
+    /// 拿下耳機時是我們暫停的（戴回去才恢復播放）。
+    paused_by_ear: AtomicBool,
 }
 
 impl Default for Shared {
@@ -104,6 +121,11 @@ impl Default for Shared {
             best_rssi: AtomicI32::new(i32::MIN),
             rssi_min: AtomicI32::new(-70),
             stopped: AtomicBool::new(false),
+            lid_model: AtomicU32::new(0),
+            last_addr: AtomicU64::new(0),
+            ear_model: AtomicU32::new(0),
+            last_ear: AtomicU32::new(0),
+            paused_by_ear: AtomicBool::new(false),
         }
     }
 }
@@ -118,6 +140,14 @@ pub enum Cmd {
     /// 掃描 AirPods 廣播 `ms` 毫秒，只接受型號 `model`。掃描中再收到會延長期限、更新型號。
     Scan { model: u16, ms: u32 },
     StopScan,
+    /// 開始（`Some(型號)`）或停止（`None`）開盒偵測。
+    Listen(Option<u16>),
+    /// 低延遲模式：對這個裝置開（`Some`）或關（`None`）靜音串流。
+    KeepAlive(Option<GUID>),
+    /// 入耳偵測：開始（`Some(型號)`）或停止。
+    Ear(Option<u16>),
+    /// 耳機拿下（false：正在播放就暫停）或戴上（true：之前是我們暫停的就恢復）。
+    EarMedia(bool),
     Connect { container: GUID, connect: bool },
     Quit,
 }
@@ -141,6 +171,9 @@ fn run(shared: Arc<Shared>, waker: Waker, rx: Receiver<Cmd>) {
     let _dev = start_dev(&shared, waker).ok();
     let mut scan: Option<BluetoothLEAdvertisementWatcher> = None;
     let mut deadline: Option<Instant> = None;
+    let mut lid: Option<BluetoothLEAdvertisementWatcher> = None;
+    let mut keep: Option<audio::KeepAlive> = None;
+    let mut ear: Option<BluetoothLEAdvertisementWatcher> = None;
 
     loop {
         let cmd = match deadline {
@@ -165,6 +198,43 @@ fn run(shared: Arc<Shared>, waker: Waker, rx: Receiver<Cmd>) {
                     stop_scan(&shared, &mut scan, waker);
                 }
             }
+            Ok(Cmd::Listen(model)) => {
+                shared.lid_model.store(model.map_or(0, u32::from), Ordering::Release);
+                match (model, &lid) {
+                    (Some(_), None) => lid = start_lid(&shared, waker).ok(),
+                    (None, Some(w)) => {
+                        let _ = w.Stop();
+                        lid = None;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Cmd::Ear(model)) => {
+                shared.ear_model.store(model.map_or(0, u32::from), Ordering::Release);
+                shared.last_ear.store(0, Ordering::Release);
+                match (model, &ear) {
+                    (Some(_), None) => ear = start_ear(&shared, waker).ok(),
+                    (None, Some(w)) => {
+                        let _ = w.Stop();
+                        ear = None;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(Cmd::EarMedia(worn)) => ear_media(&shared, worn),
+            Ok(Cmd::KeepAlive(target)) => {
+                keep = None;
+                if let Some(c) = target {
+                    keep = audio::keep_alive(c);
+                    if keep.is_none() {
+                        with_state(&shared, |st| {
+                            st.keep_alive_failed = true;
+                            true
+                        });
+                        waker.wake();
+                    }
+                }
+            }
             Ok(Cmd::Connect { container, connect }) => {
                 if !audio::set_connected(container, connect) {
                     if let Ok(mut s) = shared.state.lock() {
@@ -176,8 +246,15 @@ fn run(shared: Arc<Shared>, waker: Waker, rx: Receiver<Cmd>) {
             Ok(Cmd::Quit) | Err(RecvTimeoutError::Disconnected) => break,
         }
     }
+    drop(keep);
+    if let Some(w) = ear {
+        let _ = w.Stop();
+    }
     shared.stopped.store(true, Ordering::Release);
     stop_scan(&shared, &mut scan, waker);
+    if let Some(w) = lid {
+        let _ = w.Stop();
+    }
     if let Some(w) = _aep {
         let _ = w.Stop();
     }
@@ -352,7 +429,8 @@ fn start_dev(shared: &Arc<Shared>, waker: Waker) -> windows::core::Result<Device
     Ok(w)
 }
 
-fn start_scan(shared: &Arc<Shared>, waker: Waker) -> windows::core::Result<BluetoothLEAdvertisementWatcher> {
+/// 只收 Apple proximity pairing 廣播的被動 watcher（過濾在藍牙堆疊裡做）。
+fn proximity_watcher() -> windows::core::Result<BluetoothLEAdvertisementWatcher> {
     let w = BluetoothLEAdvertisementWatcher::new()?;
     // AD type 0xFF（製造商資料）開頭 4C 00 07：Apple + proximity pairing。過濾在藍牙堆疊裡做
     let pat = BluetoothLEAdvertisementBytePattern::new()?;
@@ -366,6 +444,121 @@ fn start_scan(shared: &Arc<Shared>, waker: Waker) -> windows::core::Result<Bluet
     w.SetAdvertisementFilter(&filter)?;
     // 被動掃描：只聽、不發掃描請求，省電；proximity pairing 本來就在廣播封包裡
     w.SetScanningMode(BluetoothLEScanningMode::Passive)?;
+    Ok(w)
+}
+
+/// 讀出 Apple proximity pairing 資料（沒有就回傳 0 長度）。
+fn apple_data(a: &BluetoothLEAdvertisementReceivedEventArgs, buf: &mut [u8; 32]) -> windows::core::Result<usize> {
+    for m in &a.Advertisement()?.ManufacturerData()? {
+        if m.CompanyId()? != logic::APPLE {
+            continue;
+        }
+        let data = m.Data()?;
+        let len = (data.Length()? as usize).min(buf.len());
+        DataReader::FromBuffer(&data)?.ReadBytes(&mut buf[..len])?;
+        if buf[0] == logic::PROXIMITY_PAIRING {
+            return Ok(len);
+        }
+    }
+    Ok(0)
+}
+
+/// 開盒偵測：常駐，但藍牙堆疊先丟掉弱訊號（別人的耳機），同一位址每 60 秒最多通知一次。
+/// AirPods 每次開盒都換新位址，所以開盒那一刻一定會通知；之後同一位址被節流，不再叫醒我們（實測見 decisions.md）。
+fn start_lid(shared: &Arc<Shared>, waker: Waker) -> windows::core::Result<BluetoothLEAdvertisementWatcher> {
+    use windows::Foundation::{IReference, PropertyValue, TimeSpan};
+    let w = proximity_watcher()?;
+    let rssi_min = shared.rssi_min.load(Ordering::Relaxed).clamp(-127, 20) as i16;
+    let db = |v: i16| PropertyValue::CreateInt16(v)?.cast::<IReference<i16>>();
+    let f = w.SignalStrengthFilter()?;
+    f.SetInRangeThresholdInDBm(&db(rssi_min)?)?;
+    f.SetOutOfRangeThresholdInDBm(&db(rssi_min.saturating_sub(10))?)?;
+    f.SetSamplingInterval(&PropertyValue::CreateTimeSpan(TimeSpan { Duration: 60 * 10_000_000 })?.cast::<IReference<TimeSpan>>()?)?;
+    let s = shared.clone();
+    w.Received(&TypedEventHandler::new(move |_, a: Ref<BluetoothLEAdvertisementReceivedEventArgs>| {
+        let Some(a) = a.as_ref() else { return Ok(()) };
+        let target = s.lid_model.load(Ordering::Acquire);
+        let mut buf = [0u8; 32];
+        let len = apple_data(a, &mut buf)?;
+        let (Some(p), Some(_)) = (logic::parse_proximity(&buf[..len]), logic::lid_open(&buf[..len])) else { return Ok(()) };
+        // 戴在耳上時蓋子位元組也是「開」，差別是沒有充電盒電量；盒子打開時才有。
+        // 蓋子計數實測不一定每次變，所以改用位址判斷「新的一次開盒」（實測每次開盒、左右耳各換新位址）
+        if target == 0 || p.model as u32 != target || p.case.level.is_none() {
+            return Ok(());
+        }
+        let addr = a.BluetoothAddress()?;
+        if s.last_addr.swap(addr, Ordering::AcqRel) == addr {
+            return Ok(());
+        }
+        with_state(&s, |st| {
+            st.lid_opened = Some(p);
+            true
+        });
+        waker.wake();
+        Ok(())
+    }))?;
+    w.Start()?;
+    Ok(w)
+}
+
+/// 拿下就暫停（只在正在播放時，並記住是我們暫停的）；戴回去只恢復我們暫停的那次。
+fn ear_media(shared: &Shared, worn: bool) {
+    use windows::Media::Control::{
+        GlobalSystemMediaTransportControlsSessionManager as Manager,
+        GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
+    };
+    let Ok(session) = Manager::RequestAsync().and_then(|op| op.join()).and_then(|m| m.GetCurrentSession()) else { return };
+    if worn {
+        if shared.paused_by_ear.swap(false, Ordering::AcqRel) {
+            let _ = session.TryPlayAsync().and_then(|op| op.join());
+        }
+        return;
+    }
+    let playing = session.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|s| s == Status::Playing);
+    if playing && session.TryPauseAsync().and_then(|op| op.join()).unwrap_or(false) {
+        shared.paused_by_ear.store(true, Ordering::Release);
+    }
+}
+
+/// 入耳偵測：只在耳機連著且使用者開了設定時常駐。堆疊丟掉弱訊號，同一位址每 2 秒最多通知一次
+/// （戴著時位址不換；實測每分鐘約 50 ms CPU，見 decisions.md）。狀態有變才叫醒主執行緒。
+fn start_ear(shared: &Arc<Shared>, waker: Waker) -> windows::core::Result<BluetoothLEAdvertisementWatcher> {
+    use windows::Foundation::{IReference, PropertyValue, TimeSpan};
+    let w = proximity_watcher()?;
+    let rssi_min = shared.rssi_min.load(Ordering::Relaxed).clamp(-127, 20) as i16;
+    let db = |v: i16| PropertyValue::CreateInt16(v)?.cast::<IReference<i16>>();
+    let f = w.SignalStrengthFilter()?;
+    f.SetInRangeThresholdInDBm(&db(rssi_min)?)?;
+    f.SetOutOfRangeThresholdInDBm(&db(rssi_min.saturating_sub(10))?)?;
+    f.SetSamplingInterval(&PropertyValue::CreateTimeSpan(TimeSpan { Duration: 2 * 10_000_000 })?.cast::<IReference<TimeSpan>>()?)?;
+    let s = shared.clone();
+    w.Received(&TypedEventHandler::new(move |_, a: Ref<BluetoothLEAdvertisementReceivedEventArgs>| {
+        let Some(a) = a.as_ref() else { return Ok(()) };
+        let target = s.ear_model.load(Ordering::Acquire);
+        let mut buf = [0u8; 32];
+        let len = apple_data(a, &mut buf)?;
+        let (Some(p), Some(worn)) = (logic::parse_proximity(&buf[..len]), logic::in_ear(&buf[..len])) else { return Ok(()) };
+        if target == 0 || p.model as u32 != target {
+            return Ok(());
+        }
+        let now = if worn { 2 } else { 1 };
+        let before = s.last_ear.swap(now, Ordering::AcqRel);
+        // 第一次（不明）只記下狀態，不當成「拿下／戴上」
+        if before != 0 && before != now {
+            with_state(&s, |st| {
+                st.ear = Some(worn);
+                true
+            });
+            waker.wake();
+        }
+        Ok(())
+    }))?;
+    w.Start()?;
+    Ok(w)
+}
+
+fn start_scan(shared: &Arc<Shared>, waker: Waker) -> windows::core::Result<BluetoothLEAdvertisementWatcher> {
+    let w = proximity_watcher()?;
     let s = shared.clone();
     w.Received(&TypedEventHandler::new(move |_, a: Ref<BluetoothLEAdvertisementReceivedEventArgs>| {
         let Some(a) = a.as_ref() else { return Ok(()) };

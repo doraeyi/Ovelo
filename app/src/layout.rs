@@ -5,7 +5,7 @@
 //!   包含左右與下方的回彈邊距。
 //! - 模組與面板的矩形以 DIP 記錄（`slots`、`footer`），膠囊形狀以像素記錄（給 clip 動畫用）。
 
-use ovelo_api::{Rect, Size};
+use ovelo_api::{RICH_ACTIVITY, Rect, Size};
 use windows::Win32::Foundation::RECT;
 
 /// 膠囊頂端與螢幕上緣的距離。
@@ -61,6 +61,8 @@ pub struct Layout {
     pub surf_h: u32,
     pub collapsed: Shape,
     pub activity: Shape,
+    /// 大型即時活動（卡片）的形狀：大小固定為 [`RICH_ACTIVITY`]，置中、上緣與膠囊相同。
+    pub rich: Shape,
     pub expanded: Shape,
     /// 邊框寬度（像素，至少 1）。內層裁切比外層內縮這麼多。
     pub border: f32,
@@ -89,7 +91,8 @@ impl Layout {
 
         // ── 根 visual 與視窗（像素）──
         let surf_w = px(panel_w + 2.0 * OVERSHOOT_PAD);
-        let surf_h = px(panel_h + OVERSHOOT_PAD);
+        // 卡片可能比面板高（模組都很矮時）：視窗取兩者較高的，卡片才不會被切掉。視窗大小只在排版時決定
+        let surf_h = px(panel_h.max(RICH_ACTIVITY.h) + OVERSHOOT_PAD);
         let top_gap = px(TOP_GAP);
         let win_w = surf_w as i32;
         let win_h = (top_gap + surf_h) as i32;
@@ -101,6 +104,8 @@ impl Layout {
         // 活動膠囊不能比面板寬，否則展開時反而變窄
         let aw = px(ACTIVITY_W).min(px(panel_w));
         let pad = px(OVERSHOOT_PAD);
+        // 卡片不能比視窗寬（面板最窄 420，卡片 340，實際上一定放得下）
+        let rw = px(RICH_ACTIVITY.w).min(surf_w - 2.0 * pad);
 
         // ── 模組位置（DIP，visual 座標）：一列置中排列，垂直置中 ──
         let pad_dip = pad / s;
@@ -131,6 +136,7 @@ impl Layout {
             surf_h: surf_h as u32,
             collapsed: Shape { left: cx - cw / 2.0, right: cx + cw / 2.0, bottom: ch, radius: ch / 2.0 },
             activity: Shape { left: cx - aw / 2.0, right: cx + aw / 2.0, bottom: ch, radius: ch / 2.0 },
+            rich: Shape { left: cx - rw / 2.0, right: cx + rw / 2.0, bottom: px(RICH_ACTIVITY.h), radius: px(EXPANDED_RADIUS) },
             expanded: Shape { left: pad, right: surf_w - pad, bottom: px(panel_h), radius: px(EXPANDED_RADIUS) },
             border: px(BORDER).max(1.0),
             slots,
@@ -153,6 +159,11 @@ impl Layout {
     /// 即時活動時的膠囊範圍（visual 座標，DIP）。
     pub fn activity_dip(&self) -> Rect {
         self.shape_dip(&self.activity)
+    }
+
+    /// 大型即時活動（卡片）的範圍（visual 座標，DIP）。
+    pub fn rich_dip(&self) -> Rect {
+        self.shape_dip(&self.rich)
     }
 
     /// 收合膠囊右側標記的範圍（visual 座標，DIP）：與左邊的綠點對稱，不會碰到置中的品牌名。
@@ -237,7 +248,23 @@ mod tests {
         let wide = Layout::compute(MON, 96, &[Size { w: 400.0, h: 50.0 }, Size { w: 300.0, h: 50.0 }], false);
         assert!(wide.win_w > narrow.win_w);
         let footer = Layout::compute(MON, 96, &[Size { w: 100.0, h: 50.0 }], true);
-        assert!(footer.win_h > narrow.win_h);
+        // 比較面板本身：模組很矮時視窗高度由卡片（RICH_ACTIVITY）決定，不一定變高
+        assert!(footer.expanded.bottom > narrow.expanded.bottom);
+    }
+
+    #[test]
+    fn rich_activity_always_fits_in_window() {
+        // 模組很矮（或沒有模組）時，視窗也要放得下卡片，包含回彈邊距
+        for sizes in [&[][..], &[Size { w: 100.0, h: 20.0 }][..], &[Size { w: 300.0, h: 200.0 }][..]] {
+            for dpi in [96, 144, 192] {
+                let l = Layout::compute(MON, dpi, sizes, false);
+                let r = l.rich_dip();
+                assert!((r.w - RICH_ACTIVITY.w).abs() < 1.0 && (r.h - RICH_ACTIVITY.h).abs() < 1.0, "dpi {dpi}");
+                assert!(l.rich.left >= 0.0 && l.rich.right <= l.surf_w as f32);
+                assert!(l.rich.bottom <= l.surf_h as f32);
+                assert!((l.rich.left + l.rich.right - l.collapsed.left - l.collapsed.right).abs() < 1.0, "置中");
+            }
+        }
     }
 
     #[test]
