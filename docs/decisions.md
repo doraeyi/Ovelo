@@ -326,3 +326,46 @@ Ovelo 正確以隱藏狀態啟動。這補上了「瀏覽器全螢幕」這個�
 - 一般程式的圖示多半只有 32 px，高 DPI 下稍微模糊。
 - 核心沒有 tooltip 機制，按鈕沒有 tooltip；以圖示下方的標題代替（`show_titles`）。已回報主 session。
 - 每頁 8 個（4 × 2），超過時右側出現上下翻頁。
+
+## 2026-11-25　藍牙裝置模組：DeviceWatcher 推送狀態與電量，BLE 廣播只短暫掃描
+
+原型：`app/examples/btprobe.rs`（`list`／`watch <秒>`／`adv <秒>`／`connect <ContainerId> on|off`）。本機：AirPods Pro 2（USB-C，PID 0x2024）與一支 GTS15 PRO 已配對。
+
+**連線狀態**：`DeviceInformation` 的 AssociationEndpoint watcher，AQS 限定傳統藍牙與 BLE 的協定 ID，並要求 `System.Devices.Aep.IsConnected`。
+- 一定要加 `System.Devices.Aep.IsPaired:=True`。沒加時系統會去掃描附近裝置；有加時 `FindAllAsync` 仍要 30 秒（等 inquiry 結束），
+  但 watcher 的 Added 在 50–230 ms 內就到，所以只用 watcher，不等 `EnumerationCompleted`。
+- 連線、斷線時系統推 Updated（只帶有變的屬性）。
+
+**電量**：一般裝置讀 PnP 屬性 `DEVPKEY_Bluetooth_Battery`（`{104EA319-6EE2-4701-BD47-8DDBF425BBE5} 2`），用 Device 種類的 watcher 監看，電量改變時系統推 Updated。
+- 電量在服務節點上（例如 HFP 的 `BTHENUM\{0000111E-…}`），不在裝置本身的節點；用 ContainerId 和 AEP 對起來。
+- DevQuery 不支援「屬性存在」條件（`"{…} 2":<>[]` 回傳 "Full text search is not supported"），改用裝置 ID 前綴 `BTHENUM\`、`BTHLE` 篩選。
+- 斷線後屬性仍保留上次的值（實測 GTS15 PRO 斷線後仍是 80），所以只在連線中才顯示電量。
+- Apple 型號從節點 ID 的 `_VID&0001004C_PID&xxxx` 取得，與 proximity pairing 訊息的型號欄位相同，用來過濾。
+- 量測：兩個 watcher 同時開著，閒置 5–8 秒 CPU 0 ms（Windows CPU 時間最小單位 15.6 ms）。
+
+**AirPods 左右耳與充電盒**：`BluetoothLEAdvertisementWatcher`，被動掃描，用 `BluetoothLEAdvertisementBytePattern` 只收 AD type 0xFF 開頭 `4C 00 07`。
+- 量測（辦公室，附近無 AirPods）：不過濾 10 秒收到 299 則廣播、CPU 250 ms（約 2.5%）；過濾後 15 秒 0 則、CPU 31 ms（幾乎都是開關掃描本身）。
+  過濾在藍牙堆疊裡做，別人的一般 BLE 廣播不會叫醒我們。
+- **只在需要時掃描**：Apple 耳機剛連上（最多 10 秒，收到電量就停）、面板展開中（最多 30 秒，收起就停）。到期由背景執行緒的
+  `recv_timeout` 處理，掃描結束後 watcher 直接丟掉。閒置時沒有任何掃描與計時器。
+- **過濾別人的 AirPods**：(1) 只在自己的 Apple 耳機已連線時採用；(2) 型號要等於自己那副的 PID；(3) 訊號要強於 `rssi_min`（預設 −70 dBm）；
+  (4) 同一次掃描中比最強訊號弱 10 dBm 以上的丟掉（自己的通常就在旁邊）。
+- 解析格式採社群逆向結果（AirPodsDesktop、OpenPods）：狀態位元組 bit5 決定左右 nibble 是否對調，電量 0–10 對應 0–100%，15 為未知。
+- 實機驗證（AirPods Pro 2 USB-C，兩耳在盒內）：15 秒收到 71 則、CPU 125 ms（約 0.8%），只在短暫掃描期間付出。
+  **型號欄位是小端序**（實機送 `24 20`＝0x2024，與硬體 ID 的 PID 相同），社群文件寫的大端序是錯的；
+  兩耳各用一個隨機位址輪流廣播（狀態位元組 0x75／0x15），內容一致。另有子類型 0x06 的 0x07 訊息（附近別的 Apple 裝置），
+  要檢查 `[2] == 0x01` 排除。AirPods 的 PnP 節點**沒有**電量屬性，左右耳電量只能靠廣播。
+
+**連線／中斷**：Windows 沒有公開 API。做法同設定 App 與 ToothTray：音訊端點（含未連線的 UNPLUGGED）→ 用 ContainerId 對到裝置 →
+`IDeviceTopology` 接頭另一端的 KS filter → `IKsControl::KsProperty(KSPROPSETID_BtAudio, ONESHOT_RECONNECT／DISCONNECT)`。
+- 實機（AirPods Pro）：連線指令 36 ms 回傳，約 1 秒後 watcher 推 IsConnected=true；中斷指令 218 ms 回傳，約 3.4 秒後推 false。
+- 裝置不在範圍內時驅動照樣回成功但不會連上，所以畫面以 watcher 推來的實際狀態為準（按下後顯示「連線中…」直到狀態改變）。
+- 只有音訊裝置（耳機、喇叭）有這條路；滑鼠、鍵盤不顯示按鈕。
+- 會阻塞，放在背景執行緒。
+
+**為什麼不用 CM_Register_Notification**：它只通知節點出現／移除，不通知屬性（電量、連線）改變；DeviceWatcher 底層的 DevQuery 會推屬性變更。
+**依賴**：`windows-collections`（`Vec<HSTRING>` 轉 `IIterable`；windows crate 本來就依賴，不增加執行檔大小）。
+
+**閒置量測**：用 `OVELO_TRACE` 以外的臨時紀錄確認，閒置期間模組的 watcher 回呼與背景執行緒都是 0 次。
+當天環境（AirPods 連著）主執行緒本身有雜訊：只開 clock 時 60 秒 15.6–46.9 ms；開 bluetooth 但兩個 watcher 都關掉時 93.8 ms；
+全開時 15.6–140 ms。CPU 全在主執行緒（視窗訊息），不在藍牙執行緒，與 watcher 開關無關，原因未查明（另案追蹤）。

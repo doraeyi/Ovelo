@@ -3,7 +3,7 @@
 use ovelo_api::Module;
 
 /// 所有可用的模組 id（設定檔 `[modules] enabled` 能填的值）。
-pub const AVAILABLE: &[&str] = &["clock", "media", "claude", "ime", "apps"];
+pub const AVAILABLE: &[&str] = &["clock", "media", "claude", "ime", "apps", "bluetooth"];
 
 pub fn create(id: &str) -> Option<Box<dyn Module>> {
     match id {
@@ -12,6 +12,7 @@ pub fn create(id: &str) -> Option<Box<dyn Module>> {
         "claude" => Some(Box::new(ovelo_claude::ClaudeUsage::new())),
         "ime" => Some(Box::new(ovelo_ime::Ime::new())),
         "apps" => Some(Box::new(ovelo_apps::Apps::new())),
+        "bluetooth" => Some(Box::new(ovelo_bluetooth::Bluetooth::new())),
         _ => None,
     }
 }

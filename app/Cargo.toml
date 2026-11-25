@@ -18,6 +18,7 @@ ovelo-media = { path = "../crates/media" }
 ovelo-claude = { path = "../crates/claude" }
 ovelo-ime = { path = "../crates/ime" }
 ovelo-apps = { path = "../crates/apps" }
+ovelo-bluetooth = { path = "../crates/bluetooth" }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
@@ -44,3 +45,7 @@ windows = { workspace = true, features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+# examples/btprobe.rs（藍牙原型）用
+windows-collections = { version = "0.3", default-features = false, features = ["std"] }

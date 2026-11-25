@@ -1,0 +1,29 @@
+[package]
+name = "ovelo-bluetooth"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ovelo 藍牙裝置模組：已配對裝置的連線狀態與電量，AirPods 左右耳與充電盒電量"
+
+[lints]
+workspace = true
+
+[dependencies]
+ovelo-api = { path = "../api" }
+windows = { workspace = true, features = [
+    "Devices_Bluetooth_Advertisement",
+    "Devices_Enumeration",
+    "Foundation",
+    "Foundation_Collections",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_UI_Shell_PropertiesSystem",
+] }
+# IIterable／IMapView 在 0.62 放在 windows-collections；Vec<HSTRING> 轉 IIterable（DeviceWatcher 的額外屬性清單）用它。
+# windows crate 本來就依賴它，不增加執行檔大小。
+windows-collections = { version = "0.3", default-features = false, features = ["std"] }

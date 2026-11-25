@@ -65,6 +65,12 @@ badge = true        # 在收合膠囊右側顯示「中」「英」
 
 [module.apps]
 show_titles = true  # 圖示下方顯示視窗標題；false 只顯示圖示。點圖示切過去，點目前在最前面的程式則最小化
+
+[module.bluetooth]
+low_battery = 20    # 電量（%）跌到這個值以下時用即時活動提示；連線、中斷也會提示
+notify = true       # false：不顯示連線／中斷／電量低的即時活動
+airpods = true      # AirPods 等 Apple 耳機另外顯示左耳、右耳、充電盒電量（剛連上與面板展開時短暫掃描 BLE 廣播）
+rssi_min = -70      # 只採用訊號強於這個值（dBm）的 AirPods 廣播，避免讀到附近別人的；讀不到時可調低到 -80
 "##;
 
 #[derive(Clone, Debug, PartialEq)]

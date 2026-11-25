@@ -8,11 +8,13 @@ version = "0.1.0"
 dependencies = [
  "ovelo-api",
  "ovelo-apps",
+ "ovelo-bluetooth",
  "ovelo-claude",
  "ovelo-clock",
  "ovelo-ime",
  "ovelo-media",
  "windows",
+ "windows-collections",
 ]
 
 [[package]]
@@ -29,6 +31,15 @@ version = "0.1.0"
 dependencies = [
  "ovelo-api",
  "windows",
+]
+
+[[package]]
+name = "ovelo-bluetooth"
+version = "0.1.0"
+dependencies = [
+ "ovelo-api",
+ "windows",
+ "windows-collections",
 ]
 
 [[package]]
