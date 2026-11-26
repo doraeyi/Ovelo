@@ -204,6 +204,7 @@ impl Module for Apps {
             }
             Event::Wake => self.update(cx),
             Event::Click { x, y } => self.click(x, y, cx),
+            Event::Wheel { .. } => {}
             Event::Timer(_) => {}
         }
     }

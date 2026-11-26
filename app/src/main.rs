@@ -17,7 +17,7 @@ use std::time::Instant;
 use ovelo_api::{Badge, Color, Context, Event, MAX_TIMERS, Module, Placement, RICH_ACTIVITY, Waker};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateRectRgnIndirect, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, SetWindowRgn,
+    CreateRectRgnIndirect, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, ScreenToClient, SetWindowRgn,
 };
 use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -590,6 +590,26 @@ impl App {
         }
     }
 
+    /// 滾輪：只在面板展開時，交給滑鼠底下的模組。`lp` 是螢幕座標（WM_MOUSEWHEEL 的規定）。
+    /// 視窗不搶焦點（WS_EX_NOACTIVATE），要靠系統「捲動停留在上方的非使用中視窗」把滾輪送到這裡。
+    fn on_wheel(&mut self, wp: WPARAM, lp: LPARAM) -> Result<()> {
+        if self.target != Target::Expanded {
+            return Ok(());
+        }
+        let mut pt = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
+        unsafe {
+            let _ = ScreenToClient(self.hwnd, &mut pt);
+        }
+        let (x, y) = self.layout.client_to_dip(pt.x, pt.y);
+        let delta = ((wp.0 >> 16) & 0xFFFF) as i16;
+        if let Some(i) = self.layout.slots.iter().position(|r| r.contains(x, y)) {
+            let r = self.layout.slots[i];
+            self.dispatch(i, Event::Wheel { x: x - r.x, y: y - r.y, notches: f32::from(delta) / WHEEL_DELTA as f32 });
+            return self.flush();
+        }
+        Ok(())
+    }
+
     /// 改變固定狀態並重畫背景上的圖釘（不提交）。
     fn set_pinned(&mut self, pinned: bool) -> Result<()> {
         if self.pinned != pinned {
@@ -1067,6 +1087,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_MOUSEMOVE => (*app).on_mouse_move(),
             WM_MOUSELEAVE => (*app).on_mouse_leave(),
             WM_LBUTTONUP => check(hwnd, (*app).on_click(lp)),
+            WM_MOUSEWHEEL => check(hwnd, (*app).on_wheel(wp, lp)),
             WM_TIMER => check(hwnd, (*app).on_timer(wp.0)),
             WM_APP_WAKE => {
                 (*app).dispatch_token(wp.0, Event::Wake);

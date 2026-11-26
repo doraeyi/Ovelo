@@ -290,6 +290,7 @@ impl Module for Media {
             }
             Event::Timer(PROGRESS) => self.tick(cx),
             Event::Click { x, y } => self.click(x, y, cx),
+            Event::Wheel { .. } => {}
             Event::Timer(_) => {}
         }
     }

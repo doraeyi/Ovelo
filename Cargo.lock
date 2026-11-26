@@ -13,6 +13,7 @@ dependencies = [
  "ovelo-clock",
  "ovelo-ime",
  "ovelo-media",
+ "ovelo-notifications",
  "windows",
  "windows-collections",
 ]
@@ -72,6 +73,14 @@ dependencies = [
  "ovelo-api",
  "windows",
  "windows-core",
+]
+
+[[package]]
+name = "ovelo-notifications"
+version = "0.1.0"
+dependencies = [
+ "ovelo-api",
+ "windows",
 ]
 
 [[package]]

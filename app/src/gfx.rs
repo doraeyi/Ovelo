@@ -515,14 +515,15 @@ impl Gfx {
         Ok(())
     }
 
-    /// 畫標記（不提交）。空字串時只填底色，等於不顯示。
+    /// 畫標記（不提交）。底色透明：空字串時整塊透明，等於不顯示。
+    /// 不能填不透明底色：標記疊在即時活動上面，面板展開時活動標籤會經過這個位置，會被蓋出一塊黑色。
     pub fn draw_badge(&mut self, l: &Layout, text: &str) -> Result<()> {
         let Some(surface) = self.badge.surface.clone() else {
             return Ok(());
         };
         let size = self.badge.size;
         self.with_canvas(&surface, l, size, |c| {
-            c.fill(Rect::new(0.0, 0.0, size.w, size.h), Color::Background, 0.0);
+            unsafe { c.d2d().Clear(Some(&windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F::default())) };
             if !text.is_empty() {
                 let h = 22.0;
                 let chip = Rect::new(0.0, (size.h - h) / 2.0, size.w, h);

@@ -31,6 +31,7 @@ Ovelo 的每個功能（時鐘、音樂、Claude 用量、RustDesk…）都是�
 | `Timer(id)` | 你設定的計時器到期（一次性） | 更新、重繪、需要的話再設下一次 |
 | `Wake` | 你的背景執行緒呼叫了 `Waker::wake()` | 從 channel 取結果、重繪 |
 | `Click { x, y }` | 在模組範圍內按左鍵 | 座標是模組內的 DIP |
+| `Wheel { x, y, notches }` | 面板展開時，滑鼠在模組上滾動滾輪 | `notches` 往上為正，觸控板會有小數，自己累積到整格再捲。範例見 `crates/notifications` |
 
 另外，外部程式透過本機 API 的 `send` 指令送資料給模組時，會呼叫 `Module::receive(&Table, cx)`（預設不做事）。
 面板收起時也會呼叫；只讀自己認得的欄位。範例見 `crates/claude`（接收 Claude Code status line 的用量）。

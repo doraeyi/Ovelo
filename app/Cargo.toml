@@ -19,6 +19,7 @@ ovelo-claude = { path = "../crates/claude" }
 ovelo-ime = { path = "../crates/ime" }
 ovelo-apps = { path = "../crates/apps" }
 ovelo-bluetooth = { path = "../crates/bluetooth" }
+ovelo-notifications = { path = "../crates/notifications" }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",

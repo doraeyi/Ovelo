@@ -505,3 +505,47 @@ underrun 後由音訊引擎自己補靜音，串流維持 running，藍牙音訊
 ## 2026-11-26　AirPods 卡片只留右下角
 
 使用者最後要的是右下角的 iPhone 風格卡片，膠囊下方的版本不再使用。移除藍牙模組的 `card_position` 設定，固定呼叫 `show_rich_activity(.., Placement::BottomRight)`，少一個要維護的路徑。核心的 `Placement::Capsule` 是通用 API，保留給其他模組。舊設定檔裡若還有 `card_position` 會被忽略。
+
+## 2026-11-26　通知列原型：UserNotificationListener 在未打包程式的能力
+
+目標：做 `crates/notifications`，收集各程式的 Windows 通知。原型在 scratchpad（不在 repo），用 PowerShell 5.1 與一支 `windows` 0.62 的 Rust 小程式測，兩者都是未打包程式。
+
+| 項目 | 結果 | 狀態 |
+|---|---|---|
+| `GetAccessStatus` / `RequestAccessAsync` | 都回 `Allowed`，沒有跳出詢問 | 已驗證 |
+| `GetNotificationsAsync(Toast)` | 讀得到 26 筆（Discord、Claude…），有 AUMID、標題、內文 | 已驗證 |
+| `NotificationChanged` 訂閱 | 失敗 `0x80070490`（找不到元素）；未打包就收不到 | 已驗證 |
+| 監看 `%LOCALAPPDATA%\Microsoft\Windows\Notifications\wpndatabase.db*` | 新通知進來（清單從 26 筆變 28 筆）後 15 秒內，檔案沒有任何變更事件，修改時間也沒變；通知服務延後寫檔 | 已驗證：不可用 |
+| `SetWinEventHook(EVENT_OBJECT_SHOW)` 抓通知橫幅視窗 | 測兩次都沒看到橫幅視窗出現；可能是本機關了橫幅或開了勿擾。就算可用，勿擾或全螢幕時也不會有橫幅 | 待驗證，不可靠 |
+| 點通知讓原 App 執行對應動作 | `UserNotification` 沒有觸發 launch 參數或按鈕的 API，只拿得到 AUMID，最多用 AUMID 把 App 叫起來（`IApplicationActivationManager`） | API 層面確認；叫起 App 待驗證 |
+
+可選的方向（不准輪詢）：
+
+1. **只在需要時讀**：展開面板時呼叫一次 `GetNotificationsAsync`。Ovelo 自己的通知（CLI、Claude）照常即時。成本零，但其他 App 的新通知不會有即時活動提示。
+2. **Sparse package**（帶 external location 的簽章 MSIX）取得 package identity，`NotificationChanged` 照文件應可用（待驗證）。成本：要 Windows SDK 的 makeappx/signtool、自簽憑證必須裝進「受信任的人」（要系統管理員權限），公司政策可能擋側載。這等於改電腦的信任設定，要使用者和 IT 同意。
+3. **橫幅視窗 hook + 1 的補讀**：橫幅出現時重讀清單。勿擾或全螢幕時會漏，要先驗證本機的橫幅視窗。
+
+- `RemoveNotification(id)` 未打包可用（已驗證：移除 6 則 PowerShell 測試通知，回傳成功）。「全部清除」用逐一移除面板上看得到的那些，不呼叫 `ClearNotifications`，避免刪掉讀取之後才進來、使用者還沒看過的通知。`ClearNotifications` 未測。
+
+**決定（2026-11-26，使用者選 1）**：`crates/notifications` 只在展開面板時讀清單。背景執行緒停在 `recv()`，第一次展開才建立；圖示用 `AppDisplayInfo.GetLogo` + WIC 解碼成 48 px，每個 App 只解碼一次。點通知用 `ShellExecute("shell:AppsFolder\<AUMID>")` 把 App 叫到前景（待實測：AUMID 沒有對應開始功能表捷徑的 App 可能叫不起來）。
+Ovelo 自己的通知：外部程式用 `send` 送給 `notifications` 模組會進清單；`ovelo-cli notify` 要進清單需要核心把通知轉給模組，屬於核心介面變更，待主 session 決定。
+
+**LINE 收不到（2026-11-26 已驗證）**：LINE 電腦版（`%LOCALAPPDATA%\LINE\bin\current\LINE.exe`）用自己畫的右下角彈出視窗，不走 Windows 通知，所以通知中心裡沒有它（當下清單只有 Claude、Outlook、Discord、系統列印通知）。`UserNotificationListener` 讀不到。可能的替代：用 `SetWinEventHook` 只監看 LINE 行程的視窗出現，再用 UI Automation 讀彈出視窗的文字。待原型驗證：彈出視窗的文字是否讀得到、LINE 改版是否容易壞。
+
+**LINE 原型結果（2026-11-26）**：
+- 偵測彈出視窗：可行（已驗證）。`SetWinEventHook(EVENT_OBJECT_SHOW)` 只掛 LINE 行程，新訊息時收到一次事件：Qt 視窗 `Qt663QWindowToolTipSaveBits`，UIA class `ToastMessageWindow`，出現在主螢幕右下角。事件驅動，沒有輪詢。class 名稱含 Qt 版本號，LINE 升級 Qt 時會變，比對要用 UIA class `ToastMessageWindow` 或前綴。
+- 讀內容：UI Automation 不行（已驗證）。整個視窗只有 3 個元素，唯一有名字的是視窗本身「LINE」，傳訊人和內文沒有公開給 UIA。
+- 剩下的做法：只提示「LINE 有新訊息」（不含內容）；或在彈出時擷取視窗畫面，用系統內建的 `Windows.Media.Ocr` 辨識文字（不需外部 crate，待驗證：未打包可用性、繁中辨識品質、耗時與記憶體）。
+
+**LINE 只提示「有新訊息」（2026-11-26，使用者選定，已實測）**：`crates/notifications/src/line.rs`。啟動時開一條執行緒，掛**全域**的 `EVENT_OBJECT_SHOW`（`WINEVENT_SKIPOWNPROCESS`），在 `GetMessageW` 等事件；比對標題「LINE」→ class `Qt*ToolTipSaveBits` → 行程是 `LINE.exe`，便宜的先比。符合時累加計數並喚醒模組：膠囊即時活動「LINE 有新訊息」，清單裡同一則累加「N 則新訊息」，點了用 `ShellExecute(LINE.exe)` 叫到前景。實測：收到訊息後清單出現「LINE · 有新訊息」。
+- 為什麼是全域 hook：只掛 LINE 行程需要知道 LINE 何時啟動、重開，又沒有便宜的事件可接。代價是任何程式顯示視窗（選單、tooltip…）都會叫醒這條執行緒一次，做一次 `GetWindowTextW` 就丟掉。使用者沒在操作時不會有這類事件。
+- 量測（60 秒，臨時設定 clock + notifications）：`line = true` 4 次為 0、0、0、62.5 ms；`line = false` 為 0。62.5 ms 那次推測是量測期間其他程式在開關視窗，未確認。不想要這個代價可以設 `line = false`。
+
+## 2026-11-26　膠囊標記改成透明底
+
+面板展開時，即時活動標籤顯示「Claude 完成 · Ovelo」，右半邊被一塊黑色方塊蓋住。原因：`Gfx::draw_badge` 就算標記是空字串也填 `Color::Background` 的不透明底色，而標記的 visual 疊在活動之上。改成先 `Clear` 成透明，有文字才畫底色小方塊。收合時標記下面就是膠囊底色，看起來一樣。
+
+## 2026-11-26　模組滾輪事件（Event::Wheel）
+
+核心收到 `WM_MOUSEWHEEL`（螢幕座標，`ScreenToClient` 換算）時，只在面板展開時交給滑鼠底下的模組：`Event::Wheel { x, y, notches }`，往上為正。
+主視窗是 `WS_EX_NOACTIVATE`，不會有焦點；滾輪靠系統「捲動停留在上方的非使用中視窗」（`HKCU\Control Panel\Desktop\MouseWheelRouting = 2`，Windows 10/11 預設）送進來。已驗證：焦點在別的程式時，在通知列上滾 3 格，訊息送到 Ovelo，清單往下捲 3 則。若使用者關掉這個系統設定，滾輪會送到前景程式，Ovelo 收不到（未處理）。
