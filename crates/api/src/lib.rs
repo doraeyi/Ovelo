@@ -63,11 +63,49 @@ pub trait Context {
     /// - 只在顯示的當下畫一次；資料變了（例如電量更新）就再呼叫一次，核心會重畫並重新計時。
     /// - 面板展開時不顯示（模組自己的內容就看得到）；全螢幕期間直接丟棄（內容是當下的狀態，事後補看沒有意義）。
     /// - 使用者展開面板、或有新的即時活動（任何模組）時被取代。收回後核心釋放它的 surface。
-    fn show_rich_activity(&mut self, duration_ms: u32);
+    ///
+    /// `placement`：在膠囊往下展開（`Capsule`，上面三點），或螢幕右下角另開的卡片（`BottomRight`）。
+    /// 右下角卡片面板展開中也顯示、不被新的即時活動取代、點一下就收回；全螢幕期間同樣丟棄。
+    fn show_rich_activity(&mut self, duration_ms: u32, placement: Placement);
 }
 
 /// 大型即時活動的大小（DIP）。核心保證視窗放得下；模組在 [`Module::draw_activity`] 裡以這個大小排版。
 /// 上方約 34 DIP 是收合膠囊原本的位置，建議放標題。
+/// 卡片零件的進場動畫（秒、DIP）。由 DirectComposition 執行，彈簧曲線與膠囊相同。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Intro {
+    /// 不動。
+    Still,
+    /// 從下方 `dy` 處浮上來並淡入。
+    Rise { dy: f32, delay: f32 },
+    /// 從左邊往右長出來（電量填色）。
+    Grow { delay: f32 },
+    /// 以左下角為軸往上掀 `angle` 度並抬高 `dy`（盒蓋打開），停在打開的樣子。
+    Lift { dy: f32, angle: f32, delay: f32 },
+    /// 逐格動畫（sprite sheet）：`count` 格由左到右、由上到下排成每列 `cols` 格，每秒 `fps` 格。
+    /// `looping` 為 false 時播完停在最後一格；true 時一直循環（例如旋轉），直到卡片收回。
+    /// [`Module::draw_activity_layer`] 收到的 Canvas 是整張 sheet（`rect.w * cols` × `rect.h * 列數`），畫滿即可；
+    /// 換格由 DirectComposition 執行，不會再呼叫模組。資料更新重畫時，循環的零件會從頭再轉，不循環的停在最後一格。
+    Frames { count: u16, cols: u16, fps: f32, delay: f32, looping: bool },
+}
+
+/// 卡片上的一個零件：在卡片裡的範圍（DIP）與進場動畫。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Layer {
+    pub rect: Rect,
+    pub intro: Intro,
+}
+
+/// 大型即時活動顯示在哪裡。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Placement {
+    /// 膠囊往下展開成卡片（面板展開中不顯示）。
+    #[default]
+    Capsule,
+    /// 主工作列所在螢幕的右下角（工作區域內），與通知區域同一個角落。面板展開中也會顯示。
+    BottomRight,
+}
+
 pub const RICH_ACTIVITY: Size = Size { w: 340.0, h: 176.0 };
 
 /// 標記最多幾個位元組（UTF-8）。中文字一個 3 位元組。
@@ -133,6 +171,16 @@ pub trait Module {
     /// 畫大型即時活動（[`Context::show_rich_activity`]）的內容。Canvas 大小為 [`RICH_ACTIVITY`]，已填好背景色。
     /// 只在顯示當下、再次要求、或重新排版時呼叫。預設不畫。
     fn draw_activity(&mut self, _canvas: &mut Canvas) {}
+
+    /// 卡片上要單獨動起來的零件（例如盒蓋、耳機、電池的填色）。每個零件是一層，核心各畫一次，
+    /// 再交給 DirectComposition 播 [`Intro`] 進場動畫：不逐幀重畫，不佔我們的 CPU。
+    /// 底圖（[`Module::draw_activity`]）不要畫這些零件。預設沒有零件。
+    fn activity_layers(&self) -> &[Layer] {
+        &[]
+    }
+
+    /// 畫第 `index` 個零件。Canvas 大小為該零件的 `rect`（[`Intro::Frames`] 時為整張 sheet），原點在零件左上角，背景透明。
+    fn draw_activity_layer(&mut self, _index: usize, _canvas: &mut Canvas) {}
 }
 
 /// 讓背景執行緒喚醒模組。可以複製、跨執行緒傳遞。

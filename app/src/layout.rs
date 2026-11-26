@@ -20,7 +20,7 @@ const BADGE_RIGHT: f32 = 10.0;
 /// 膠囊外圈邊框寬度。
 const BORDER: f32 = 1.0;
 const EXPANDED_MIN_W: f32 = 420.0;
-const EXPANDED_RADIUS: f32 = 26.0;
+pub const EXPANDED_RADIUS: f32 = 26.0;
 /// 展開後上方保留給品牌列的高度（含收合膠囊的位置）。
 const HEADER_H: f32 = 46.0;
 const SIDE_PAD: f32 = 20.0;
@@ -120,7 +120,8 @@ impl Layout {
             })
             .collect();
         let content = Rect::new(panel_left + SIDE_PAD, HEADER_H, panel_w - 2.0 * SIDE_PAD, content_h);
-        let footer = footer.then(|| Rect::new(panel_left + SIDE_PAD, HEADER_H + content_h, panel_w - 2.0 * SIDE_PAD, FOOTER_H));
+        let footer =
+            footer.then(|| Rect::new(panel_left + SIDE_PAD, HEADER_H + content_h, panel_w - 2.0 * SIDE_PAD, FOOTER_H));
         debug_assert!((panel_left - pad_dip).abs() < 1.0);
 
         Layout {
@@ -136,7 +137,12 @@ impl Layout {
             surf_h: surf_h as u32,
             collapsed: Shape { left: cx - cw / 2.0, right: cx + cw / 2.0, bottom: ch, radius: ch / 2.0 },
             activity: Shape { left: cx - aw / 2.0, right: cx + aw / 2.0, bottom: ch, radius: ch / 2.0 },
-            rich: Shape { left: cx - rw / 2.0, right: cx + rw / 2.0, bottom: px(RICH_ACTIVITY.h), radius: px(EXPANDED_RADIUS) },
+            rich: Shape {
+                left: cx - rw / 2.0,
+                right: cx + rw / 2.0,
+                bottom: px(RICH_ACTIVITY.h),
+                radius: px(EXPANDED_RADIUS),
+            },
             expanded: Shape { left: pad, right: surf_w - pad, bottom: px(panel_h), radius: px(EXPANDED_RADIUS) },
             border: px(BORDER).max(1.0),
             slots,

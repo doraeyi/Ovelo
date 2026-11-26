@@ -77,7 +77,7 @@ cx.show_activity("Claude 任務完成", Color::Accent, 3000);
 ```rust
 // 事件裡：先把要畫的內容寫好（字串事先寫入，draw_activity 不配置記憶體），再要求顯示
 self.card.set(&name, &pods);
-cx.show_rich_activity(5000);
+cx.show_rich_activity(5000, Placement::Capsule);   // 或 Placement::BottomRight
 
 // 核心呼叫：Canvas 大小為 ovelo_api::RICH_ACTIVITY（340 × 176 DIP），已填好背景色
 fn draw_activity(&mut self, c: &mut Canvas) {
@@ -92,6 +92,30 @@ fn draw_activity(&mut self, c: &mut Canvas) {
 - **面板展開時不顯示**（模組自己的內容就看得到）、**全螢幕期間直接丟棄**（內容是當下的狀態，事後補看沒有意義）。
   使用者展開面板或任何模組送出新的即時活動時，卡片會被取代。需要「一定要讓使用者知道」時，請改用 `show_activity`。
 - 收回後核心釋放卡片的 surface，閒置時不佔記憶體。範例見 [`crates/bluetooth`](../crates/bluetooth/src/lib.rs)。
+
+#### 顯示位置（`Placement`）
+
+- `Capsule`：膠囊往下展開成卡片（上面的規則）。
+- `BottomRight`：主工作列所在螢幕的右下角（工作區域內，避開工作列；工作列在左、上、右或自動隱藏都會處理），
+  核心另外建一個小視窗，**需要時才建立、收回後銷毀**。面板展開中也會顯示、不被新的即時活動取代、點一下就收回；全螢幕期間同樣丟棄。
+- 模組只選位置，視窗、動畫、定位都由核心負責。建議做成設定（例如藍牙的 `card_position = "top" | "bottom_right"`）。
+
+#### 會動的零件（`activity_layers` + `Intro`）
+
+卡片要有動畫時，把會動的部分拆成零件：每個零件一個 `Layer { rect, intro }`，核心各畫一次（`draw_activity_layer`），
+再交給 DirectComposition 播進場動畫，**不逐幀重畫，不佔我們的 CPU**。底圖（`draw_activity`）不要畫這些零件。
+
+| `Intro` | 效果 |
+|---|---|
+| `Still` | 不動 |
+| `Rise { dy, delay }` | 從下方 `dy` 處浮上來並淡入 |
+| `Grow { delay }` | 從左往右長出來（電量填色） |
+| `Lift { dy, angle, delay }` | 以左下角為軸往上掀並抬高（盒蓋），停在打開的樣子 |
+| `Frames { count, cols, fps, delay, looping }` | 逐格動畫：`count` 格、每列 `cols` 格的 sprite sheet，Canvas 是整張 sheet，畫滿即可；換格由 DComp 的步進位移動畫完成。`looping` 為 true 時一直循環（旋轉），否則停在最後一格 |
+
+- 只有第一次顯示播動畫；之後資料更新重畫時，零件直接停在結束的樣子。
+- sprite sheet 用 WIC 解碼（`Image::from_bgra`），**畫完就丟**，不要常駐像素（例如 96 格 104×90 約 3.6 MB）。
+- 單一 surface 寬高不要超過約 16384 像素（高 DPI 時會放大），格子多就排成多列。
 
 ### 圓環（`Canvas::ring`）
 

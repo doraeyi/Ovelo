@@ -70,6 +70,7 @@ show_titles = true  # 圖示下方顯示視窗標題；false 只顯示圖示。�
 low_battery = 20    # 電量（%）跌到這個值以下時用即時活動提示；連線、中斷也會提示
 notify = true       # false：不顯示連線／中斷／電量低的即時活動
 card = true         # AirPods 連線時用卡片顯示左耳、右耳、充電盒電量；false 用一行文字
+card_position = "top" # 卡片位置："top"（膠囊往下展開）或 "bottom_right"（螢幕右下角）
 auto_connect = true # 打開 AirPods 充電盒時自動連到這台電腦（會從 iPhone 搶過來）；false 只在面板按「連線」
 ear_detection = false # 入耳偵測：拿下 AirPods 自動暫停、戴回去恢復（戴著時每分鐘約 50 ms CPU）
 low_latency = false # 低延遲：連著 AirPods 時保持音訊通道開著，按播放馬上有聲（系統混音每分鐘約多 0.8 秒 CPU、耳機較耗電）
@@ -131,7 +132,9 @@ pub fn ensure_exists() {
 pub fn load(path: &Path) -> Result<(Config, Vec<String>), String> {
     let src = match std::fs::read_to_string(path) {
         Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Config::default(), Vec::new())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Config::default(), Vec::new()));
+        }
         Err(e) => return Err(format!("讀不到設定檔：{e}")),
     };
     let root = parse(&src).map_err(|e| format!("設定檔{e}"))?;

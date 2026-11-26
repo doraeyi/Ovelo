@@ -2,6 +2,7 @@
 #![windows_subsystem = "windows"]
 
 mod config;
+mod corner;
 mod fullscreen;
 mod gfx;
 mod ipc;
@@ -13,7 +14,7 @@ mod trace;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
 
-use ovelo_api::{Badge, Color, Context, Event, MAX_TIMERS, Module, Waker};
+use ovelo_api::{Badge, Color, Context, Event, MAX_TIMERS, Module, Placement, RICH_ACTIVITY, Waker};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateRectRgnIndirect, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, SetWindowRgn,
@@ -49,6 +50,9 @@ const TIMER_COLLAPSE: usize = 2;
 const TIMER_REGION: usize = 3;
 const TIMER_CONFIG: usize = 4;
 const TIMER_ACTIVITY: usize = 5;
+/// 右下角卡片：顯示時間到（開始滑出）、滑出動畫播完（銷毀視窗）。都是一次性。
+const TIMER_CORNER: usize = 6;
+const TIMER_CORNER_DONE: usize = 7;
 /// 模組計時器：BASE + 模組代號 × 16 + 模組自訂 id。
 const TIMER_MODULE_BASE: usize = 0x1000;
 
@@ -65,6 +69,8 @@ const WM_APP_RECOVER: u32 = WM_APP + 4;
 const WM_APP_APPBAR: u32 = WM_APP + 5;
 /// 本機 API 收到請求（內容在 ipc::take_inbound）。
 const WM_APP_NOTIFY: u32 = WM_APP + 6;
+/// 右下角卡片被點了：收回。
+const WM_APP_CORNER_CLICK: u32 = WM_APP + 7;
 /// 檔案總管重新啟動時系統廣播的訊息 id（執行時才知道），收到要重新註冊 AppBar。
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 /// 全螢幕期間累積的通知，離開後的摘要顯示多久。
@@ -112,8 +118,16 @@ struct ActiveNotice {
     rich: Option<usize>,
 }
 
-/// 模組要求的大型即時活動：模組代號、顯示多久。
-type RichRequest = (usize, u32);
+/// 模組要求的大型即時活動：模組代號、顯示多久、位置。
+type RichRequest = (usize, u32, Placement);
+
+/// 右下角卡片視窗：只在顯示期間存在。
+struct CornerCard {
+    hwnd: HWND,
+    token: usize,
+    /// 正在滑出（TIMER_CORNER_DONE 到了就銷毀）。
+    closing: bool,
+}
 
 /// 核心提供給模組的 Context。
 struct ModuleCx<'a> {
@@ -160,8 +174,8 @@ impl Context for ModuleCx<'_> {
         *self.activity = Some((text.to_owned(), color, duration_ms));
     }
 
-    fn show_rich_activity(&mut self, duration_ms: u32) {
-        *self.rich = Some((self.token, duration_ms));
+    fn show_rich_activity(&mut self, duration_ms: u32, placement: Placement) {
+        *self.rich = Some((self.token, duration_ms, placement));
     }
 
     fn set_badge(&mut self, text: &str) {
@@ -213,6 +227,8 @@ struct App {
     badge_dirty: bool,
     /// 最後設定標記的模組代號。那個模組被移除時清掉標記，免得留下過期的值。
     badge_owner: Option<usize>,
+    /// 右下角卡片視窗（只在顯示期間存在）。
+    corner: Option<CornerCard>,
 }
 
 impl App {
@@ -247,6 +263,7 @@ impl App {
             badge: Badge::default(),
             badge_dirty: false,
             badge_owner: None,
+            corner: None,
         };
         app.apply_config(config, errors, false)?;
         trace::mark("建立模組");
@@ -377,7 +394,7 @@ impl App {
         self.gfx.hide_rich();
         if let Some(token) = self.activity.as_ref().and_then(|a| a.rich) {
             match self.slots.iter_mut().find(|s| s.token == token) {
-                Some(slot) => self.gfx.show_rich(&self.layout, slot.module.as_mut())?,
+                Some(slot) => self.gfx.show_rich(&self.layout, slot.module.as_mut(), self.spring_open)?,
                 None => {
                     self.activity = None;
                     self.kill_timer(TIMER_ACTIVITY);
@@ -407,6 +424,8 @@ impl App {
             return Ok(());
         }
         self.recovering = true;
+        // 卡片視窗的 surface 綁在舊裝置上：直接收掉，不重建（卡片是當下的狀態）
+        self.corner_destroy();
         let theme = self.config.theme;
         let mut result = self.gfx.recreate_renderer(&theme).and_then(|()| self.relayout());
         if result.is_err() {
@@ -501,8 +520,8 @@ impl App {
         let drawn = self.draw_badge()? | self.draw_dirty()?;
         let text = self.pending_activity.take();
         // 同一輪事件裡都有要求時，卡片優先（它本身就包含文字活動的資訊）
-        if let Some((token, ms)) = self.pending_rich.take()
-            && self.start_rich(token, ms)?
+        if let Some((token, ms, placement)) = self.pending_rich.take()
+            && self.start_rich(token, ms, placement)?
         {
             Ok(())
         } else if let Some((text, color, ms)) = text {
@@ -618,19 +637,99 @@ impl App {
 
     /// 顯示模組要求的大型即時活動（卡片）。回傳 false 表示沒有顯示（面板展開中、全螢幕、模組不存在），
     /// 這時什麼都沒改。全螢幕期間直接丟棄：卡片是當下的狀態（例如剛連上的電量），事後補看沒有意義。
-    fn start_rich(&mut self, token: usize, ms: u32) -> Result<bool> {
+    fn start_rich(&mut self, token: usize, ms: u32, placement: Placement) -> Result<bool> {
+        if placement == Placement::BottomRight {
+            return self.start_corner(token, ms);
+        }
         if self.fullscreen || self.target == Target::Expanded {
             return Ok(false);
         }
-        let Some(slot) = self.slots.iter_mut().find(|s| s.token == token) else { return Ok(false) };
+        let Some(slot) = self.slots.iter_mut().find(|s| s.token == token) else {
+            return Ok(false);
+        };
         // 文字活動與卡片不同時存在：新的取代舊的
         self.gfx.show_activity(false)?;
-        self.gfx.show_rich(&self.layout, slot.module.as_mut())?;
-        self.activity = Some(ActiveNotice { text: String::new(), color: Color::Accent, sticky: false, rich: Some(token) });
+        self.gfx.show_rich(&self.layout, slot.module.as_mut(), self.spring_open)?;
+        self.activity =
+            Some(ActiveNotice { text: String::new(), color: Color::Accent, sticky: false, rich: Some(token) });
         unsafe { SetTimer(Some(self.hwnd), TIMER_ACTIVITY, ms.max(500), None) };
         // 同一張卡片只是重畫（例如電量更新）時形狀不變，animate_to 會原地停住
         self.animate_to(Target::Activity)?;
         Ok(true)
+    }
+
+    // ── 右下角卡片 ────────────────────────────────────────
+
+    /// 顯示右下角卡片。全螢幕時不顯示；面板展開中照樣顯示（不在膠囊上）。
+    /// 已經在顯示（或正在滑出）時重畫並重新計時，不重建視窗。
+    fn start_corner(&mut self, token: usize, ms: u32) -> Result<bool> {
+        if self.fullscreen {
+            return Ok(false);
+        }
+        let Some(slot) = self.slots.iter_mut().find(|s| s.token == token) else {
+            return Ok(false);
+        };
+        match &mut self.corner {
+            Some(c) => {
+                c.token = token;
+                self.gfx.draw_corner(slot.module.as_mut())?;
+                if std::mem::take(&mut c.closing) {
+                    self.kill_timer(TIMER_CORNER_DONE);
+                    self.gfx.animate_corner(true, self.spring_open)?;
+                }
+            }
+            None => {
+                let t = Instant::now();
+                let spot = corner::locate(RICH_ACTIVITY.w, RICH_ACTIVITY.h);
+                let hwnd = corner::create(spot, self.hwnd, WM_APP_CORNER_CLICK)?;
+                let radius = layout::EXPANDED_RADIUS;
+                if let Err(e) = self.gfx.open_corner(
+                    hwnd,
+                    (spot.w, spot.h),
+                    spot.dpi,
+                    radius,
+                    slot.module.as_mut(),
+                    self.spring_open,
+                ) {
+                    corner::destroy(hwnd);
+                    return Err(e);
+                }
+                self.gfx.animate_corner(true, self.spring_open)?;
+                self.corner = Some(CornerCard { hwnd, token, closing: false });
+                trace::note_corner(t.elapsed());
+            }
+        }
+        self.gfx.commit()?;
+        unsafe { SetTimer(Some(self.hwnd), TIMER_CORNER, ms.max(500), None) };
+        Ok(true)
+    }
+
+    /// 時間到或被點了：滑出，播完再銷毀視窗。
+    fn corner_out(&mut self) -> Result<()> {
+        let Some(c) = &mut self.corner else {
+            return Ok(());
+        };
+        if c.closing {
+            return Ok(());
+        }
+        c.closing = true;
+        self.kill_timer(TIMER_CORNER);
+        let secs = self.gfx.animate_corner(false, self.spring_close)?;
+        self.gfx.commit()?;
+        unsafe { SetTimer(Some(self.hwnd), TIMER_CORNER_DONE, (secs * 1000.0).ceil() as u32, None) };
+        Ok(())
+    }
+
+    /// 立刻拿掉右下角卡片並銷毀視窗（滑出播完、全螢幕、繪製管線重建）。
+    fn corner_destroy(&mut self) {
+        self.kill_timer(TIMER_CORNER);
+        self.kill_timer(TIMER_CORNER_DONE);
+        if let Some(c) = self.corner.take() {
+            self.gfx.close_corner();
+            let _ = self.gfx.commit();
+            corner::destroy(c.hwnd);
+            self.gfx.trim();
+        }
     }
 
     /// 展開／收合時，活動在醒目樣式（展開）與簡潔樣式（收合時膠囊已拉長）之間切換。不提交。
@@ -712,6 +811,7 @@ impl App {
         }
         self.gfx.show_activity(false)?;
         self.gfx.hide_rich();
+        self.corner_destroy();
 
         self.pinned = false;
         self.target = Target::Collapsed;
@@ -936,6 +1036,11 @@ impl App {
             TIMER_REGION => self.on_shrink_done(),
             TIMER_CONFIG => self.reload_config(),
             TIMER_ACTIVITY => self.end_activity(),
+            TIMER_CORNER => self.corner_out(),
+            TIMER_CORNER_DONE => {
+                self.corner_destroy();
+                Ok(())
+            }
             id if id >= TIMER_MODULE_BASE => self.on_module_timer(id),
             _ => Ok(()),
         }
@@ -971,6 +1076,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 SetTimer(Some(hwnd), TIMER_CONFIG, CONFIG_DEBOUNCE_MS, None);
             }
             WM_APP_RELAYOUT => check(hwnd, (*app).relayout()),
+            WM_APP_CORNER_CLICK => check(hwnd, (*app).corner_out()),
             WM_APP_NOTIFY => {
                 for item in ipc::take_inbound() {
                     match item {
@@ -1061,6 +1167,7 @@ fn main() -> Result<()> {
         if RegisterClassExW(&class) == 0 {
             return Err(Error::from_thread());
         }
+        corner::register()?;
 
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,

@@ -465,3 +465,31 @@ underrun 後由音訊引擎自己補靜音，串流維持 running，藍牙音訊
 不節流 60 秒 152 則、234 ms（含別人的耳機）；加 -70 dBm 與每位址 2 秒一則：50 則、46 ms。每則廣播約 1–1.8 ms，主要是 WinRT 傳遞成本。
 選 2 秒：拿下後最慢約 2 秒暫停，戴著時每分鐘約 50 ms CPU，**超過閒置預算（10 ms）**，所以預設關、只在耳機連著電腦且開了設定時才聽。
 狀態（`d[5]` bit1｜bit3）有變才叫醒主執行緒；第一次收到只記狀態，不當成拿下或戴上。
+
+## 2026-11-25　右下角卡片視窗（`Placement::BottomRight`）與卡片動畫
+
+**做了什麼**
+- `show_rich_activity` 多一個 `Placement`：`Capsule`（原本的膠囊卡片）或 `BottomRight`（核心另開的小視窗，`app/src/corner.rs`）。
+  模組只選位置；藍牙模組以 `card_position`（預設 `"top"`）設定。
+- 卡片零件動畫：`Module::activity_layers` 回傳 `Layer { rect, intro }`，核心各畫一次後交給 DComp 播 `Intro`（Rise／Grow／Lift／Frames）。
+- AirPods 卡片照 iPhone 的樣子：左邊一對耳機、右邊充電盒持續旋轉，下面各一個電量圓環（耳機取左右耳較低者）。
+  旋轉圖是兩張 96 格（每列 12 格）的 sprite sheet（`crates/bluetooth/assets/pro_buds.png`、`pro_case.png`，共 740 KB 內嵌），
+  `Intro::Frames { looping: true }` 用 X、Y 兩條步進位移動畫換格，預先寫好 30 秒，由 DWM 執行。
+  素材授權見 `crates/bluetooth/assets/CREDITS.md`（PodPop 自己算的圖，MIT）。
+
+**為什麼**
+- 使用者要跟 iPhone 一樣的卡片（對照使用者 iPhone 的錄影）。AirPodsDesktop 用 Apple 的影片（每型號約 2.5 MB AVI）＋每格 CPU 去背，
+  授權（GPL）與效能都不適合；改用 PodPop 自己算的旋轉圖，用 DComp 換格，播放期間我們的執行緒零 CPU。
+- 中間試過 PodPop 用 CC BY 4.0 模型算的開盒片段（播一次停在最後一格），使用者看過 iPhone 錄影後改成持續旋轉。
+- 需要時才建立視窗、不預先建立隱藏視窗：實測從要求到第一格 59.5–65.9 ms（10 次，release），
+  其中大部分是本機每建立一個視窗約 55–65 ms 的外部延遲，仍在「冷啟動 150 ms」的同級預算內；
+  預先建立要讓視窗、DComp target 與 surface 常駐。這個方案沒有實作來量，判斷依據是常駐物件的大小，以及現在的延遲已經可以接受。
+- 螢幕：用**主工作列所在的螢幕**（`SHAppBarMessage(ABM_GETTASKBARPOS)` + `MonitorFromRect`），與通知區域同一角，不跟著游標跳。
+  位置取該螢幕的工作區域（`rcWork`）右下角、留 12 DIP；工作列自動隱藏且在下／右邊時再讓出 4 像素的觸發帶。
+
+**驗證**
+- 5 次顯示／收起（release）：要求到第一格 64.8–70.9 ms，handle 不累積。
+- 顯示中 Private Working Set 約 +7 MB（兩張 sheet 的 surface）。**WARP 會把用過的記憶體留著**：收起後停在約 24 MB，
+  所以卡片視窗銷毀後呼叫 `ID2D1Device::ClearResources(0)` + `IDXGIDevice3::Trim()`，實測回到 9.5 MB（與閒置相同）。
+- sprite 只在畫卡片時用 WIC 解碼、畫進 surface 後即丟，閒置時不占記憶體。
+- 全螢幕時兩種位置都不顯示；進入全螢幕時右下角視窗直接銷毀。

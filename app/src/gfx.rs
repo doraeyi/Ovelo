@@ -14,7 +14,7 @@
 //! 外層與內層 clip 用同一組彈簧軌道、差一個邊框寬度，邊框就會跟著動畫一起變形。
 //! 每個模組有自己的 surface，某個模組要求重繪時只重畫那一塊（CLAUDE.md 第 2 節第 2 點）。
 
-use ovelo_api::{Align, Canvas, Color, Module, Rect, Resources, Size, TextStyle, Theme};
+use ovelo_api::{Align, Canvas, Color, Intro, Module, Rect, Resources, Size, TextStyle, Theme};
 use windows::Win32::Foundation::{HMODULE, HWND, POINT};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
@@ -27,8 +27,8 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::DirectComposition::{
     DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, DCOMPOSITION_BORDER_MODE_HARD, DCompositionCreateDevice2,
-    IDCompositionAnimation, IDCompositionDesktopDevice, IDCompositionRectangleClip, IDCompositionScaleTransform,
-    IDCompositionEffectGroup, IDCompositionSurface, IDCompositionSurfaceFactory, IDCompositionTarget,
+    IDCompositionAnimation, IDCompositionDesktopDevice, IDCompositionEffectGroup, IDCompositionRectangleClip,
+    IDCompositionScaleTransform, IDCompositionSurface, IDCompositionSurfaceFactory, IDCompositionTarget,
     IDCompositionVisual2,
 };
 use windows::Win32::Graphics::DirectWrite::{DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory, IDWriteFactory};
@@ -37,14 +37,14 @@ use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::core::{Interface, Result};
 
 use crate::layout::{Layout, Shape};
-use crate::spring::Track;
+use crate::spring::{Spring, Track};
 use crate::trace;
 
 /// 繪圖層：D3D、D2D、文字樣式與 brush，以及建立 surface 的工廠。
 /// 顯示卡驅動重置時只要重建這一層；合成層（target、visual、動畫）完全不動。
 struct Renderer {
     d3d: ID3D11Device,
-    _d2d: ID2D1Device,
+    d2d: ID2D1Device,
     /// 只用來建立 brush 等裝置資源。
     dc: ID2D1DeviceContext,
     res: Resources,
@@ -74,7 +74,7 @@ impl Renderer {
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
             let res = Resources::new(&dc, &dwrite, theme)?;
             trace::mark("建立文字樣式與 brush");
-            Ok(Renderer { d3d, _d2d: d2d, dc, res, factory })
+            Ok(Renderer { d3d, d2d, dc, res, factory })
         }
     }
 
@@ -108,8 +108,33 @@ pub struct Gfx {
     badge: SlotVisual,
     /// 大型即時活動（卡片）。只在顯示期間存在，收回後整個釋放，閒置時不佔 surface 記憶體。
     rich: Option<SlotVisual>,
+    rich_layers: Vec<LayerVisual>,
+    /// 右下角卡片視窗的合成內容（只在顯示期間存在）。
+    corner: Option<CornerGfx>,
     /// 文字轉 UTF-16 用的共用緩衝區，長到夠大之後就不再配置。
     scratch: Vec<u16>,
+}
+
+/// 右下角卡片視窗：自己的 target、圓角 clip、卡片 visual（位移＋透明度動畫，由 DWM 執行）。
+struct CornerGfx {
+    target: IDCompositionTarget,
+    root: IDCompositionVisual2,
+    card: IDCompositionVisual2,
+    surface: IDCompositionSurface,
+    fx: IDCompositionEffectGroup,
+    slide: IDCompositionAnimation,
+    fade: IDCompositionAnimation,
+    size: Size,
+    dpi: u32,
+    height_px: f32,
+    layers: Vec<LayerVisual>,
+}
+
+/// 卡片上的一個零件（模組的 `activity_layers`）：自己的 visual 與 surface，進場動畫物件留著直到卡片收掉。
+struct LayerVisual {
+    visual: IDCompositionVisual2,
+    _surface: IDCompositionSurface,
+    _anims: Vec<windows::core::IUnknown>,
 }
 
 /// 一個模組（或即時活動）在畫面上的位置與 surface。
@@ -202,6 +227,8 @@ impl Gfx {
                 badge,
                 scratch: Vec::with_capacity(128),
                 rich: None,
+                rich_layers: Vec::new(),
+                corner: None,
             };
             gfx.draw_border_color(theme.border)?;
             Ok(gfx)
@@ -222,6 +249,8 @@ impl Gfx {
         self.badge.surface = None;
         self.border_surface = None;
         self.hide_rich();
+        // 卡片視窗的 surface 也綁在舊裝置上：直接收掉（呼叫端負責銷毀視窗）
+        self.close_corner();
         self.draw_border_color(theme.border)?;
         unsafe {
             if let Ok(ctx) = old.d3d.GetImmediateContext() {
@@ -258,6 +287,7 @@ impl Gfx {
             self.activity.surface = None;
             self.badge.surface = None;
             self.rich = None;
+            self.corner = None;
             let _ = self.dcomp.Commit();
             if let Ok(ctx) = self.r.d3d.GetImmediateContext() {
                 ctx.ClearState();
@@ -309,7 +339,8 @@ impl Gfx {
             tracks[i % 4].write_to(anim, offsets[i])?;
         }
         unsafe {
-            for (clip, a, top) in [(&self.clip_outer, &self.anims[0..4], 0.0), (&self.clip_inner, &self.anims[4..8], b)] {
+            for (clip, a, top) in [(&self.clip_outer, &self.anims[0..4], 0.0), (&self.clip_inner, &self.anims[4..8], b)]
+            {
                 clip.SetTop2(top)?;
                 clip.SetLeft(&a[0])?;
                 clip.SetRight(&a[1])?;
@@ -363,7 +394,9 @@ impl Gfx {
 
     /// 呼叫模組的 draw。Canvas 已填好背景色。
     pub fn draw_slot(&mut self, slot: &SlotVisual, l: &Layout, module: &mut dyn Module) -> Result<()> {
-        let Some(surface) = slot.surface.clone() else { return Ok(()) };
+        let Some(surface) = slot.surface.clone() else {
+            return Ok(());
+        };
         let size = slot.size;
         self.with_canvas(&surface, l, size, |canvas| {
             canvas.fill(Rect::new(0.0, 0.0, size.w, size.h), Color::Background, 0.0);
@@ -384,7 +417,9 @@ impl Gfx {
     /// 畫活動內容。`prominent`：面板展開時用醒目的標籤樣式（彩色外框的膠囊），
     /// 否則（收合時膠囊本身就拉長了）用簡潔樣式。
     pub fn draw_activity(&mut self, l: &Layout, text: &str, dot: Color, prominent: bool) -> Result<()> {
-        let Some(surface) = self.activity.surface.clone() else { return Ok(()) };
+        let Some(surface) = self.activity.surface.clone() else {
+            return Ok(());
+        };
         let size = self.activity.size;
         self.with_canvas(&surface, l, size, |c| {
             c.fill(Rect::new(0.0, 0.0, size.w, size.h), Color::Background, 0.0);
@@ -435,9 +470,11 @@ impl Gfx {
     // ── 大型即時活動（卡片）────────────────────────────────
 
     /// 顯示（或重畫）卡片：第一次時建立 visual 與 surface，呼叫模組的 `draw_activity`，掛在最上層。不提交。
-    pub fn show_rich(&mut self, l: &Layout, module: &mut dyn Module) -> Result<()> {
-        if self.rich.is_none() {
-            let mut slot = unsafe { SlotVisual { visual: self.dcomp.CreateVisual()?, surface: None, size: Size::default() } };
+    pub fn show_rich(&mut self, l: &Layout, module: &mut dyn Module, spring: Spring) -> Result<()> {
+        let first = self.rich.is_none();
+        if first {
+            let mut slot =
+                unsafe { SlotVisual { visual: self.dcomp.CreateVisual()?, surface: None, size: Size::default() } };
             self.place_slot(&mut slot, l, l.rich_dip())?;
             // 沒有參考 visual 時，insertAbove = false 才是放在所有兄弟之上（true 反而是最底層），
             // 卡片要蓋住面板模組與收合膠囊上的標記
@@ -445,15 +482,22 @@ impl Gfx {
             self.rich = Some(slot);
         }
         let slot = self.rich.as_ref().expect("剛建立");
-        let (Some(surface), size) = (slot.surface.clone(), slot.size) else { return Ok(()) };
+        let parent = slot.visual.clone();
+        let (Some(surface), size) = (slot.surface.clone(), slot.size) else {
+            return Ok(());
+        };
         self.with_canvas(&surface, l, size, |c| {
             c.fill(Rect::new(0.0, 0.0, size.w, size.h), Color::Background, 0.0);
             module.draw_activity(c);
-        })
+        })?;
+        remove_layers(&parent, &mut self.rich_layers);
+        self.rich_layers = self.build_layers(&parent, l.dpi, module, first.then_some(spring))?;
+        Ok(())
     }
 
     /// 拿掉卡片並釋放 surface（不提交）。
     pub fn hide_rich(&mut self) {
+        self.rich_layers.clear();
         if let Some(slot) = self.rich.take() {
             unsafe {
                 let _ = self.content.RemoveVisual(&slot.visual);
@@ -473,7 +517,9 @@ impl Gfx {
 
     /// 畫標記（不提交）。空字串時只填底色，等於不顯示。
     pub fn draw_badge(&mut self, l: &Layout, text: &str) -> Result<()> {
-        let Some(surface) = self.badge.surface.clone() else { return Ok(()) };
+        let Some(surface) = self.badge.surface.clone() else {
+            return Ok(());
+        };
         let size = self.badge.size;
         self.with_canvas(&surface, l, size, |c| {
             c.fill(Rect::new(0.0, 0.0, size.w, size.h), Color::Background, 0.0);
@@ -516,7 +562,13 @@ impl Gfx {
                 c.text("\u{E840}", pin, TextStyle::Icon, Color::Accent, Align::Center);
             }
             if empty {
-                c.text("沒有啟用任何模組：在設定檔的 [modules] enabled 加入模組", content, TextStyle::Small, Color::TextDim, Align::Center);
+                c.text(
+                    "沒有啟用任何模組：在設定檔的 [modules] enabled 加入模組",
+                    content,
+                    TextStyle::Small,
+                    Color::TextDim,
+                    Align::Center,
+                );
             }
             if let (Some(f), Some(msg)) = (footer, error) {
                 c.text(msg, f, TextStyle::Small, Color::Danger, Align::Leading);
@@ -524,16 +576,346 @@ impl Gfx {
         })
     }
 
-    fn with_canvas(&mut self, surface: &IDCompositionSurface, l: &Layout, size: Size, f: impl FnOnce(&mut Canvas)) -> Result<()> {
+    // ── 右下角卡片視窗 ────────────────────────────────────
+
+    /// 對新建立的卡片視窗建立合成內容並畫一次。`radius` 為圓角（DIP）。不提交、不播動畫。
+    pub fn open_corner(
+        &mut self,
+        hwnd: HWND,
+        (w_px, h_px): (i32, i32),
+        dpi: u32,
+        radius: f32,
+        module: &mut dyn Module,
+        spring: Spring,
+    ) -> Result<()> {
+        self.close_corner();
+        let scale = dpi as f32 / 96.0;
+        unsafe {
+            let target = self.dcomp.CreateTargetForHwnd(hwnd, true)?;
+            let root = self.dcomp.CreateVisual()?;
+            let clip = self.dcomp.CreateRectangleClip()?;
+            let r = radius * scale;
+            set_clip_static(&clip, Shape { left: 0.0, right: w_px as f32, bottom: h_px as f32, radius: r }, 0.0)?;
+            root.SetClip(&clip)?;
+            let card = self.dcomp.CreateVisual()?;
+            let surface = self.r.surface(w_px as u32, h_px as u32)?;
+            card.SetContent(&surface)?;
+            let fx = self.dcomp.CreateEffectGroup()?;
+            card.SetEffect(&fx)?;
+            root.AddVisual(&card, false, None)?;
+            target.SetRoot(&root)?;
+            self.corner = Some(CornerGfx {
+                target,
+                root,
+                card,
+                surface,
+                fx,
+                slide: self.dcomp.CreateAnimation()?,
+                fade: self.dcomp.CreateAnimation()?,
+                size: Size { w: w_px as f32 / scale, h: h_px as f32 / scale },
+                dpi,
+                height_px: h_px as f32,
+                layers: Vec::new(),
+            });
+        }
+        self.draw_corner_inner(module, Some(spring))
+    }
+
+    /// 重畫卡片視窗（資料更新時，零件不再播動畫）。不提交。
+    pub fn draw_corner(&mut self, module: &mut dyn Module) -> Result<()> {
+        self.draw_corner_inner(module, None)
+    }
+
+    fn draw_corner_inner(&mut self, module: &mut dyn Module, spring: Option<Spring>) -> Result<()> {
+        let Some(c) = &mut self.corner else {
+            return Ok(());
+        };
+        let (surface, size, dpi, card) = (c.surface.clone(), c.size, c.dpi, c.card.clone());
+        let mut old = std::mem::take(&mut c.layers);
+        remove_layers(&card, &mut old);
+        self.with_canvas_dpi(&surface, dpi, size, |canvas| {
+            canvas.fill(Rect::new(0.0, 0.0, size.w, size.h), Color::Background, 0.0);
+            module.draw_activity(canvas);
+        })?;
+        let layers = self.build_layers(&card, dpi, module, spring)?;
+        if let Some(c) = &mut self.corner {
+            c.layers = layers;
+        }
+        Ok(())
+    }
+
+    /// 建立模組的零件：每個零件一個子 visual + surface，畫一次；`spring` 有值時播進場動畫（DWM 執行）。
+    /// 只在卡片顯示（或資料更新）當下呼叫，不在動畫中重畫。
+    fn build_layers(
+        &mut self,
+        parent: &IDCompositionVisual2,
+        dpi: u32,
+        module: &mut dyn Module,
+        spring: Option<Spring>,
+    ) -> Result<Vec<LayerVisual>> {
+        let scale = dpi as f32 / 96.0;
+        let specs = module.activity_layers().to_vec();
+        let mut out = Vec::with_capacity(specs.len());
+        for (i, spec) in specs.iter().enumerate() {
+            let r = spec.rect;
+            let (x, y) = ((r.x * scale).round(), (r.y * scale).round());
+            let (w, h) = ((r.w * scale).ceil().max(1.0) as u32, (r.h * scale).ceil().max(1.0) as u32);
+            if let Intro::Frames { count, cols, fps, delay, looping } = spec.intro {
+                let frames = FrameSpec { count, cols, fps, delay, looping };
+                out.push(self.build_frames(
+                    parent,
+                    dpi,
+                    module,
+                    i,
+                    (x, y, w, h),
+                    frames,
+                    spring.is_some() || looping,
+                )?);
+                continue;
+            }
+            let surface = self.r.surface(w, h)?;
+            let size = Size { w: w as f32 / scale, h: h as f32 / scale };
+            self.with_canvas_dpi(&surface, dpi, size, |c| {
+                unsafe { c.d2d().Clear(Some(&windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F::default())) };
+                module.draw_activity_layer(i, c);
+            })?;
+            let mut anims: Vec<windows::core::IUnknown> = Vec::new();
+            let visual = unsafe {
+                let v = self.dcomp.CreateVisual()?;
+                v.SetContent(&surface)?;
+                v.SetOffsetX2(x)?;
+                v.SetOffsetY2(y)?;
+                parent.AddVisual(&v, false, None)?;
+                v
+            };
+            match (spring, spec.intro) {
+                (Some(spring), intro) => {
+                    self.animate_layer(&visual, intro, x, y, h as f32, scale, spring, &mut anims)?
+                }
+                // 重畫（資料更新）時不播動畫，但要停在動畫結束的樣子（例如盒蓋保持打開）
+                (None, Intro::Lift { dy, angle, .. }) => unsafe {
+                    let rot = self.dcomp.CreateRotateTransform()?;
+                    rot.SetCenterX2(0.0)?;
+                    rot.SetCenterY2(h as f32)?;
+                    rot.SetAngle2(-angle)?;
+                    visual.SetTransform(&rot)?;
+                    visual.SetOffsetY2(y - dy * scale)?;
+                    anims.push(rot.cast()?);
+                },
+                (None, _) => {}
+            }
+            out.push(LayerVisual { visual, _surface: surface, _anims: anims });
+        }
+        Ok(out)
+    }
+
+    /// 逐格動畫零件：整張 sprite sheet 畫進一個 surface，外層 visual 裁成一格大小，
+    /// 換格由 DComp 的步進位移動畫（X、Y 各一條）完成，DWM 執行，我們的執行緒每格零 CPU。
+    /// `play` 為 false 時直接停在最後一格。循環時預先寫好 LOOP_SECONDS 秒的段落（卡片不會停留更久）。
+    #[allow(clippy::too_many_arguments)]
+    fn build_frames(
+        &mut self,
+        parent: &IDCompositionVisual2,
+        dpi: u32,
+        module: &mut dyn Module,
+        index: usize,
+        (x, y, w, h): (f32, f32, u32, u32),
+        f: FrameSpec,
+        play: bool,
+    ) -> Result<LayerVisual> {
+        let scale = dpi as f32 / 96.0;
+        let count = f.count.max(1) as u32;
+        let cols = (f.cols.max(1) as u32).min(count);
+        let rows = count.div_ceil(cols);
+        let surface = self.r.surface(w * cols, h * rows)?;
+        let size = Size { w: (w * cols) as f32 / scale, h: (h * rows) as f32 / scale };
+        self.with_canvas_dpi(&surface, dpi, size, |c| {
+            unsafe { c.d2d().Clear(Some(&windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F::default())) };
+            module.draw_activity_layer(index, c);
+        })?;
+        let pos = |k: u32| (-(((k % count) % cols * w) as f32), -(((k % count) / cols * h) as f32));
+        let mut anims: Vec<windows::core::IUnknown> = Vec::new();
+        unsafe {
+            let frame = self.dcomp.CreateVisual()?;
+            frame.SetOffsetX2(x)?;
+            frame.SetOffsetY2(y)?;
+            let clip = self.dcomp.CreateRectangleClip()?;
+            clip.SetLeft2(0.0)?;
+            clip.SetTop2(0.0)?;
+            clip.SetRight2(w as f32)?;
+            clip.SetBottom2(h as f32)?;
+            frame.SetClip(&clip)?;
+            let strip = self.dcomp.CreateVisual()?;
+            strip.SetContent(&surface)?;
+            if play && count > 1 {
+                let dt = 1.0 / f.fps.max(1.0) as f64;
+                let total = if f.looping { (LOOP_SECONDS / dt) as u32 } else { count };
+                let (ax, ay) = (self.dcomp.CreateAnimation()?, self.dcomp.CreateAnimation()?);
+                // 步進曲線：每格一段常數；X、Y 只在值改變時加段落
+                let (mut px, mut py) = pos(0);
+                ax.AddCubic(0.0, px, 0.0, 0.0, 0.0)?;
+                ay.AddCubic(0.0, py, 0.0, 0.0, 0.0)?;
+                for k in 1..total {
+                    let t = f.delay as f64 + k as f64 * dt;
+                    let (nx, ny) = pos(k);
+                    if nx != px {
+                        ax.AddCubic(t, nx, 0.0, 0.0, 0.0)?;
+                        px = nx;
+                    }
+                    if ny != py {
+                        ay.AddCubic(t, ny, 0.0, 0.0, 0.0)?;
+                        py = ny;
+                    }
+                }
+                let end = f.delay as f64 + total as f64 * dt;
+                ax.End(end, px)?;
+                ay.End(end, py)?;
+                strip.SetOffsetX(&ax)?;
+                strip.SetOffsetY(&ay)?;
+                anims.extend([ax.cast()?, ay.cast()?]);
+            } else {
+                let (lx, ly) = pos(count - 1);
+                strip.SetOffsetX2(lx)?;
+                strip.SetOffsetY2(ly)?;
+            }
+            frame.AddVisual(&strip, false, None)?;
+            parent.AddVisual(&frame, false, None)?;
+            anims.extend([clip.cast()?, strip.cast()?]);
+            Ok(LayerVisual { visual: frame, _surface: surface, _anims: anims })
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn animate_layer(
+        &self,
+        v: &IDCompositionVisual2,
+        intro: Intro,
+        x: f32,
+        y: f32,
+        h: f32,
+        scale: f32,
+        spring: Spring,
+        keep: &mut Vec<windows::core::IUnknown>,
+    ) -> Result<()> {
+        let _ = x;
+        unsafe {
+            match intro {
+                Intro::Still | Intro::Frames { .. } => {}
+                Intro::Rise { dy, delay } => {
+                    let a = self.dcomp.CreateAnimation()?;
+                    Track { from: y + dy * scale, to: y, delay, spring }.write_to(&a, 0.0)?;
+                    v.SetOffsetY(&a)?;
+                    let fx = self.dcomp.CreateEffectGroup()?;
+                    let fade = self.dcomp.CreateAnimation()?;
+                    fade_in(&fade, delay as f64, 0.15)?;
+                    fx.SetOpacity(&fade)?;
+                    v.SetEffect(&fx)?;
+                    keep.extend([a.cast()?, fx.cast()?, fade.cast()?]);
+                }
+                Intro::Grow { delay } => {
+                    let st = self.dcomp.CreateScaleTransform()?;
+                    st.SetCenterX2(0.0)?;
+                    let a = self.dcomp.CreateAnimation()?;
+                    Track { from: 0.0, to: 1.0, delay, spring }.write_to(&a, 0.0)?;
+                    st.SetScaleX(&a)?;
+                    v.SetTransform(&st)?;
+                    keep.extend([st.cast()?, a.cast()?]);
+                }
+                Intro::Lift { dy, angle, delay } => {
+                    let rot = self.dcomp.CreateRotateTransform()?;
+                    rot.SetCenterX2(0.0)?;
+                    rot.SetCenterY2(h)?;
+                    let a = self.dcomp.CreateAnimation()?;
+                    Track { from: 0.0, to: -angle, delay, spring }.write_to(&a, 0.0)?;
+                    rot.SetAngle(&a)?;
+                    v.SetTransform(&rot)?;
+                    let up = self.dcomp.CreateAnimation()?;
+                    Track { from: y, to: y - dy * scale, delay, spring }.write_to(&up, 0.0)?;
+                    v.SetOffsetY(&up)?;
+                    keep.extend([rot.cast()?, a.cast()?, up.cast()?]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 滑入（`show`）或滑出：卡片從視窗下緣升上來並淡入，或反過來。回傳動畫秒數。不提交。
+    pub fn animate_corner(&self, show: bool, spring: crate::spring::Spring) -> Result<f32> {
+        let Some(c) = &self.corner else {
+            return Ok(0.0);
+        };
+        let (from, to) = if show { (c.height_px, 0.0) } else { (0.0, c.height_px) };
+        let track = Track { from, to, delay: 0.0, spring };
+        track.write_to(&c.slide, 0.0)?;
+        let (o0, o1, t) = if show { (0.0f32, 1.0f32, 0.15f64) } else { (1.0, 0.0, 0.2) };
+        unsafe {
+            c.card.SetOffsetY(&c.slide)?;
+            c.fade.Reset()?;
+            c.fade.AddCubic(0.0, o0, (o1 - o0) / t as f32, 0.0, 0.0)?;
+            c.fade.End(t, o1)?;
+            c.fx.SetOpacity(&c.fade)?;
+        }
+        Ok(track.end_time())
+    }
+
+    /// 卡片收回後把 D2D 快取與 WARP 保留的記憶體還給系統（大張 sprite sheet 用完後不留著）。
+    /// 要在 close_corner 並提交之後呼叫，DWM 才會放掉對 surface 的參照。
+    pub fn trim(&self) {
+        unsafe {
+            self.r.d2d.ClearResources(0);
+            if let Ok(ctx) = self.r.d3d.GetImmediateContext() {
+                ctx.ClearState();
+                ctx.Flush();
+            }
+            if let Ok(dxgi) = self.r.d3d.cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice3>() {
+                dxgi.Trim();
+            }
+        }
+    }
+
+    /// 拿掉卡片視窗的合成內容並釋放 surface（不提交；之後由呼叫端銷毀視窗）。
+    pub fn close_corner(&mut self) {
+        if let Some(mut c) = self.corner.take() {
+            c.layers.clear();
+            unsafe {
+                let _ = c.root.RemoveAllVisuals();
+                let _ = c.target.SetRoot(None);
+            }
+        }
+    }
+
+    fn with_canvas(
+        &mut self,
+        surface: &IDCompositionSurface,
+        l: &Layout,
+        size: Size,
+        f: impl FnOnce(&mut Canvas),
+    ) -> Result<()> {
+        self.with_canvas_dpi(surface, l.dpi, size, f)
+    }
+
+    fn with_canvas_dpi(
+        &mut self,
+        surface: &IDCompositionSurface,
+        dpi: u32,
+        size: Size,
+        f: impl FnOnce(&mut Canvas),
+    ) -> Result<()> {
+        let scale = dpi as f32 / 96.0;
         unsafe {
             let mut offset = POINT::default();
             let dc: ID2D1DeviceContext = surface.BeginDraw(None, &mut offset)?;
             // 設定 DPI 後，Direct2D 的單位就是 DIP；BeginDraw 給的 offset 是像素，要換算。
-            let dpi = l.dpi as f32;
-            dc.SetDpi(dpi, dpi);
+            dc.SetDpi(dpi as f32, dpi as f32);
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            let mut canvas =
-                Canvas::new(&dc, &self.r.res, offset.x as f32 / l.scale, offset.y as f32 / l.scale, size, &mut self.scratch);
+            let mut canvas = Canvas::new(
+                &dc,
+                &self.r.res,
+                offset.x as f32 / scale,
+                offset.y as f32 / scale,
+                size,
+                &mut self.scratch,
+            );
             f(&mut canvas);
             surface.EndDraw()
         }
@@ -557,4 +939,36 @@ fn set_clip_static(clip: &IDCompositionRectangleClip, s: Shape, inset: f32) -> R
         clip.SetBottomRightRadiusY2(r)?;
     }
     Ok(())
+}
+
+/// 循環的逐格動畫預先寫好幾秒（卡片最多停留這麼久，超過就停在當下那一格）。
+const LOOP_SECONDS: f64 = 30.0;
+
+/// [`Intro::Frames`] 的參數。
+#[derive(Clone, Copy)]
+struct FrameSpec {
+    count: u16,
+    cols: u16,
+    fps: f32,
+    delay: f32,
+    looping: bool,
+}
+
+/// 從父 visual 拿掉零件（surface 隨之釋放）。
+fn remove_layers(parent: &IDCompositionVisual2, layers: &mut Vec<LayerVisual>) {
+    for l in layers.drain(..) {
+        unsafe {
+            let _ = parent.RemoveVisual(&l.visual);
+        }
+    }
+}
+
+/// 延遲 `delay` 秒後，透明度在 `t` 秒內從 0 到 1。
+fn fade_in(a: &IDCompositionAnimation, delay: f64, t: f64) -> Result<()> {
+    unsafe {
+        a.Reset()?;
+        a.AddCubic(0.0, 0.0, 0.0, 0.0, 0.0)?;
+        a.AddCubic(delay, 0.0, (1.0 / t) as f32, 0.0, 0.0)?;
+        a.End(delay + t, 1.0)
+    }
 }

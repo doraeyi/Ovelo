@@ -17,7 +17,9 @@ use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 use logic::{Kind, Pods};
-use ovelo_api::{Align, Canvas, Color, Context, Event, Module, Rect, Size, Table, TextStyle};
+use ovelo_api::{
+    Align, Canvas, Color, Context, Event, Image, Intro, Layer, Module, Placement, Rect, Size, Table, TextStyle,
+};
 use windows::core::{GUID, HSTRING};
 use worker::{Cmd, Shared};
 
@@ -77,6 +79,10 @@ pub struct Bluetooth {
     /// AirPods 連線時用卡片（大型即時活動）顯示；false 時用一行文字。
     card: bool,
     card_data: Card,
+    /// 卡片的零件（盒蓋、耳機、電量填色），電量改變時跟著 card_data 更新。
+    card_layers: [Layer; 2],
+    /// 卡片顯示在膠囊（"top"）或右下角（"bottom_right"）。
+    card_position: Placement,
 }
 
 /// AirPods 卡片顯示多久。
@@ -122,42 +128,76 @@ impl Card {
     }
 }
 
-/// 自己畫的耳機（不使用 Apple 的產品圖）：圓形耳塞頭 + 往下的柄。`flip` 為右耳（柄在左側）。
-fn draw_bud(c: &mut Canvas, x: f32, y: f32, flip: bool) {
-    let head = 22.0;
-    c.fill(Rect::new(x - head / 2.0, y, head, head), Color::Text, head / 2.0);
-    // 耳塞的黑色網孔
-    let mesh_x = if flip { x - 7.0 } else { x + 1.0 };
-    c.fill(Rect::new(mesh_x, y + 6.0, 6.0, 6.0), Color::Background, 3.0);
-    let stem_x = if flip { x - 1.0 } else { x - 7.0 };
-    c.fill(Rect::new(stem_x, y + head - 6.0, 8.0, 36.0), Color::Text, 4.0);
+// ── 卡片版面（DIP，卡片大小為 RICH_ACTIVITY）──────────────
+// 與 iPhone 相同：左邊一對耳機、右邊充電盒，兩者一直旋轉（sprite sheet，換格由 DComp 執行）；
+// 下面各一個電量圓環與百分比（耳機取左右耳較低的那個）。底圖（draw_activity）畫標題與圓環。
+
+/// AirPods Pro 旋轉圖：一圈 96 格，每列 12 格。由 scripts/make_airpods_sprite.py 產生，來源與授權見 assets/CREDITS.md。
+static BUDS_PNG: &[u8] = include_bytes!("../assets/pro_buds.png");
+static CASE_PNG: &[u8] = include_bytes!("../assets/pro_case.png");
+const SPIN_FRAMES: u16 = 96;
+const SPIN_COLS: u16 = 12;
+/// 一圈 4 秒。
+const SPIN_FPS: f32 = 24.0;
+const BUDS_W: f32 = 104.0;
+const BUDS_H: f32 = 90.0;
+const CASE_W: f32 = 104.0;
+const CASE_H: f32 = 80.0;
+const COL_X: [f32; 2] = [92.0, 248.0];
+const SPRITE_BOTTOM: f32 = 126.0;
+const RING_Y: f32 = 140.0;
+const RING_R: f32 = 10.0;
+
+/// 耳機與充電盒各一個圓環：比例、顏色、⚡ 與百分比。
+fn draw_ring(c: &mut Canvas, cx: f32, level: Option<u8>, charging: bool, low: bool, pct: &str) {
+    let frac = level.map_or(0.0, |l| l as f32 / 100.0);
+    let color = if low { Color::Danger } else { Color::Accent };
+    c.ring((cx, RING_Y), RING_R, 2.5, frac, color, Color::Surface);
+    if charging {
+        c.text("⚡", Rect::new(cx - 8.0, RING_Y - 9.0, 16.0, 18.0), TextStyle::Small, color, Align::Center);
+    }
+    let fg = if level.is_some() { Color::Text } else { Color::TextDim };
+    c.text(pct, Rect::new(cx - 30.0, RING_Y + RING_R + 2.0, 60.0, 18.0), TextStyle::Small, fg, Align::Center);
 }
 
-/// 自己畫的充電盒：圓角方塊 + 蓋子接縫 + 指示燈。
-fn draw_case(c: &mut Canvas, cx: f32, y: f32) {
-    let (w, h) = (60.0, 50.0);
-    c.fill(Rect::new(cx - w / 2.0, y, w, h), Color::Text, 16.0);
-    c.fill(Rect::new(cx - w / 2.0, y + 14.0, w, 1.5), Color::Background, 0.0);
-    c.fill(Rect::new(cx - 2.0, y + 30.0, 4.0, 4.0), Color::Accent, 2.0);
+/// 零件：耳機與充電盒的旋轉動畫。
+fn card_layers() -> [Layer; 2] {
+    let spin = Intro::Frames { count: SPIN_FRAMES, cols: SPIN_COLS, fps: SPIN_FPS, delay: 0.0, looping: true };
+    [
+        Layer { rect: Rect::new(COL_X[0] - BUDS_W / 2.0, SPRITE_BOTTOM - BUDS_H, BUDS_W, BUDS_H), intro: spin },
+        Layer { rect: Rect::new(COL_X[1] - CASE_W / 2.0, SPRITE_BOTTOM - CASE_H, CASE_W, CASE_H), intro: spin },
+    ]
 }
 
-/// 橫向電池：外框 + 依電量填滿，充電中在右邊加 ⚡，百分比在下面。
-fn draw_battery(c: &mut Canvas, cx: f32, y: f32, part: &CardPart) {
-    let (w, h) = (30.0, 13.0);
-    let x = cx - w / 2.0;
-    c.fill(Rect::new(x, y, w, h), Color::TextDim, 4.0);
-    c.fill(Rect::new(x + 1.5, y + 1.5, w - 3.0, h - 3.0), Color::Background, 3.0);
-    c.fill(Rect::new(x + w + 1.0, y + 4.0, 2.0, h - 8.0), Color::TextDim, 1.0);
-    if let Some(l) = part.level {
-        let fw = ((w - 5.0) * l as f32 / 100.0).max(2.0);
-        let color = if part.low { Color::Danger } else { Color::Accent };
-        c.fill(Rect::new(x + 2.5, y + 2.5, fw, h - 5.0), color, 2.0);
+/// 用 WIC 把內嵌的 PNG 解成 premultiplied BGRA。只在卡片要畫時呼叫，畫完就丟（不常駐約 2.7 MB）。
+fn decode_sprite(png: &[u8]) -> Option<Image> {
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory, IWICPalette,
+        WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+    };
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+    unsafe {
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let stream = wic.CreateStream().ok()?;
+        stream.InitializeFromMemory(png).ok()?;
+        let decoder = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand).ok()?;
+        let frame = decoder.GetFrame(0).ok()?;
+        let conv = wic.CreateFormatConverter().ok()?;
+        conv.Initialize(
+            &frame,
+            &GUID_WICPixelFormat32bppPBGRA,
+            WICBitmapDitherTypeNone,
+            None::<&IWICPalette>,
+            0.0,
+            WICBitmapPaletteTypeCustom,
+        )
+        .ok()?;
+        let (mut w, mut h) = (0, 0);
+        conv.GetSize(&mut w, &mut h).ok()?;
+        let mut px = vec![0u8; (w * h * 4) as usize];
+        conv.CopyPixels(std::ptr::null(), w * 4, &mut px).ok()?;
+        Image::from_bgra(w, h, px)
     }
-    if part.charging {
-        c.text("⚡", Rect::new(x + w + 4.0, y - 2.0, 14.0, h + 4.0), TextStyle::Small, Color::Text, Align::Leading);
-    }
-    let fg = if part.level.is_some() { Color::Text } else { Color::TextDim };
-    c.text(&part.pct, Rect::new(cx - 30.0, y + h + 3.0, 60.0, 16.0), TextStyle::Small, fg, Align::Center);
 }
 
 impl Default for Bluetooth {
@@ -188,6 +228,8 @@ impl Bluetooth {
             msg: String::with_capacity(96),
             card: true,
             card_data: Card::default(),
+            card_layers: card_layers(),
+            card_position: Placement::Capsule,
         }
     }
 
@@ -225,7 +267,9 @@ impl Bluetooth {
 
     /// 從背景狀態更新畫面資料，順便找出要提示的變化。
     fn update(&mut self, cx: &mut dyn Context) {
-        let Ok(mut st) = self.shared.state.lock() else { return };
+        let Ok(mut st) = self.shared.state.lock() else {
+            return;
+        };
         let scan_ended = std::mem::take(&mut st.scan_ended);
         let failed = st.connect_failed.take();
         let lid = st.lid_opened.take();
@@ -256,7 +300,9 @@ impl Bluetooth {
 
         let mut scan: Option<u16> = None;
         for r in &mut rows {
-            let Some(old) = self.rows.iter().find(|o| o.id == r.id) else { continue };
+            let Some(old) = self.rows.iter().find(|o| o.id == r.id) else {
+                continue;
+            };
             // 送出連線指令後、狀態還沒變之前，維持「連線中…」
             r.busy = old.busy && old.connected == r.connected && failed != Some(r.container);
             if !old.connected && r.connected {
@@ -318,7 +364,7 @@ impl Bluetooth {
                     // 有左右耳電量：用卡片（左耳、右耳、充電盒三個電量環）
                     Some(p) if self.notify && self.card => {
                         self.card_data.set(&r.name, "已連線", &p, self.low_battery);
-                        cx.show_rich_activity(CARD_MS);
+                        cx.show_rich_activity(CARD_MS, self.card_position);
                     }
                     _ => {
                         logic::activity(&mut self.msg, &r.name, "已連線", r.battery, pods.as_ref());
@@ -342,9 +388,15 @@ impl Bluetooth {
             let (connected, container) = (self.rows[i].connected, self.rows[i].container);
             let connect = !connected && self.auto_connect;
             if self.notify && self.card {
-                let status = if connected { "" } else if connect { "連線中…" } else { "未連線" };
+                let status = if connected {
+                    ""
+                } else if connect {
+                    "連線中…"
+                } else {
+                    "未連線"
+                };
                 self.card_data.set(&self.rows[i].name, status, &p, self.low_battery);
-                cx.show_rich_activity(CARD_MS);
+                cx.show_rich_activity(CARD_MS, self.card_position);
             }
             if connect {
                 // 背景自動連線不標「連線中…」：沒被接受（耳機被別台佔著、又收回盒子）時沒有事件能把標記清掉
@@ -425,7 +477,9 @@ impl Bluetooth {
         if x < WIDTH - PAD - BTN_W - 8.0 {
             return;
         }
-        let Some(r) = self.rows.get_mut(i) else { return };
+        let Some(r) = self.rows.get_mut(i) else {
+            return;
+        };
         // 只有音訊裝置能從 Ovelo 連線／中斷（見 audio.rs）
         // 連線中再按一次就重送：上一次可能沒被接受（例如耳機當時正被 iPhone 佔著），不能讓「連線中…」卡住按鈕
         if r.kind != Kind::Audio || (r.busy && r.connected) {
@@ -471,6 +525,15 @@ impl Module for Bluetooth {
         }
         let notify = table.bool("notify")?.unwrap_or(true);
         let card = table.bool("card")?.unwrap_or(true);
+        let card_position = match table.str("card_position")?.unwrap_or("top") {
+            "top" => Placement::Capsule,
+            "bottom_right" => Placement::BottomRight,
+            other => {
+                return Err(format!(
+                    "module.bluetooth.card_position 只能是 \"top\" 或 \"bottom_right\"，不是 \"{other}\""
+                ));
+            }
+        };
         let auto_connect = table.bool("auto_connect")?.unwrap_or(true);
         let low_latency = table.bool("low_latency")?.unwrap_or(false);
         let ear_detection = table.bool("ear_detection")?.unwrap_or(false);
@@ -479,6 +542,7 @@ impl Module for Bluetooth {
         self.rssi_min = rssi as i32;
         self.notify = notify;
         self.card = card;
+        self.card_position = card_position;
         self.auto_connect = auto_connect;
         self.low_latency = low_latency;
         self.ear_detection = ear_detection;
@@ -516,24 +580,52 @@ impl Module for Bluetooth {
         }
     }
 
+    /// `demo_card = true`：用假資料跳出電量卡片（測試卡片外觀與動畫，不必真的開盒）。
+    fn receive(&mut self, data: &Table, cx: &mut dyn Context) {
+        if data.bool("demo_card") == Ok(Some(true)) {
+            let part = |level, charging| logic::Part { level: Some(level), charging };
+            let p = logic::Pods { model: 0x2014, left: part(80, false), right: part(75, false), case: part(40, true) };
+            self.card_data.set("AirPods Pro（示範）", "", &p, self.low_battery);
+            cx.show_rich_activity(CARD_MS, self.card_position);
+        }
+    }
+
     fn draw_activity(&mut self, c: &mut Canvas) {
         let Size { w, .. } = c.size();
         let card = &self.card_data;
         // 上方 34 DIP 是收合膠囊原本的位置：放標題；狀態放在下一行
         c.text(&card.title, Rect::new(16.0, 4.0, w - 32.0, 30.0), TextStyle::Title, Color::Text, Align::Center);
         if !card.status.is_empty() {
-            c.text(&card.status, Rect::new(16.0, 32.0, w - 32.0, 16.0), TextStyle::Small, Color::TextDim, Align::Center);
+            c.text(
+                &card.status,
+                Rect::new(16.0, 32.0, w - 32.0, 16.0),
+                TextStyle::Small,
+                Color::TextDim,
+                Align::Center,
+            );
         }
-        // 左邊一對耳機、右邊充電盒（與 iPhone 的配置相同）
-        let (buds_x, case_x) = (w * 0.34, w * 0.70);
-        let top = 58.0;
-        draw_bud(c, buds_x - 18.0, top, false);
-        draw_bud(c, buds_x + 18.0, top, true);
-        draw_case(c, case_x, top + 2.0);
-        let by = top + 66.0;
-        draw_battery(c, buds_x - 22.0, by, &card.parts[0]);
-        draw_battery(c, buds_x + 22.0, by, &card.parts[1]);
-        draw_battery(c, case_x, by, &card.parts[2]);
+        // 耳機：左右耳較低的那個（只知道一邊就用那邊），任一邊充電就標 ⚡
+        let [l, r, case] = &card.parts;
+        let buds = match (l.level, r.level) {
+            (Some(a), Some(b)) if a <= b => l,
+            (Some(_), Some(_)) | (None, Some(_)) => r,
+            _ => l,
+        };
+        draw_ring(c, COL_X[0], buds.level, l.charging || r.charging, buds.low, &buds.pct);
+        draw_ring(c, COL_X[1], case.level, case.charging, case.low, &case.pct);
+    }
+
+    fn activity_layers(&self) -> &[Layer] {
+        &self.card_layers
+    }
+
+    fn draw_activity_layer(&mut self, index: usize, c: &mut Canvas) {
+        let png = if index == 0 { BUDS_PNG } else { CASE_PNG };
+        // 解碼後畫進 surface 就丟掉，不常駐像素
+        if let Some(mut img) = decode_sprite(png) {
+            let Size { w, h } = c.size();
+            c.image(&mut img, Rect::new(0.0, 0.0, w, h), 0.0);
+        }
     }
 
     fn draw(&mut self, c: &mut Canvas) {
@@ -576,7 +668,9 @@ mod tests {
     #[test]
     fn configure_validates() {
         let mut m = Bluetooth::new();
-        assert!(m.configure(&section("[module.bluetooth]\nlow_battery = 15\nairpods = false\nrssi_min = -60\n")).is_ok());
+        assert!(
+            m.configure(&section("[module.bluetooth]\nlow_battery = 15\nairpods = false\nrssi_min = -60\n")).is_ok()
+        );
         assert_eq!((m.low_battery, m.airpods, m.rssi_min), (15, false, -60));
         assert!(m.configure(&section("[module.bluetooth]\nlow_battery = \"x\"\n")).is_err());
         assert!(m.configure(&section("[module.bluetooth]\nrssi_min = -10\n")).is_err());

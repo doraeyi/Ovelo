@@ -60,3 +60,17 @@ pub fn flush() {
         }
     });
 }
+
+/// 右下角卡片視窗從「要求顯示」到「建立好並提交第一幀」的耗時，附加到 %TEMP%\ovelo-corner.txt。
+/// 只在設定 OVELO_TRACE 時記錄（量測「需要時才建立視窗」的延遲用，見 docs/decisions.md）。
+pub fn note_corner(elapsed: std::time::Duration) {
+    if std::env::var_os("OVELO_TRACE").is_none() {
+        return;
+    }
+    use std::io::Write as _;
+    if let Ok(mut f) =
+        std::fs::OpenOptions::new().create(true).append(true).open(std::env::temp_dir().join("ovelo-corner.txt"))
+    {
+        let _ = writeln!(f, "{:.1} ms", elapsed.as_secs_f64() * 1000.0);
+    }
+}
