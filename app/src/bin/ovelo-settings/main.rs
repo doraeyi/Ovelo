@@ -1,0 +1,401 @@
+// 不開主控台視窗
+#![windows_subsystem = "windows"]
+
+//! ovelo-settings：Ovelo 的設定視窗（獨立程式，參考 PowerToys 的做法）。
+//!
+//! - 從系統匣「設定…」或面板的齒輪開啟；只在打開時執行，關掉就整個結束，Ovelo 本體不常駐它的任何資源。
+//! - 用 Direct2D 自己畫（不用 GUI 框架），文字樣式與顏色和面板共用 `ovelo_api` 的 `Canvas`／`Theme`。
+//!   不常駐，所以用一般的 HWND render target（GPU）即可，不必像本體一樣堅持 WARP。
+//! - 改的設定寫回 `config.toml`（只換掉改動的值，註解保留），本體靠檔案變更事件自己套用。
+//!
+//! 第一版：視窗、側邊導覽（模式／瀏海／關於）、目前設定的檢視。編輯、拖曳、預覽在之後的版本加入。
+
+#[allow(dead_code)]
+#[path = "../../config.rs"]
+mod config;
+#[allow(dead_code)]
+#[path = "../../modules.rs"]
+mod modules;
+
+mod edit;
+mod view;
+
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{D2D_SIZE_U, D2D1_ALPHA_MODE_UNKNOWN, D2D1_PIXEL_FORMAT};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
+    D2D1_FEATURE_LEVEL_DEFAULT, D2D1CreateFactory, ID2D1DeviceContext, ID2D1Factory1, ID2D1HwndRenderTarget,
+};
+use windows::Win32::Graphics::DirectWrite::{DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory, IDWriteFactory};
+use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_UNKNOWN;
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect,
+    PAINTSTRUCT, SetBkColor, SetTextColor,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus, VK_RETURN};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+use windows::Win32::Foundation::COLORREF;
+use windows::core::{Interface, Result, w};
+
+use ovelo_api::{Canvas, Resources, Size};
+
+const CLASS: windows::core::PCWSTR = w!("OveloSettings");
+/// 視窗預設大小（DIP）。
+const WIDTH: f32 = 1000.0;
+const HEIGHT: f32 = 680.0;
+
+struct App {
+    hwnd: HWND,
+    factory: ID2D1Factory1,
+    dwrite: IDWriteFactory,
+    /// 裝置遺失時丟掉，下次繪製重建。
+    target: Option<(ID2D1HwndRenderTarget, ID2D1DeviceContext, Resources)>,
+    view: view::View,
+    scratch: Vec<u16>,
+    /// 模式名稱的輸入框（Windows 內建的 EDIT，打字與輸入法都交給系統）。
+    edit: HWND,
+    /// 輸入框目前在編輯哪個模式；換了模式才重設內容，打字中不會被蓋掉。
+    edit_page: Option<usize>,
+    font: HFONT,
+    /// 輸入框底色（WM_CTLCOLOREDIT 用）。
+    edit_bg: HBRUSH,
+}
+
+impl App {
+    fn scale(&self) -> f32 {
+        unsafe { GetDpiForWindow(self.hwnd) as f32 / 96.0 }
+    }
+
+    fn client_px(&self) -> (u32, u32) {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        ((rc.right - rc.left).max(1) as u32, (rc.bottom - rc.top).max(1) as u32)
+    }
+
+    fn ensure_target(&mut self) -> Result<()> {
+        if self.target.is_some() {
+            return Ok(());
+        }
+        let (w, h) = self.client_px();
+        let props = D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_UNKNOWN, alphaMode: D2D1_ALPHA_MODE_UNKNOWN },
+            dpiX: 0.0,
+            dpiY: 0.0,
+            usage: D2D1_RENDER_TARGET_USAGE_NONE,
+            minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
+        };
+        let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+            hwnd: self.hwnd,
+            pixelSize: D2D_SIZE_U { width: w, height: h },
+            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+        };
+        unsafe {
+            let rt = self.factory.CreateHwndRenderTarget(&props, &hwnd_props)?;
+            let dc: ID2D1DeviceContext = rt.cast()?;
+            let res = Resources::new(&dc, &self.dwrite, &self.view.theme())?;
+            self.target = Some((rt, dc, res));
+        }
+        Ok(())
+    }
+
+    fn paint(&mut self) -> Result<()> {
+        self.ensure_target()?;
+        let scale = self.scale();
+        let (w, h) = self.client_px();
+        let size = Size { w: w as f32 / scale, h: h as f32 / scale };
+        let (rt, dc, res) = self.target.as_ref().expect("剛建立");
+        unsafe {
+            dc.SetDpi(96.0 * scale, 96.0 * scale);
+            rt.BeginDraw();
+            let mut canvas = Canvas::new(dc, res, 0.0, 0.0, size, &mut self.scratch);
+            self.view.draw(&mut canvas);
+            if rt.EndDraw(None, None).is_err() {
+                // 裝置遺失（顯示卡驅動重置等）：下次重建
+                self.target = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn size_dip(&self) -> Size {
+        let scale = self.scale();
+        let (w, h) = self.client_px();
+        Size { w: w as f32 / scale, h: h as f32 / scale }
+    }
+
+    fn point(&self, lp: LPARAM) -> (f32, f32) {
+        let scale = self.scale();
+        ((lp.0 & 0xFFFF) as i16 as f32 / scale, ((lp.0 >> 16) & 0xFFFF) as i16 as f32 / scale)
+    }
+
+    /// 依畫面擺好名稱輸入框；換了模式才重設內容。
+    fn place_edit(&mut self) {
+        let scale = self.scale();
+        unsafe {
+            match self.view.name_box(self.size_dip()) {
+                Some((r, label, page)) => {
+                    let pad = 8.0;
+                    let _ = SetWindowPos(
+                        self.edit,
+                        None,
+                        ((r.x + pad) * scale) as i32,
+                        ((r.y + 7.0) * scale) as i32,
+                        ((r.w - 2.0 * pad) * scale) as i32,
+                        ((r.h - 12.0) * scale) as i32,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                    if self.edit_page != Some(page) {
+                        self.edit_page = Some(page);
+                        let text = windows::core::HSTRING::from(label);
+                        let _ = SetWindowTextW(self.edit, &text);
+                    }
+                }
+                None => {
+                    let _ = ShowWindow(self.edit, SW_HIDE);
+                    self.edit_page = None;
+                }
+            }
+        }
+    }
+
+    /// 輸入框失去焦點（點了別的地方或按 Enter）：存下名稱。
+    fn commit_name(&mut self) {
+        let Some(page) = self.edit_page else { return };
+        let mut buf = [0u16; 64];
+        let n = unsafe { GetWindowTextW(self.edit, &mut buf) } as usize;
+        let text = String::from_utf16_lossy(&buf[..n]);
+        if self.view.rename(page, &text) {
+            self.edit_page = None; // 重新讀取後的名稱
+            self.after_change();
+        }
+    }
+
+    fn after_change(&mut self) {
+        self.place_edit();
+        self.redraw();
+    }
+
+    fn resize(&mut self) {
+        let (w, h) = self.client_px();
+        if let Some((rt, _, _)) = &self.target {
+            unsafe {
+                let _ = rt.Resize(&D2D_SIZE_U { width: w, height: h });
+            }
+        }
+    }
+
+    fn redraw(&self) {
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    fn mouse_down(&mut self, lp: LPARAM) {
+        // 點到輸入框以外的地方：讓輸入框失去焦點，名稱就會存下
+        unsafe {
+            let _ = SetFocus(Some(self.hwnd));
+        }
+        let (x, y) = self.point(lp);
+        if self.view.mouse_down(x, y, self.size_dip()) {
+            unsafe { SetCapture(self.hwnd) };
+        }
+    }
+
+    fn mouse_move(&mut self, lp: LPARAM) {
+        let (x, y) = self.point(lp);
+        if self.view.mouse_move(x, y) {
+            self.redraw();
+        }
+    }
+
+    fn mouse_up(&mut self, lp: LPARAM) {
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        let (x, y) = self.point(lp);
+        if self.view.mouse_up(x, y, self.size_dip()) {
+            self.after_change();
+        }
+    }
+}
+
+extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+        if app.is_null() {
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        match msg {
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                BeginPaint(hwnd, &mut ps);
+                let _ = (*app).paint();
+                let _ = EndPaint(hwnd, &ps);
+            }
+            // 整個畫面都由 Direct2D 畫，不讓系統先塗白底（避免閃一下）
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_SIZE => {
+                (*app).resize();
+                (*app).after_change();
+            }
+            WM_DPICHANGED => {
+                // 系統建議的新位置與大小（換到不同 DPI 的螢幕時）
+                let r = &*(lp.0 as *const RECT);
+                let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                (*app).redraw();
+            }
+            WM_LBUTTONDOWN => (*app).mouse_down(lp),
+            WM_MOUSEMOVE => (*app).mouse_move(lp),
+            WM_LBUTTONUP => (*app).mouse_up(lp),
+            // 輸入框失去焦點（EN_KILLFOCUS）：存下名稱
+            WM_COMMAND if (wp.0 >> 16) & 0xFFFF == 0x0200 && HWND(lp.0 as _) == (*app).edit => (*app).commit_name(),
+            // 輸入框配色：和卡片一樣的深色
+            WM_CTLCOLOREDIT => {
+                let hdc = HDC(wp.0 as _);
+                let theme = (*app).view.theme();
+                SetTextColor(hdc, colorref(theme.text));
+                SetBkColor(hdc, colorref(theme.surface));
+                return LRESULT((*app).edit_bg.0 as isize);
+            }
+            WM_DESTROY => {
+                let _ = DeleteObject(HGDIOBJ((*app).font.0));
+                let _ = DeleteObject(HGDIOBJ((*app).edit_bg.0));
+                PostQuitMessage(0);
+            }
+            _ => return DefWindowProcW(hwnd, msg, wp, lp),
+        }
+        LRESULT(0)
+    }
+}
+
+/// 0xRRGGBB → GDI 的 COLORREF（0x00BBGGRR）。
+fn colorref(rgb: u32) -> COLORREF {
+    COLORREF(((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF))
+}
+
+fn main() -> Result<()> {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // 已經開著：叫到前面就好，不要開第二個
+        if let Ok(existing) = FindWindowW(CLASS, None) {
+            if IsIconic(existing).as_bool() {
+                let _ = ShowWindow(existing, SW_RESTORE);
+            }
+            let _ = SetForegroundWindow(existing);
+            return Ok(());
+        }
+
+        let instance = GetModuleHandleW(None)?;
+        let class = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wndproc),
+            hInstance: instance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hIcon: LoadIconW(None, IDI_APPLICATION)?,
+            lpszClassName: CLASS,
+            ..Default::default()
+        };
+        RegisterClassExW(&class);
+
+        let scale = GetDpiForSystem() as f32 / 96.0;
+        let (w, h) = ((WIDTH * scale) as i32, (HEIGHT * scale) as i32);
+        let sw = GetSystemMetrics(SM_CXSCREEN);
+        let sh = GetSystemMetrics(SM_CYSCREEN);
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            CLASS,
+            w!("Ovelo 設定"),
+            // WS_CLIPCHILDREN：Direct2D 畫整個視窗時不要蓋掉輸入框
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            (sw - w) / 2,
+            (sh - h) / 2,
+            w,
+            h,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )?;
+        // 深色標題列，和內容一致
+        let dark: i32 = 1;
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const dark).cast(), size_of::<i32>() as u32);
+
+        // 模式名稱的輸入框：Windows 內建的 EDIT（打字、選字、輸入法都交給系統）
+        let edit = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            w!("EDIT"),
+            None,
+            WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+            0,
+            0,
+            10,
+            10,
+            Some(hwnd),
+            None,
+            Some(instance.into()),
+            None,
+        )?;
+        let font = CreateFontW(
+            -(14.0 * scale) as i32,
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            windows::Win32::Graphics::Gdi::DEFAULT_CHARSET,
+            windows::Win32::Graphics::Gdi::OUT_DEFAULT_PRECIS,
+            windows::Win32::Graphics::Gdi::CLIP_DEFAULT_PRECIS,
+            windows::Win32::Graphics::Gdi::CLEARTYPE_QUALITY,
+            0,
+            w!("Segoe UI Variable Text"),
+        );
+        SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+        // EM_LIMITTEXT（在 Win32_UI_Controls，為一個常數不開整個 feature）
+        const EM_LIMITTEXT: u32 = 0x00C5;
+        SendMessageW(edit, EM_LIMITTEXT, Some(WPARAM(30)), None);
+
+        let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+        let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+        let app = Box::into_raw(Box::new(App {
+            hwnd,
+            factory,
+            dwrite,
+            target: None,
+            view: view::View::load(),
+            scratch: Vec::new(),
+            edit,
+            edit_page: None,
+            font,
+            edit_bg: HBRUSH::default(),
+        }));
+        (*app).edit_bg = CreateSolidBrush(colorref((*app).view.theme().surface));
+        (*app).place_edit();
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            // 在名稱輸入框按 Enter：讓它失去焦點，名稱就會存下
+            if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_RETURN.0 as usize && msg.hwnd == edit {
+                let _ = SetFocus(Some(hwnd));
+                continue;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        drop(Box::from_raw(app));
+    }
+    Ok(())
+}

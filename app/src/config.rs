@@ -18,7 +18,7 @@ use windows::core::PCWSTR;
 const FILE_NAME: &str = "config.toml";
 
 /// 第一次啟動時寫出的預設設定檔。每個選項都附說明，讓使用者打開就知道能改什麼。
-const DEFAULT_CONFIG: &str = r##"# Ovelo 設定檔
+pub const DEFAULT_CONFIG: &str = r##"# Ovelo 設定檔
 # 存檔後會自動套用，不需要重新啟動。寫錯時 Ovelo 會沿用上一次正確的設定，並在面板下方顯示哪一行有問題。
 
 [general]
@@ -47,7 +47,7 @@ enabled = ["clock", "media"]
 
 # 頁面（選用）：把模組分成幾頁，膠囊左邊會出現對應顏色的點點，點一下切換頁面。
 # 有寫 [page.xxx] 時以頁面為準，上面的 enabled 不再使用；最多 4 頁，依檔案中的順序排列。
-# 也可以直接在面板上排：展開後按右鍵進入編輯模式，拖曳模組換位置、拖到點點換頁，會自動存回這裡（註解保留）。
+# 也可以在設定視窗（系統匣「設定…」或面板右上角的齒輪）新增、編輯模式，拖曳模組排列；存回時只改 [page.*] 區段，其他註解保留。
 # [page.work]
 # color = "#34D399"                  # 點點顏色，省略時用強調色
 # modules = ["clock", "notifications"]
@@ -113,6 +113,8 @@ pub struct Config {
 pub struct Page {
     /// 設定檔裡的名稱（`[page.<name>]`）；None 代表沒寫頁面、由 `[modules] enabled` 組成的那一頁。
     pub name: Option<String>,
+    /// 顯示用的名稱（`name = "工作"`），可以是中文；設定視窗用。區段名稱只用英數字當代號。
+    pub label: Option<String>,
     /// 點點顏色（0xRRGGBB）；None 用主題的強調色。
     pub color: Option<u32>,
     pub modules: Vec<String>,
@@ -120,6 +122,9 @@ pub struct Page {
 
 /// 頁面上限：點點排在膠囊左側、品牌名之前，放得下 4 個。
 pub const MAX_PAGES: usize = 4;
+
+/// 每個模式最多幾個模組：展開面板一次最多 3–4 個區塊（CLAUDE.md 第 7 節）。
+pub const MAX_MODULES: usize = 4;
 
 impl Default for Config {
     fn default() -> Self {
@@ -129,7 +134,7 @@ impl Default for Config {
             hide_in_fullscreen: true,
             theme: Theme::default(),
             enabled: vec!["clock".to_owned(), "media".to_owned()],
-            pages: vec![Page { name: None, color: None, modules: vec!["clock".to_owned(), "media".to_owned()] }],
+            pages: vec![Page { name: None, label: None, color: None, modules: vec!["clock".to_owned(), "media".to_owned()] }],
             modules: Table::new("module"),
         }
     }
@@ -174,7 +179,7 @@ pub fn load(path: &Path) -> Result<(Config, Vec<String>), String> {
     Ok(from_table(&root))
 }
 
-fn from_table(root: &Table) -> (Config, Vec<String>) {
+pub(crate) fn from_table(root: &Table) -> (Config, Vec<String>) {
     let mut cfg = Config::default();
     let mut errors = Vec::new();
     let empty = Table::new("");
@@ -222,7 +227,7 @@ fn from_table(root: &Table) -> (Config, Vec<String>) {
             Err(e) => errors.push(e),
         }
     }
-    cfg.pages = vec![Page { name: None, color: None, modules: cfg.enabled.clone() }];
+    cfg.pages = vec![Page { name: None, label: None, color: None, modules: cfg.enabled.clone() }];
     if let Some(pages) = root.table("page") {
         let mut list = Vec::new();
         for name in pages.keys() {
@@ -234,6 +239,13 @@ fn from_table(root: &Table) -> (Config, Vec<String>) {
                 errors.push(format!("頁面最多 {MAX_PAGES} 頁，[page.{name}] 之後的都略過"));
                 break;
             }
+            let label = match t.str("name") {
+                Ok(v) => v.map(str::to_owned),
+                Err(e) => {
+                    errors.push(e);
+                    None
+                }
+            };
             let color = match t.str("color") {
                 Ok(None) => None,
                 Ok(Some(s)) => parse_color(s).or_else(|| {
@@ -246,6 +258,10 @@ fn from_table(root: &Table) -> (Config, Vec<String>) {
                 }
             };
             let modules = match t.str_array("modules") {
+                Ok(Some(m)) if m.len() > MAX_MODULES => {
+                    errors.push(format!("[page.{name}] 最多放 {MAX_MODULES} 個模組，後面的略過"));
+                    m.into_iter().take(MAX_MODULES).map(str::to_owned).collect()
+                }
                 Ok(Some(m)) => m.into_iter().map(str::to_owned).collect(),
                 Ok(None) => Vec::new(),
                 Err(e) => {
@@ -253,7 +269,7 @@ fn from_table(root: &Table) -> (Config, Vec<String>) {
                     Vec::new()
                 }
             };
-            list.push(Page { name: Some(name.to_owned()), color, modules });
+            list.push(Page { name: Some(name.to_owned()), label, color, modules });
         }
         if !list.is_empty() {
             let mut union: Vec<String> = Vec::new();
@@ -287,130 +303,6 @@ pub fn parse_color(s: &str) -> Option<u32> {
         }
         _ => None,
     }
-}
-
-// ── 寫回設定檔 ────────────────────────────────────────────
-//
-// 拖曳排列模組後要把新的順序存回去。只換掉那一個陣列的文字，其他內容（註解、空行、排版、換行字元）原樣保留，
-// 所以不需要引入 toml_edit 之類的 crate。
-
-/// 頁面在設定檔裡對應的區段與欄位：`[page.<name>] modules`，或沒寫頁面時的 `[modules] enabled`。
-pub fn page_location(page: &Page) -> (String, &'static str) {
-    match &page.name {
-        Some(name) => (format!("page.{name}"), "modules"),
-        None => ("modules".to_owned(), "enabled"),
-    }
-}
-
-/// 把 `[section]` 裡的 `key = [...]` 換成 `values`。
-/// key 不存在時加在區段標題的下一行；區段不存在時加在檔案最後。陣列可以跨行、可以有註解。
-pub fn set_array(src: &str, section: &str, key: &str, values: &[String]) -> String {
-    let mut text = String::from("[");
-    for (i, v) in values.iter().enumerate() {
-        if i > 0 {
-            text.push_str(", ");
-        }
-        text.push('"');
-        text.push_str(v);
-        text.push('"');
-    }
-    text.push(']');
-    let nl = if src.contains("\r\n") { "\r\n" } else { "\n" };
-
-    // 逐行找區段，記住每一行在原文中的起點
-    let mut current = String::new();
-    let mut header_end = None;
-    let mut offset = 0;
-    for line in src.split_inclusive('\n') {
-        let start = offset;
-        offset += line.len();
-        let t = line.trim();
-        if t.starts_with('[') && !t.starts_with("[[") {
-            current = t.trim_start_matches('[').split(']').next().unwrap_or("").trim().to_owned();
-            if current == section {
-                header_end = Some(offset);
-            }
-            continue;
-        }
-        if current != section {
-            continue;
-        }
-        let Some(rest) = t.strip_prefix(key) else { continue };
-        if !rest.trim_start().starts_with('=') {
-            continue;
-        }
-        // 找到 key：從 '=' 之後的 '[' 開始，找對應的 ']'（略過字串與註解裡的括號）
-        let eq = start + line.find('=').expect("剛確認過");
-        let Some(open) = src[eq..].find('[').map(|i| eq + i) else { continue };
-        if let Some(close) = matching_bracket(src, open) {
-            let mut out = String::with_capacity(src.len() + text.len());
-            out.push_str(&src[..open]);
-            out.push_str(&text);
-            out.push_str(&src[close + 1..]);
-            return out;
-        }
-    }
-    let line = format!("{key} = {text}{nl}");
-    match header_end {
-        Some(at) => {
-            let mut out = src.to_owned();
-            // 標題是最後一行且沒有換行時先補一個
-            if !out[..at].ends_with('\n') {
-                out.insert_str(at, nl);
-                out.insert_str(at + nl.len(), &line);
-            } else {
-                out.insert_str(at, &line);
-            }
-            out
-        }
-        None => {
-            let mut out = src.to_owned();
-            if !out.is_empty() && !out.ends_with('\n') {
-                out.push_str(nl);
-            }
-            out.push_str(nl);
-            out.push('[');
-            out.push_str(section);
-            out.push(']');
-            out.push_str(nl);
-            out.push_str(&line);
-            out
-        }
-    }
-}
-
-/// `src[open]` 是 '['：回傳對應的 ']' 的位置。
-fn matching_bracket(src: &str, open: usize) -> Option<usize> {
-    let bytes = src.as_bytes();
-    let (mut depth, mut i) = (0usize, open);
-    while i < bytes.len() {
-        match bytes[i] {
-            b'[' => depth += 1,
-            b']' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some(i);
-                }
-            }
-            b'#' => {
-                while i < bytes.len() && bytes[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            q @ (b'"' | b'\'') => {
-                i += 1;
-                while i < bytes.len() && bytes[i] != q {
-                    if q == b'"' && bytes[i] == b'\\' {
-                        i += 1;
-                    }
-                    i += 1;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
 }
 
 /// 開一條背景執行緒監看設定檔所在資料夾；`config.toml` 有變動時送 `msg` 給視窗。
@@ -519,7 +411,7 @@ mod tests {
     fn without_pages_one_page_holds_enabled() {
         let (cfg, errors) = from_table(&parse("[modules]\nenabled = [\"clock\"]\n").unwrap());
         assert!(errors.is_empty());
-        assert_eq!(cfg.pages, vec![Page { name: None, color: None, modules: vec!["clock".into()] }]);
+        assert_eq!(cfg.pages, vec![Page { name: None, label: None, color: None, modules: vec!["clock".into()] }]);
     }
 
     #[test]
@@ -536,6 +428,13 @@ mod tests {
     }
 
     #[test]
+    fn too_many_modules_in_a_page_are_cut() {
+        let (cfg, errors) = from_table(&parse("[page.a]\nmodules = [\"a\", \"b\", \"c\", \"d\", \"e\"]\n").unwrap());
+        assert_eq!(cfg.pages[0].modules.len(), MAX_MODULES);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+    }
+
+    #[test]
     fn too_many_pages_and_bad_color_are_reported() {
         let mut src = String::new();
         for i in 0..6 {
@@ -544,41 +443,6 @@ mod tests {
         let (cfg, errors) = from_table(&parse(&src).unwrap());
         assert_eq!(cfg.pages.len(), MAX_PAGES);
         assert_eq!(errors.len(), MAX_PAGES + 1, "{errors:?}");
-    }
-
-    fn ids(v: &[&str]) -> Vec<String> {
-        v.iter().map(|s| (*s).to_owned()).collect()
-    }
-
-    #[test]
-    fn set_array_keeps_comments_and_layout() {
-        let src = "# 頂端註解\r\n[page.work]\r\ncolor = \"#f00\"  # 紅\r\nmodules = [\"clock\", # 時鐘\r\n  \"media\"]  # 尾巴\r\n\r\n[page.fun]\r\nmodules = [\"bluetooth\"]\r\n";
-        let out = set_array(src, "page.work", "modules", &ids(&["media", "clock"]));
-        assert_eq!(
-            out,
-            "# 頂端註解\r\n[page.work]\r\ncolor = \"#f00\"  # 紅\r\nmodules = [\"media\", \"clock\"]  # 尾巴\r\n\r\n[page.fun]\r\nmodules = [\"bluetooth\"]\r\n"
-        );
-        // 解析回來要一樣
-        let (cfg, errors) = from_table(&parse(&out).unwrap());
-        assert!(errors.is_empty(), "{errors:?}");
-        assert_eq!(cfg.pages[0].modules, ids(&["media", "clock"]));
-        assert_eq!(cfg.pages[1].modules, ids(&["bluetooth"]));
-    }
-
-    #[test]
-    fn set_array_only_touches_named_section() {
-        let src = "[page.a]\nmodules = [\"x\"]\n[page.b]\nmodules = [\"y\"]\n";
-        let out = set_array(src, "page.b", "modules", &ids(&["y", "x"]));
-        assert_eq!(out, "[page.a]\nmodules = [\"x\"]\n[page.b]\nmodules = [\"y\", \"x\"]\n");
-        // 括號出現在字串和註解裡也不會搞錯
-        let tricky = "[modules]\nenabled = [\"a]\", # ] 註解\n \"b\"]\nx = 1\n";
-        assert_eq!(set_array(tricky, "modules", "enabled", &ids(&["b"])), "[modules]\nenabled = [\"b\"]\nx = 1\n");
-    }
-
-    #[test]
-    fn set_array_adds_missing_key_or_section() {
-        assert_eq!(set_array("[page.a]\ncolor = \"#fff\"\n", "page.a", "modules", &ids(&["c"])), "[page.a]\nmodules = [\"c\"]\ncolor = \"#fff\"\n");
-        assert_eq!(set_array("[general]\nx = 1", "modules", "enabled", &ids(&[])), "[general]\nx = 1\n\n[modules]\nenabled = []\n");
     }
 
     #[test]

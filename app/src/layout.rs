@@ -220,6 +220,18 @@ impl Layout {
         }
     }
 
+    /// 品牌列最右邊的設定（齒輪）按鈕（visual 座標，DIP）。只有展開時看得到（在收合膠囊外面）。
+    pub fn gear_dip(&self) -> Rect {
+        let c = self.content;
+        Rect::new(c.x + c.w - 24.0, (COLLAPSED_H - 24.0) / 2.0 + 4.0, 24.0, 24.0)
+    }
+
+    /// 圖釘：在齒輪左邊。
+    pub fn pin_dip(&self) -> Rect {
+        let g = self.gear_dip();
+        Rect::new(g.x - 28.0, g.y, 24.0, 24.0)
+    }
+
     /// 第 `i` 個頁面點點的範圍（visual 座標，DIP）：在收合膠囊左側，第一個就是原本的綠點。
     pub fn dot_dip(&self, i: usize) -> Rect {
         let cap = self.collapsed_dip();

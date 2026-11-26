@@ -56,13 +56,17 @@ Ovelo 是 Windows 10/11 上的頂端動態膠囊（類似動態島）。名字�
   - 理由與數據見 `docs/decisions.md`。
 - **本機 API**：named pipe `\\.\pipe\ovelo`。`ovelo.exe notify "..."` 這類 CLI 指令透過 pipe 傳給執行中的 Ovelo。不開 TCP 埠。
 - **設定**：`%APPDATA%\Ovelo\config.toml`，啟動時讀一次，之後靠檔案變更事件重新載入。
+- **設定視窗**：獨立的程式 `ovelo-settings.exe`（參考 PowerToys 的做法），從系統匣「設定…」或面板的齒輪開啟，**只在打開時執行，關掉就整個結束**，Ovelo 本體不常駐它的任何資源。
+  - 一樣用 Rust + Direct2D 自己畫（不用 GUI 框架），可以載入各模組、用模組自己的 `draw` 畫出真實的面板預覽。因為不常駐，可以用 GPU 繪製。
+  - 改的設定寫進 `config.toml`（只換掉改動的值，註解保留），本體靠檔案變更事件套用；兩個程式之間不需要其他溝通管道。
+  - 需要打字的地方（例如模式名稱）只在設定視窗裡啟用輸入法。
 
 ## 4. 專案結構
 
 ```
 Ovelo/
 ├─ Cargo.toml          # workspace 與 release profile
-├─ app/                # ovelo.exe 主程式：視窗、繪製、動畫、模組調度、設定檔
+├─ app/                # ovelo.exe 主程式：視窗、繪製、動畫、模組調度、設定檔；另有 ovelo-cli、ovelo-settings 兩個執行檔
 ├─ crates/
 │  ├─ api/             # 模組介面（Module、Context、Canvas、設定檔解析），所有模組只依賴它
 │  └─ <模組>/          # 各功能模組（clock、音樂、RustDesk、Claude bridge…），每個模組一個 crate

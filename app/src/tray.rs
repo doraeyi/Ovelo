@@ -16,6 +16,7 @@ use windows::core::{HSTRING, PCWSTR, w};
 
 /// 選單項目。
 pub enum Command {
+    Settings,
     OpenConfig,
     Reload,
     Quit,
@@ -24,6 +25,7 @@ pub enum Command {
 const ID_OPEN: usize = 1;
 const ID_RELOAD: usize = 2;
 const ID_QUIT: usize = 3;
+const ID_SETTINGS: usize = 4;
 
 fn data(hwnd: HWND) -> NOTIFYICONDATAW {
     NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, ..Default::default() }
@@ -64,6 +66,7 @@ pub fn on_event(hwnd: HWND, event: u32) -> Option<Command> {
     }
     unsafe {
         let menu = CreatePopupMenu().ok()?;
+        let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("設定…"));
         let _ = AppendMenuW(menu, MF_STRING, ID_OPEN, w!("開啟設定檔"));
         let _ = AppendMenuW(menu, MF_STRING, ID_RELOAD, w!("重新載入設定"));
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -83,11 +86,27 @@ pub fn on_event(hwnd: HWND, event: u32) -> Option<Command> {
         );
         let _ = DestroyMenu(menu);
         match id.0 as usize {
+            ID_SETTINGS => Some(Command::Settings),
             ID_OPEN => Some(Command::OpenConfig),
             ID_RELOAD => Some(Command::Reload),
             ID_QUIT => Some(Command::Quit),
             _ => None,
         }
+    }
+}
+
+/// 開設定視窗：和 ovelo.exe 放在同一個資料夾的 ovelo-settings.exe（獨立程式，關掉就結束）。
+/// 找不到時退而用記事本開設定檔。
+pub fn open_settings() {
+    let exe = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("ovelo-settings.exe")));
+    match exe {
+        Some(exe) if exe.exists() => {
+            let exe = HSTRING::from(exe.as_os_str());
+            unsafe {
+                ShellExecuteW(None, w!("open"), &exe, PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+            }
+        }
+        _ => open_config(),
     }
 }
 
