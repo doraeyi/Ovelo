@@ -44,7 +44,8 @@ Ovelo 是 Windows 10/11 上的頂端動態膠囊（類似動態島）。名字�
   - 單一行程。主執行緒跑 Win32 訊息迴圈，所有 UI 狀態只在主執行緒上改。
   - 不使用 tokio 或任何 async runtime。需要背景工作的模組開自己的執行緒或使用 WinRT 非同步回呼，結果用 `PostMessage(WM_APP + n)` 丟回主執行緒。
 - **視窗**：
-  - 一個 `WS_POPUP` 視窗，擴充樣式 `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP`。
+  - 主視窗是一個 `WS_POPUP` 視窗，擴充樣式 `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP`。
+  - 另有一個右下角卡片視窗（`show_rich_activity` 搭配 `Placement::BottomRight`），樣式相同，只在顯示卡片時建立、收回後就銷毀，閒置時不存在。
   - 視窗大小固定為「展開後的最大尺寸」，膠囊形狀用 DirectComposition 的 clip 動畫做，**不在動畫中改視窗大小**。
   - 點擊穿透：用 `SetWindowRgn` 設定可點擊範圍，只在動畫開始（展開）和結束（收合）時各改一次（已驗證）。
   - 必須支援 Per-Monitor DPI Awareness V2。
