@@ -26,7 +26,7 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::Ime::ImmDisableIME;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Error, Result, w};
 
@@ -236,7 +236,25 @@ struct App {
     page: usize,
     /// 目前頁面上的模組在 `slots` 裡的索引，依面板上的順序。和 `layout.slots` 一一對應。
     shown: Vec<usize>,
+    /// 編輯模式（在展開的面板上按右鍵）：可以拖曳模組排列、拖到點點換頁。
+    editing: bool,
+    /// 正在拖曳的模組。
+    drag: Option<Drag>,
 }
+
+/// 拖曳中的模組。座標都是 visual 座標（DIP）。
+struct Drag {
+    /// 在 `shown`（也就是面板上）的位置。
+    n: usize,
+    /// 按下的點相對於模組左上角的位移，拖曳時模組跟著游標、不會跳。
+    grab: (f32, f32),
+    /// 按下的位置。移動超過一點點才算開始拖，避免手抖。
+    from: (f32, f32),
+    moved: bool,
+}
+
+/// 移動超過這個距離（DIP）才算拖曳。
+const DRAG_SLOP: f32 = 4.0;
 
 impl App {
     fn new(hwnd: HWND, config: Config, errors: Vec<String>) -> Result<Self> {
@@ -273,6 +291,8 @@ impl App {
             corner: None,
             page: 0,
             shown: Vec::new(),
+            editing: false,
+            drag: None,
         };
         app.apply_config(config, errors, false)?;
         trace::mark("建立模組");
@@ -564,7 +584,9 @@ impl App {
             *d = p.color.unwrap_or(accent);
         }
         let empty = self.shown.is_empty();
-        self.gfx.draw_background(&self.layout, empty, self.error.as_deref(), pinned, &dots[..n], self.page)
+        let editing = self.editing;
+        let backdrop = gfx::Backdrop { empty, error: self.error.as_deref(), pinned, dots: &dots[..n], page: self.page, editing };
+        self.gfx.draw_background(&self.layout, &backdrop)
     }
 
     /// 點了第 `page` 個點點：換成那一頁。離開的模組收到 Hidden、計時器停掉、surface 釋放；
@@ -691,6 +713,10 @@ impl App {
         if let Some(page) = dot {
             return self.switch_page(page);
         }
+        // 編輯模式：模組不接受點擊（按下去是拖曳），點空白處也不收合
+        if self.editing {
+            return Ok(());
+        }
         if let Some(n) = self.layout.slots.iter().position(|r| r.contains(x, y)) {
             let r = self.layout.slots[n];
             self.dispatch(self.shown[n], Event::Click { x: x - r.x, y: y - r.y });
@@ -723,6 +749,171 @@ impl App {
             return self.flush();
         }
         Ok(())
+    }
+
+    // ── 編輯模式與拖曳 ────────────────────────────────────
+
+    /// 右鍵：展開時切換編輯模式（進入時固定面板，避免拖到一半收合）。收合時不做事。
+    fn on_right_click(&mut self) -> Result<()> {
+        if self.target != Target::Expanded {
+            return Ok(());
+        }
+        self.cancel_drag();
+        self.editing = !self.editing;
+        if self.editing {
+            self.kill_timer(TIMER_COLLAPSE);
+            self.pinned = true;
+        }
+        self.draw_background(self.pinned)?;
+        self.relayout_slots()?;
+        self.gfx.commit()
+    }
+
+    fn client_dip(&self, lp: LPARAM) -> (f32, f32) {
+        let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
+        self.layout.client_to_dip(x, y)
+    }
+
+    /// 按下左鍵：編輯模式下按在模組上就準備拖曳。
+    fn on_button_down(&mut self, lp: LPARAM) {
+        if !self.editing || self.target != Target::Expanded {
+            return;
+        }
+        let (x, y) = self.client_dip(lp);
+        if let Some(n) = self.layout.slots.iter().position(|r| r.contains(x, y)) {
+            let r = self.layout.slots[n];
+            self.drag = Some(Drag { n, grab: (x - r.x, y - r.y), from: (x, y), moved: false });
+            // 拖出視窗外也要收到移動和放開
+            unsafe { SetCapture(self.hwnd) };
+        }
+    }
+
+    /// 拖曳中移動：模組跟著游標。只在拖曳期間、每次滑鼠移動才更新（使用者看得到的動作，不是輪詢）。
+    fn on_drag_move(&mut self, lp: LPARAM) -> Result<()> {
+        let (x, y) = self.client_dip(lp);
+        let Some(d) = self.drag.as_mut() else { return Ok(()) };
+        let raise = !d.moved;
+        if !d.moved {
+            if (x - d.from.0).abs() < DRAG_SLOP && (y - d.from.1).abs() < DRAG_SLOP {
+                return Ok(());
+            }
+            d.moved = true;
+        }
+        let (n, grab) = (d.n, d.grab);
+        let slot = &self.slots[self.shown[n]];
+        self.gfx.drag_slot(&slot.visual, &self.layout, x - grab.0, y - grab.1, raise)?;
+        self.gfx.commit()
+    }
+
+    /// 放開：拖到另一頁的點點就移過去；否則依放下的位置重新排序。結果寫回設定檔。
+    fn on_drop(&mut self, lp: LPARAM) -> Result<()> {
+        // 先取出拖曳狀態再放開擷取：ReleaseCapture 會同步送來 WM_CAPTURECHANGED，
+        // 那時 drag 若還在，會被當成「拖曳被打斷」而取消，放下就沒有作用
+        let Some(d) = self.drag.take() else { return Ok(()) };
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        let (x, y) = self.client_dip(lp);
+        if !d.moved {
+            return Ok(());
+        }
+        let id = self.slots[self.shown[d.n]].module.id().to_owned();
+        let pages = self.config.pages.len();
+        let target = if pages > 1 { (0..pages).find(|&i| self.layout.dot_hit(i, x, y)) } else { None };
+        let mut changes = Vec::new();
+        match target {
+            Some(t) if t != self.page => {
+                let mut here = self.config.pages[self.page].modules.clone();
+                here.retain(|m| *m != id);
+                let mut there = self.config.pages[t].modules.clone();
+                if !there.contains(&id) {
+                    there.push(id);
+                }
+                changes.push((self.page, here));
+                changes.push((t, there));
+            }
+            _ => {
+                // 依拖曳後的模組中心，數有幾個其他模組在它左邊，就是新的位置
+                let r = self.layout.slots[d.n];
+                let center = x - d.grab.0 + r.w / 2.0;
+                let mut order: Vec<String> = Vec::new();
+                for (k, rect) in self.layout.slots.iter().enumerate() {
+                    if k != d.n && rect.x + rect.w / 2.0 < center {
+                        order.push(self.slots[self.shown[k]].module.id().to_owned());
+                    }
+                }
+                order.push(id.clone());
+                for (k, _) in self.layout.slots.iter().enumerate() {
+                    let other = self.slots[self.shown[k]].module.id();
+                    if !order.iter().any(|m| m == other) {
+                        order.push(other.to_owned());
+                    }
+                }
+                // 設定裡有、但沒建立起來的模組（例如名稱打錯）留在最後，不要弄丟
+                for m in &self.config.pages[self.page].modules {
+                    if !order.contains(m) {
+                        order.push(m.clone());
+                    }
+                }
+                if order != self.config.pages[self.page].modules {
+                    changes.push((self.page, order));
+                }
+            }
+        }
+        if changes.is_empty() {
+            // 放回原位：位置還原
+            self.relayout_slots()?;
+            return self.gfx.commit();
+        }
+        self.save_pages(&changes)
+    }
+
+    /// 拖曳被打斷（例如別的視窗搶走滑鼠）：放回原位，不存檔。
+    fn cancel_drag(&mut self) {
+        if self.drag.take().is_some() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            let _ = self.relayout_slots().and_then(|()| self.gfx.commit());
+        }
+    }
+
+    /// 把模組放回版面上的位置（不重建 surface、不重畫）。拖曳取消或放回原位時用。
+    fn relayout_slots(&mut self) -> Result<()> {
+        for (n, &i) in self.shown.iter().enumerate() {
+            let r = self.layout.slots[n];
+            self.gfx.drag_slot(&self.slots[i].visual, &self.layout, r.x, r.y, false)?;
+        }
+        Ok(())
+    }
+
+    /// 把頁面的新模組清單寫回設定檔並立即套用。只換掉那幾個陣列的文字，註解與排版原樣保留。
+    /// 立即套用後，設定檔監看隨後送來的通知會看到內容沒變而略過，不會再顯示「設定已套用」。
+    fn save_pages(&mut self, changes: &[(usize, Vec<String>)]) -> Result<()> {
+        let path = config::path();
+        let mut src = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(_) => {
+                self.relayout_slots()?;
+                return self.start_activity("讀不到設定檔，排列沒有存下來".into(), Color::Danger, CONFIG_ERROR_MS);
+            }
+        };
+        for (page, modules) in changes {
+            let (section, key) = config::page_location(&self.config.pages[*page]);
+            src = config::set_array(&src, &section, key, modules);
+        }
+        if std::fs::write(&path, &src).is_err() {
+            self.relayout_slots()?;
+            return self.start_activity("存不了設定檔，排列沒有存下來".into(), Color::Danger, CONFIG_ERROR_MS);
+        }
+        match config::load(&path) {
+            Ok((cfg, errors)) => self.apply_config(cfg, errors, true),
+            Err(e) => {
+                self.error = Some(e);
+                self.relayout()
+            }
+        }
     }
 
     /// 改變固定狀態並重畫背景上的圖釘（不提交）。
@@ -948,6 +1139,8 @@ impl App {
         self.gfx.hide_rich();
         self.corner_destroy();
 
+        self.cancel_drag();
+        self.editing = false;
         self.pinned = false;
         self.target = Target::Collapsed;
         let shape = self.layout.collapsed;
@@ -1022,6 +1215,12 @@ impl App {
     }
 
     fn collapse(&mut self) -> Result<()> {
+        self.cancel_drag();
+        if self.editing {
+            self.editing = false;
+            self.pinned = false;
+            self.draw_background(false)?;
+        }
         self.set_pinned(false)?;
         // 停留型的通知：使用者已經展開看過了，收合時一起收掉
         if self.activity.as_ref().is_some_and(|a| a.sticky) {
@@ -1199,9 +1398,23 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         // 只在需要的分支才取得 &mut App，避免系統同步送來的訊息造成重入。
         match msg {
-            WM_MOUSEMOVE => (*app).on_mouse_move(),
+            WM_MOUSEMOVE => {
+                if (*app).drag.is_some() {
+                    check(hwnd, (*app).on_drag_move(lp));
+                } else {
+                    (*app).on_mouse_move();
+                }
+            }
+            WM_LBUTTONDOWN => (*app).on_button_down(lp),
+            WM_CAPTURECHANGED if (*app).drag.is_some() && HWND(lp.0 as _) != hwnd => (*app).cancel_drag(),
             WM_MOUSELEAVE => (*app).on_mouse_leave(),
-            WM_LBUTTONUP => check(hwnd, (*app).on_click(lp)),
+            WM_LBUTTONUP => {
+                if (*app).drag.is_some() {
+                    check(hwnd, (*app).on_drop(lp));
+                } else {
+                    check(hwnd, (*app).on_click(lp));
+                }
+            }
             WM_MOUSEWHEEL => check(hwnd, (*app).on_wheel(wp, lp)),
             WM_TIMER => check(hwnd, (*app).on_timer(wp.0)),
             WM_APP_WAKE => {
@@ -1263,10 +1476,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_MBUTTONUP if cfg!(debug_assertions) => {
                 let _ = PostMessageW(Some(hwnd), WM_APP_RECOVER, WPARAM(0), LPARAM(0));
             }
-            // 原型階段：右鍵結束程式。
-            WM_RBUTTONUP => {
-                let _ = DestroyWindow(hwnd);
-            }
+            // 右鍵：展開時切換編輯模式（結束程式改到系統匣選單）
+            WM_RBUTTONUP => check(hwnd, (*app).on_right_click()),
             WM_DESTROY => {
                 tray::remove(hwnd);
                 if (*app).appbar {

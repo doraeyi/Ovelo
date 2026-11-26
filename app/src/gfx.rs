@@ -138,6 +138,20 @@ struct LayerVisual {
 }
 
 /// 一個模組（或即時活動）在畫面上的位置與 surface。
+/// 背景上要畫的東西（品牌列、頁面點點、圖釘、提示、錯誤訊息）。
+#[derive(Clone, Copy)]
+pub struct Backdrop<'a> {
+    /// 目前頁面沒有模組：顯示提示文字。
+    pub empty: bool,
+    pub error: Option<&'a str>,
+    pub pinned: bool,
+    /// 各頁面點點的顏色（0xRRGGBB）；只有一頁時就是原本的單一綠點。
+    pub dots: &'a [u32],
+    pub page: usize,
+    /// 編輯模式：品牌列左側顯示操作提示。
+    pub editing: bool,
+}
+
 pub struct SlotVisual {
     visual: IDCompositionVisual2,
     surface: Option<IDCompositionSurface>,
@@ -383,6 +397,19 @@ impl Gfx {
         Ok(())
     }
 
+    /// 拖曳中：把模組移到指定位置（visual 座標，DIP），並放到最上層，蓋過其他模組。
+    pub fn drag_slot(&self, slot: &SlotVisual, l: &Layout, x: f32, y: f32, raise: bool) -> Result<()> {
+        unsafe {
+            if raise {
+                self.content.RemoveVisual(&slot.visual)?;
+                self.content.AddVisual(&slot.visual, true, None)?;
+            }
+            slot.visual.SetOffsetX2((x * l.scale).round())?;
+            slot.visual.SetOffsetY2((y * l.scale).round())?;
+        }
+        Ok(())
+    }
+
     /// 依新版面重建模組的 surface 與位置。內容要另外呼叫 `draw_slot`。
     pub fn place_slot(&self, slot: &mut SlotVisual, l: &Layout, rect: Rect) -> Result<()> {
         let (x, y, w, h) = l.to_px(rect);
@@ -547,15 +574,8 @@ impl Gfx {
     /// `dots`：各頁面點點的顏色（0xRRGGBB），`page`：目前的頁面。只有一頁時就是原本的單一綠點。
     /// 背景只在排版、固定、切換頁面時重畫（使用者操作才發生，不在每幀的路徑上），
     /// 點點顏色由設定檔決定、數量不定，所以在這裡建一支 brush 重複 SetColor，和 draw_border_color 同樣做法。
-    pub fn draw_background(
-        &mut self,
-        l: &Layout,
-        empty: bool,
-        error: Option<&str>,
-        pinned: bool,
-        dots: &[u32],
-        page: usize,
-    ) -> Result<()> {
+    pub fn draw_background(&mut self, l: &Layout, b: &Backdrop) -> Result<()> {
+        let Backdrop { empty, error, pinned, dots, page, editing } = *b;
         let surface = unsafe {
             let surface = self.r.surface(l.surf_w, l.surf_h)?;
             self.content.SetContent(&surface)?;
@@ -590,6 +610,11 @@ impl Gfx {
                 }
             }
             c.text("Ovelo", cap, TextStyle::Label, Color::Text, Align::Center);
+            if editing {
+                // 編輯模式提示：放在品牌列左側（收合膠囊以外、面板最左邊的空間）
+                let hint = Rect::new(content.x, (cap.h - 20.0) / 2.0 + 4.0, cap.x - content.x - 8.0, 20.0);
+                c.text("拖曳排列・右鍵完成", hint, TextStyle::Small, Color::Accent, Align::Leading);
+            }
             if pinned {
                 // Segoe Fluent Icons「Pinned」，放在面板右上角、與品牌列同高
                 let pin = Rect::new(content.x + content.w - 24.0, (cap.h - 24.0) / 2.0 + 4.0, 24.0, 24.0);
