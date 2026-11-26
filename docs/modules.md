@@ -98,7 +98,7 @@ fn draw_activity(&mut self, c: &mut Canvas) {
 - `Capsule`：膠囊往下展開成卡片（上面的規則）。
 - `BottomRight`：主工作列所在螢幕的右下角（工作區域內，避開工作列；工作列在左、上、右或自動隱藏都會處理），
   核心另外建一個小視窗，**需要時才建立、收回後銷毀**。面板展開中也會顯示、不被新的即時活動取代、點一下就收回；全螢幕期間同樣丟棄。
-- 模組只選位置，視窗、動畫、定位都由核心負責。建議做成設定（例如藍牙的 `card_position = "top" | "bottom_right"`）。
+- 模組只選位置，視窗、動畫、定位都由核心負責。藍牙模組固定用 `Placement::BottomRight`。
 
 #### 會動的零件（`activity_layers` + `Intro`）
 

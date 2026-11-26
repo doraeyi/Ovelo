@@ -81,8 +81,6 @@ pub struct Bluetooth {
     card_data: Card,
     /// 卡片的零件（盒蓋、耳機、電量填色），電量改變時跟著 card_data 更新。
     card_layers: [Layer; 2],
-    /// 卡片顯示在膠囊（"top"）或右下角（"bottom_right"）。
-    card_position: Placement,
 }
 
 /// AirPods 卡片顯示多久。
@@ -229,7 +227,6 @@ impl Bluetooth {
             card: true,
             card_data: Card::default(),
             card_layers: card_layers(),
-            card_position: Placement::Capsule,
         }
     }
 
@@ -364,7 +361,7 @@ impl Bluetooth {
                     // 有左右耳電量：用卡片（左耳、右耳、充電盒三個電量環）
                     Some(p) if self.notify && self.card => {
                         self.card_data.set(&r.name, "已連線", &p, self.low_battery);
-                        cx.show_rich_activity(CARD_MS, self.card_position);
+                        cx.show_rich_activity(CARD_MS, Placement::BottomRight);
                     }
                     _ => {
                         logic::activity(&mut self.msg, &r.name, "已連線", r.battery, pods.as_ref());
@@ -396,7 +393,7 @@ impl Bluetooth {
                     "未連線"
                 };
                 self.card_data.set(&self.rows[i].name, status, &p, self.low_battery);
-                cx.show_rich_activity(CARD_MS, self.card_position);
+                cx.show_rich_activity(CARD_MS, Placement::BottomRight);
             }
             if connect {
                 // 背景自動連線不標「連線中…」：沒被接受（耳機被別台佔著、又收回盒子）時沒有事件能把標記清掉
@@ -525,15 +522,6 @@ impl Module for Bluetooth {
         }
         let notify = table.bool("notify")?.unwrap_or(true);
         let card = table.bool("card")?.unwrap_or(true);
-        let card_position = match table.str("card_position")?.unwrap_or("top") {
-            "top" => Placement::Capsule,
-            "bottom_right" => Placement::BottomRight,
-            other => {
-                return Err(format!(
-                    "module.bluetooth.card_position 只能是 \"top\" 或 \"bottom_right\"，不是 \"{other}\""
-                ));
-            }
-        };
         let auto_connect = table.bool("auto_connect")?.unwrap_or(true);
         let low_latency = table.bool("low_latency")?.unwrap_or(false);
         let ear_detection = table.bool("ear_detection")?.unwrap_or(false);
@@ -542,7 +530,6 @@ impl Module for Bluetooth {
         self.rssi_min = rssi as i32;
         self.notify = notify;
         self.card = card;
-        self.card_position = card_position;
         self.auto_connect = auto_connect;
         self.low_latency = low_latency;
         self.ear_detection = ear_detection;
@@ -586,7 +573,7 @@ impl Module for Bluetooth {
             let part = |level, charging| logic::Part { level: Some(level), charging };
             let p = logic::Pods { model: 0x2014, left: part(80, false), right: part(75, false), case: part(40, true) };
             self.card_data.set("AirPods Pro（示範）", "", &p, self.low_battery);
-            cx.show_rich_activity(CARD_MS, self.card_position);
+            cx.show_rich_activity(CARD_MS, Placement::BottomRight);
         }
     }
 

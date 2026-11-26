@@ -470,7 +470,7 @@ underrun 後由音訊引擎自己補靜音，串流維持 running，藍牙音訊
 
 **做了什麼**
 - `show_rich_activity` 多一個 `Placement`：`Capsule`（原本的膠囊卡片）或 `BottomRight`（核心另開的小視窗，`app/src/corner.rs`）。
-  模組只選位置；藍牙模組以 `card_position`（預設 `"top"`）設定。
+  模組只選位置；藍牙模組原本以 `card_position` 設定，2026-11-26 起固定為右下角（見下方）。
 - 卡片零件動畫：`Module::activity_layers` 回傳 `Layer { rect, intro }`，核心各畫一次後交給 DComp 播 `Intro`（Rise／Grow／Lift／Frames）。
 - AirPods 卡片照 iPhone 的樣子：左邊一對耳機、右邊充電盒持續旋轉，下面各一個電量圓環（耳機取左右耳較低者）。
   旋轉圖是兩張 96 格（每列 12 格）的 sprite sheet（`crates/bluetooth/assets/pro_buds.png`、`pro_case.png`，共 740 KB 內嵌），
@@ -501,3 +501,7 @@ underrun 後由音訊引擎自己補靜音，串流維持 running，藍牙音訊
 **為什麼放棄**：Chrome 有原生的視窗遮蔽偵測，視窗被完全蓋住或最小化時就停止繪製，縮圖變白。使用者要的正是「Chrome 縮小或被蓋住時也能在 Ovelo 看影片」，所以核心需求做不到。OnTopReplica、PiP-Tool 也有同樣限制。繞過的方法只有瀏覽器擴充功能，但使用者不上架、也不要求使用者開開發人員模式，因此不採用。
 
 **程式碼保留在**：標籤 `archive/lazy-mode`（3c6a695），含 `docs/lazy-mode/` 原型筆記。
+
+## 2026-11-26　AirPods 卡片只留右下角
+
+使用者最後要的是右下角的 iPhone 風格卡片，膠囊下方的版本不再使用。移除藍牙模組的 `card_position` 設定，固定呼叫 `show_rich_activity(.., Placement::BottomRight)`，少一個要維護的路徑。核心的 `Placement::Capsule` 是通用 API，保留給其他模組。舊設定檔裡若還有 `card_position` 會被忽略。
