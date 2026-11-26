@@ -528,7 +528,7 @@ underrun 後由音訊引擎自己補靜音，串流維持 running，藍牙音訊
 - `RemoveNotification(id)` 未打包可用（已驗證：移除 6 則 PowerShell 測試通知，回傳成功）。「全部清除」用逐一移除面板上看得到的那些，不呼叫 `ClearNotifications`，避免刪掉讀取之後才進來、使用者還沒看過的通知。`ClearNotifications` 未測。
 
 **決定（2026-11-26，使用者選 1）**：`crates/notifications` 只在展開面板時讀清單。背景執行緒停在 `recv()`，第一次展開才建立；圖示用 `AppDisplayInfo.GetLogo` + WIC 解碼成 48 px，每個 App 只解碼一次。點通知用 `ShellExecute("shell:AppsFolder\<AUMID>")` 把 App 叫到前景（待實測：AUMID 沒有對應開始功能表捷徑的 App 可能叫不起來）。
-Ovelo 自己的通知：外部程式用 `send` 送給 `notifications` 模組會進清單；`ovelo-cli notify` 要進清單需要核心把通知轉給模組，屬於核心介面變更，待主 session 決定。
+Ovelo 自己的通知：外部程式用 `send` 送給 `notifications` 模組會進清單；`ovelo-cli notify` 也會進清單：核心處理 notify 時，把同一則請求（`cmd = "notify"`）用 `deliver` 轉給 `notifications` 模組，模組只收進清單、不再顯示即時活動（避免跳兩次）；沒啟用通知列時直接略過（2026-11-26 使用者同意，已實測）。
 
 **LINE 收不到（2026-11-26 已驗證）**：LINE 電腦版（`%LOCALAPPDATA%\LINE\bin\current\LINE.exe`）用自己畫的右下角彈出視窗，不走 Windows 通知，所以通知中心裡沒有它（當下清單只有 Claude、Outlook、Discord、系統列印通知）。`UserNotificationListener` 讀不到。可能的替代：用 `SetWinEventHook` 只監看 LINE 行程的視窗出現，再用 UI Automation 讀彈出視窗的文字。待原型驗證：彈出視窗的文字是否讀得到、LINE 改版是否容易壞。
 

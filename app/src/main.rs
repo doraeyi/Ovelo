@@ -1102,6 +1102,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 for item in ipc::take_inbound() {
                     match item {
                         ipc::Inbound::Notice(n) => {
+                            // 同一則通知也放進通知列模組的清單（模組看到 cmd = "notify" 就只收進清單、不再顯示即時活動）。
+                            // 沒啟用通知列時 deliver 直接略過。用 encode 產生和管道請求相同的格式，再解析成 Table。
+                            if let Ok(data) = ovelo_api::config::parse(&ipc::encode(&ipc::Request::Notify(n.clone()))) {
+                                check(hwnd, (*app).deliver("notifications", &data));
+                            }
                             let color = if n.danger { Color::Danger } else { Color::Accent };
                             check(hwnd, (*app).start_activity(n.text, color, n.duration_ms));
                         }
