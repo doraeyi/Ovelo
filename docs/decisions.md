@@ -493,3 +493,11 @@ underrun 後由音訊引擎自己補靜音，串流維持 running，藍牙音訊
   所以卡片視窗銷毀後呼叫 `ID2D1Device::ClearResources(0)` + `IDXGIDevice3::Trim()`，實測回到 9.5 MB（與閒置相同）。
 - sprite 只在畫卡片時用 WIC 解碼、畫進 surface 後即丟，閒置時不占記憶體。
 - 全螢幕時兩種位置都不顯示；進入全螢幕時右下角視窗直接銷毀。
+
+## 2026-11-26　偷懶模式（子母畫面）：放棄
+
+**做了什麼**：原型用 `DwmRegisterThumbnail` 把 Chrome 的影片區域縮圖放進 Ovelo，以 `PrintWindow` 抓畫面、8×8 格亮度差自動找影片位置，也做了手動框選。CPU 0、點擊與框選都正常。
+
+**為什麼放棄**：Chrome 有原生的視窗遮蔽偵測，視窗被完全蓋住或最小化時就停止繪製，縮圖變白。使用者要的正是「Chrome 縮小或被蓋住時也能在 Ovelo 看影片」，所以核心需求做不到。OnTopReplica、PiP-Tool 也有同樣限制。繞過的方法只有瀏覽器擴充功能，但使用者不上架、也不要求使用者開開發人員模式，因此不採用。
+
+**程式碼保留在**：標籤 `archive/lazy-mode`（3c6a695），含 `docs/lazy-mode/` 原型筆記。
