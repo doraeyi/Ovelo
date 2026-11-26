@@ -1,0 +1,100 @@
+//! 系統匣圖示：在還沒有設定頁之前，給使用者一個找得到的入口（開啟設定檔、重新載入、結束）。
+//!
+//! 只用 `Shell_NotifyIconW`，事件由檔案總管送到主視窗（`WM_APP_TRAY`），平常不喚醒、不佔 CPU。
+//! 檔案總管重新啟動時圖示會消失，主視窗收到 `TaskbarCreated` 時呼叫 [`add`] 重新加入。
+
+use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::UI::Shell::{
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
+    ShellExecuteW, Shell_NotifyIconW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, IDI_APPLICATION, LoadIconW, MF_SEPARATOR, MF_STRING,
+    SW_SHOWNORMAL, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+};
+use windows::core::{HSTRING, PCWSTR, w};
+
+/// 選單項目。
+pub enum Command {
+    OpenConfig,
+    Reload,
+    Quit,
+}
+
+const ID_OPEN: usize = 1;
+const ID_RELOAD: usize = 2;
+const ID_QUIT: usize = 3;
+
+fn data(hwnd: HWND) -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, ..Default::default() }
+}
+
+/// 加入圖示。`msg`：滑鼠事件送到主視窗時用的訊息編號。失敗（例如檔案總管還沒啟動）不影響執行。
+pub fn add(hwnd: HWND, msg: u32) {
+    let mut d = data(hwnd);
+    d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    d.uCallbackMessage = msg;
+    // 還沒有自己的圖示資源，先用系統的應用程式圖示（待補 .ico）
+    d.hIcon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
+    let tip: Vec<u16> = "Ovelo".encode_utf16().collect();
+    d.szTip[..tip.len()].copy_from_slice(&tip);
+    unsafe {
+        if Shell_NotifyIconW(NIM_ADD, &d).as_bool() {
+            // 版本 4：右鍵送 WM_CONTEXTMENU、左鍵送 NIN_SELECT，放在 lParam 的低 16 位元
+            d.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+            let _ = Shell_NotifyIconW(NIM_SETVERSION, &d);
+        }
+    }
+}
+
+pub fn remove(hwnd: HWND) {
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_DELETE, &data(hwnd));
+    }
+}
+
+/// 圖示被點了：`event` 是 lParam 的低 16 位元。左鍵或右鍵都顯示選單，回傳使用者選的項目。
+pub fn on_event(hwnd: HWND, event: u32) -> Option<Command> {
+    // WM_CONTEXTMENU、NIN_SELECT（WM_USER）、NIN_KEYSELECT（WM_USER + 1）
+    const WM_CONTEXTMENU: u32 = 0x007B;
+    const NIN_SELECT: u32 = 0x0400;
+    const NIN_KEYSELECT: u32 = 0x0401;
+    if !matches!(event, WM_CONTEXTMENU | NIN_SELECT | NIN_KEYSELECT) {
+        return None;
+    }
+    unsafe {
+        let menu = CreatePopupMenu().ok()?;
+        let _ = AppendMenuW(menu, MF_STRING, ID_OPEN, w!("開啟設定檔"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_RELOAD, w!("重新載入設定"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, w!("結束 Ovelo"));
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        // 規定要先把擁有者設為前景視窗，否則點選單外面時選單不會關掉
+        let _ = SetForegroundWindow(hwnd);
+        let id = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | TPM_BOTTOMALIGN,
+            pt.x,
+            pt.y,
+            None,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
+        match id.0 as usize {
+            ID_OPEN => Some(Command::OpenConfig),
+            ID_RELOAD => Some(Command::Reload),
+            ID_QUIT => Some(Command::Quit),
+            _ => None,
+        }
+    }
+}
+
+/// 用記事本開設定檔（.toml 不一定有預設的開啟程式）。
+pub fn open_config() {
+    let path = HSTRING::from(crate::config::path().as_os_str());
+    unsafe {
+        ShellExecuteW(None, w!("open"), w!("notepad.exe"), &path, PCWSTR::null(), SW_SHOWNORMAL);
+    }
+}

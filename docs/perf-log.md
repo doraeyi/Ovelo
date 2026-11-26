@@ -31,3 +31,4 @@
 
 > 通知列這筆：啟動 484 ms 是剛編譯完第一次執行（防毒掃描），未重量。另外實測展開一次面板（讀到 28 則通知，Claude 圖示解碼成功）再收起：Private Working Set 12.04 MB（WinRT 通知堆疊、WIC 與圖示，未展開時 6.71 MB），之後 30 秒 CPU 15.6 ms（Windows CPU 時間的最小單位，即 1 次喚醒，未確認來源），執行緒 16。
 | 2026-11-26 14:20 | 3fad922* | 166–484 | 6.62–6.81 | 0 / 60s（4 次中 3 次；另 1 次 62.5） | 1.4 | 13–16 / 208–210 | 通知列 + LINE 彈出視窗偵測（全域 EVENT_OBJECT_SHOW）；啟用 clock、notifications，臨時設定檔，面板從未展開。閒置 CPU 62.5 ms 只出現在第一次，推測是量測期間其他程式顯示視窗喚醒 hook（每次只比對標題），之後 3 次與 line = false 皆為 0。註：measure.ps1 -NoLog 的實際輸出，手動合併寫入 |
+| 2026-11-26 15:20 | aed74ae* | 237 | 9.16 | 0 / 60s | 1.41 | 18 / 347 | 頁面（點點切換，[page.*]）；使用者設定：clock、media、notifications、bluetooth 分兩頁，面板從未展開。上一筆 6.6–6.8 MB 只啟用 clock、notifications，不可直接比較；與同樣啟用 bluetooth 的 11-25 那筆（9.66 MB）相比沒有增加。其他頁的模組不建立 surface。註：measure.ps1 -NoLog 的實際輸出，手動寫入 |

@@ -18,7 +18,7 @@ use ovelo_api::{Align, Canvas, Color, Intro, Module, Rect, Resources, Size, Text
 use windows::Win32::Foundation::{HMODULE, HWND, POINT};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+    D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_ROUNDED_RECT, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
     D2D1CreateFactory, ID2D1Device, ID2D1DeviceContext, ID2D1Factory1,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
@@ -376,6 +376,13 @@ impl Gfx {
         }
     }
 
+    /// 模組不在目前的頁面：拿掉內容並釋放 surface（不佔記憶體），切回來時 `place_slot` 再建。
+    pub fn park_slot(&self, slot: &mut SlotVisual) -> Result<()> {
+        unsafe { slot.visual.SetContent(None)? };
+        slot.surface = None;
+        Ok(())
+    }
+
     /// 依新版面重建模組的 surface 與位置。內容要另外呼叫 `draw_slot`。
     pub fn place_slot(&self, slot: &mut SlotVisual, l: &Layout, rect: Rect) -> Result<()> {
         let (x, y, w, h) = l.to_px(rect);
@@ -537,7 +544,18 @@ impl Gfx {
 
     /// 背景：底色、品牌列、空狀態提示、錯誤訊息；並更新邊框大小。只在排版或設定改變時重畫。
     /// `pinned`：面板被使用者固定住時，右上角畫一個圖釘。
-    pub fn draw_background(&mut self, l: &Layout, empty: bool, error: Option<&str>, pinned: bool) -> Result<()> {
+    /// `dots`：各頁面點點的顏色（0xRRGGBB），`page`：目前的頁面。只有一頁時就是原本的單一綠點。
+    /// 背景只在排版、固定、切換頁面時重畫（使用者操作才發生，不在每幀的路徑上），
+    /// 點點顏色由設定檔決定、數量不定，所以在這裡建一支 brush 重複 SetColor，和 draw_border_color 同樣做法。
+    pub fn draw_background(
+        &mut self,
+        l: &Layout,
+        empty: bool,
+        error: Option<&str>,
+        pinned: bool,
+        dots: &[u32],
+        page: usize,
+    ) -> Result<()> {
         let surface = unsafe {
             let surface = self.r.surface(l.surf_w, l.surf_h)?;
             self.content.SetContent(&surface)?;
@@ -554,8 +572,23 @@ impl Gfx {
             // 整塊填滿底色（包含回彈用的邊距），形狀交給 clip 決定。
             c.fill(Rect::new(0.0, 0.0, size.w, size.h), Color::Background, 0.0);
             // 收合時看得到的部分：綠點 + 品牌名，置中在膠囊裡。
-            let dot = 7.0;
-            c.fill(Rect::new(cap.x + 16.0, (cap.h - dot) / 2.0, dot, dot), Color::Accent, dot / 2.0);
+            if let Ok(brush) = unsafe { c.d2d().CreateSolidColorBrush(&ovelo_api::rgb(0), None) } {
+                let (ox, oy) = c.origin();
+                for (i, &color) in dots.iter().enumerate() {
+                    let d = l.dot_dip(i);
+                    // 目前的頁面實心；其他頁面淡一點，看得出有幾頁又不搶眼
+                    let mut rgba = ovelo_api::rgb(color);
+                    if i != page {
+                        rgba.a = 0.35;
+                    }
+                    let r = crate::layout::DOT / 2.0;
+                    unsafe {
+                        brush.SetColor(&rgba);
+                        let rect = D2D_RECT_F { left: ox + d.x, top: oy + d.y, right: ox + d.x + d.w, bottom: oy + d.y + d.h };
+                        c.d2d().FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: r, radiusY: r }, &brush);
+                    }
+                }
+            }
             c.text("Ovelo", cap, TextStyle::Label, Color::Text, Align::Center);
             if pinned {
                 // Segoe Fluent Icons「Pinned」，放在面板右上角、與品牌列同高

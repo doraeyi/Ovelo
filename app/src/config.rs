@@ -45,6 +45,15 @@ border = "#34343E"      # 膠囊外圈細邊框，深色桌布上靠它辨識；
 # ime（輸入法中／英：收合膠囊右側顯示「中」「英」，切換程式或輸入框時更新；同一程式內按 Shift 要等下次切換才更新）
 enabled = ["clock", "media"]
 
+# 頁面（選用）：把模組分成幾頁，膠囊左邊會出現對應顏色的點點，點一下切換頁面。
+# 有寫 [page.xxx] 時以頁面為準，上面的 enabled 不再使用；最多 4 頁，依檔案中的順序排列。
+# [page.work]
+# color = "#34D399"                  # 點點顏色，省略時用強調色
+# modules = ["clock", "notifications"]
+# [page.music]
+# color = "#60A5FA"
+# modules = ["media", "bluetooth"]
+
 [module.clock]
 hour12 = false      # true：12 小時制（下午 3:05）；false：24 小時制（15:05）
 show_date = true    # 是否顯示日期與星期
@@ -90,10 +99,24 @@ pub struct Config {
     pub leave_delay_ms: u32,
     pub hide_in_fullscreen: bool,
     pub theme: Theme,
+    /// 所有要建立的模組（有頁面時是各頁模組的聯集，依第一次出現的順序）。
     pub enabled: Vec<String>,
+    /// 頁面。沒寫 `[page.*]` 時只有一頁，內容就是 `enabled`。
+    pub pages: Vec<Page>,
     /// `[module]` 區段，底下是各模組的 `[module.<id>]`。
     pub modules: Table,
 }
+
+/// 一個頁面：膠囊上的一個點點。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Page {
+    /// 點點顏色（0xRRGGBB）；None 用主題的強調色。
+    pub color: Option<u32>,
+    pub modules: Vec<String>,
+}
+
+/// 頁面上限：點點排在膠囊左側、品牌名之前，放得下 4 個。
+pub const MAX_PAGES: usize = 4;
 
 impl Default for Config {
     fn default() -> Self {
@@ -103,6 +126,7 @@ impl Default for Config {
             hide_in_fullscreen: true,
             theme: Theme::default(),
             enabled: vec!["clock".to_owned(), "media".to_owned()],
+            pages: vec![Page { color: None, modules: vec!["clock".to_owned(), "media".to_owned()] }],
             modules: Table::new("module"),
         }
     }
@@ -193,6 +217,50 @@ fn from_table(root: &Table) -> (Config, Vec<String>) {
             Ok(Some(list)) => cfg.enabled = list.into_iter().map(str::to_owned).collect(),
             Ok(None) => {}
             Err(e) => errors.push(e),
+        }
+    }
+    cfg.pages = vec![Page { color: None, modules: cfg.enabled.clone() }];
+    if let Some(pages) = root.table("page") {
+        let mut list = Vec::new();
+        for name in pages.keys() {
+            let Some(t) = pages.table(name) else {
+                errors.push(format!("[page] 底下的「{name}」應該寫成 [page.{name}] 區段"));
+                continue;
+            };
+            if list.len() == MAX_PAGES {
+                errors.push(format!("頁面最多 {MAX_PAGES} 頁，[page.{name}] 之後的都略過"));
+                break;
+            }
+            let color = match t.str("color") {
+                Ok(None) => None,
+                Ok(Some(s)) => parse_color(s).or_else(|| {
+                    errors.push(format!("[page.{name}] color = \"{s}\" 不是合法的顏色，請用 \"#RRGGBB\""));
+                    None
+                }),
+                Err(e) => {
+                    errors.push(e);
+                    None
+                }
+            };
+            let modules = match t.str_array("modules") {
+                Ok(Some(m)) => m.into_iter().map(str::to_owned).collect(),
+                Ok(None) => Vec::new(),
+                Err(e) => {
+                    errors.push(e);
+                    Vec::new()
+                }
+            };
+            list.push(Page { color, modules });
+        }
+        if !list.is_empty() {
+            let mut union: Vec<String> = Vec::new();
+            for id in list.iter().flat_map(|p| &p.modules) {
+                if !union.contains(id) {
+                    union.push(id.clone());
+                }
+            }
+            cfg.enabled = union;
+            cfg.pages = list;
         }
     }
     if let Some(m) = root.table("module") {
@@ -318,6 +386,37 @@ mod tests {
         assert_eq!(errors.len(), 3, "{errors:?}");
         assert_eq!(cfg.hover_delay_ms, 120);
         assert_eq!(cfg.theme.accent, Theme::default().accent);
+    }
+
+    #[test]
+    fn without_pages_one_page_holds_enabled() {
+        let (cfg, errors) = from_table(&parse("[modules]\nenabled = [\"clock\"]\n").unwrap());
+        assert!(errors.is_empty());
+        assert_eq!(cfg.pages, vec![Page { color: None, modules: vec!["clock".into()] }]);
+    }
+
+    #[test]
+    fn pages_in_file_order_and_enabled_is_union() {
+        let src = "[modules]\nenabled = [\"apps\"]\n\
+                   [page.work]\ncolor = \"#f00\"\nmodules = [\"clock\", \"notifications\"]\n\
+                   [page.fun]\nmodules = [\"media\", \"clock\"]\n";
+        let (cfg, errors) = from_table(&parse(src).unwrap());
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(cfg.pages.len(), 2);
+        assert_eq!(cfg.pages[0].color, Some(0xFF0000));
+        assert_eq!(cfg.pages[1].color, None);
+        assert_eq!(cfg.enabled, ["clock", "notifications", "media"]);
+    }
+
+    #[test]
+    fn too_many_pages_and_bad_color_are_reported() {
+        let mut src = String::new();
+        for i in 0..6 {
+            src.push_str(&format!("[page.p{i}]\nmodules = [\"clock\"]\ncolor = \"nope\"\n"));
+        }
+        let (cfg, errors) = from_table(&parse(&src).unwrap());
+        assert_eq!(cfg.pages.len(), MAX_PAGES);
+        assert_eq!(errors.len(), MAX_PAGES + 1, "{errors:?}");
     }
 
     #[test]

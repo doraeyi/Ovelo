@@ -10,6 +10,7 @@ mod layout;
 mod modules;
 mod spring;
 mod trace;
+mod tray;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Instant;
@@ -31,7 +32,7 @@ use windows::core::{Error, Result, w};
 
 use config::Config;
 use gfx::{Gfx, SlotVisual};
-use layout::{Layout, Shape};
+use layout::{Layout, Shape, panel_size};
 use spring::{Spring, Track};
 
 // ── 互動參數 ─────────────────────────────────────────────
@@ -71,6 +72,8 @@ const WM_APP_APPBAR: u32 = WM_APP + 5;
 const WM_APP_NOTIFY: u32 = WM_APP + 6;
 /// 右下角卡片被點了：收回。
 const WM_APP_CORNER_CLICK: u32 = WM_APP + 7;
+/// 系統匣圖示的滑鼠事件。
+const WM_APP_TRAY: u32 = WM_APP + 8;
 /// 檔案總管重新啟動時系統廣播的訊息 id（執行時才知道），收到要重新註冊 AppBar。
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 /// 全螢幕期間累積的通知，離開後的摘要顯示多久。
@@ -229,6 +232,10 @@ struct App {
     badge_owner: Option<usize>,
     /// 右下角卡片視窗（只在顯示期間存在）。
     corner: Option<CornerCard>,
+    /// 目前的頁面（`config.pages` 的索引）。只靠使用者點膠囊上的點點切換，不記到下次啟動。
+    page: usize,
+    /// 目前頁面上的模組在 `slots` 裡的索引，依面板上的順序。和 `layout.slots` 一一對應。
+    shown: Vec<usize>,
 }
 
 impl App {
@@ -238,7 +245,7 @@ impl App {
         let mut app = App {
             hwnd,
             gfx,
-            layout: Layout::compute(RECT::default(), 96, &[], false),
+            layout: Layout::compute(RECT::default(), 96, &[], false, ovelo_api::Size::default()),
             config: Config::default(),
             error: None,
             slots: Vec::new(),
@@ -264,6 +271,8 @@ impl App {
             badge_dirty: false,
             badge_owner: None,
             corner: None,
+            page: 0,
+            shown: Vec::new(),
         };
         app.apply_config(config, errors, false)?;
         trace::mark("建立模組");
@@ -317,14 +326,17 @@ impl App {
             n => Some(format!("{}（還有 {} 個問題）", errors.swap_remove(0), n - 1)),
         };
         self.config = cfg;
+        self.page = self.page.min(self.config.pages.len().saturating_sub(1));
+        self.sync_shown();
         self.sync_fullscreen_watch()?;
 
         if relayout {
             self.relayout()?;
             // 新加入的模組要馬上收到第一個事件（開著是 Shown，收著是 Hidden），
             // 才能取得 Waker、啟動背景工作；否則要等使用者展開過一次面板才會開始運作
-            let event = if self.visible { Event::Shown } else { Event::Hidden };
             for token in fresh {
+                let on_page = self.shown.iter().any(|&i| self.slots[i].token == token);
+                let event = if self.visible && on_page { Event::Shown } else { Event::Hidden };
                 self.dispatch_token(token, event);
             }
             self.flush()?;
@@ -375,15 +387,33 @@ impl App {
             let (mut dpi_x, mut dpi_y) = (96, 96);
             GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)?;
 
-            let sizes: Vec<_> = self.slots.iter().map(|s| s.module.size()).collect();
-            self.layout = Layout::compute(info.rcMonitor, dpi_x, &sizes, self.error.is_some());
+            // 視窗要放得下最大的那一頁：切換頁面時只播 clip 動畫，不改視窗大小
+            let footer = self.error.is_some();
+            let mut room = ovelo_api::Size::default();
+            for page in &self.config.pages {
+                let sizes: Vec<_> = page
+                    .modules
+                    .iter()
+                    .filter_map(|id| self.slots.iter().find(|s| s.module.id() == id))
+                    .map(|s| s.module.size())
+                    .collect();
+                let p = panel_size(&sizes, footer);
+                room = ovelo_api::Size { w: room.w.max(p.w), h: room.h.max(p.h) };
+            }
+            let sizes: Vec<_> = self.shown.iter().map(|&i| self.slots[i].module.size()).collect();
+            self.layout = Layout::compute(info.rcMonitor, dpi_x, &sizes, footer, room);
             let l = &self.layout;
             SetWindowPos(self.hwnd, Some(HWND_TOPMOST), l.win_x, l.win_y, l.win_w, l.win_h, SWP_NOACTIVATE)?;
         }
-        self.gfx.draw_background(&self.layout, self.slots.is_empty(), self.error.as_deref(), self.pinned)?;
-        for (slot, rect) in self.slots.iter_mut().zip(&self.layout.slots) {
-            self.gfx.place_slot(&mut slot.visual, &self.layout, *rect)?;
-            slot.dirty = true;
+        self.draw_background(self.pinned)?;
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            match self.shown.iter().position(|&s| s == i) {
+                Some(n) => {
+                    self.gfx.place_slot(&mut slot.visual, &self.layout, self.layout.slots[n])?;
+                    slot.dirty = true;
+                }
+                None => self.gfx.park_slot(&mut slot.visual)?,
+            }
         }
         self.draw_dirty()?;
         self.gfx.place_activity(&self.layout)?;
@@ -450,11 +480,12 @@ impl App {
     // ── 模組 ──────────────────────────────────────────────
 
     fn dispatch(&mut self, index: usize, event: Event) {
+        let visible = self.visible && self.shown.contains(&index);
         let slot = &mut self.slots[index];
         let mut cx = ModuleCx {
             hwnd: self.hwnd,
             token: slot.token,
-            visible: self.visible,
+            visible,
             dirty: &mut slot.dirty,
             timers: &mut slot.timers,
             activity: &mut self.pending_activity,
@@ -468,13 +499,15 @@ impl App {
 
     /// 把本機 API 收到的資料交給指定模組。模組沒有啟用時直接忽略。
     fn deliver(&mut self, module_id: &str, data: &ovelo_api::Table) -> Result<()> {
-        let Some(slot) = self.slots.iter_mut().find(|s| s.module.id() == module_id) else {
+        let Some(index) = self.slots.iter().position(|s| s.module.id() == module_id) else {
             return Ok(());
         };
+        let visible = self.visible && self.shown.contains(&index);
+        let slot = &mut self.slots[index];
         let mut cx = ModuleCx {
             hwnd: self.hwnd,
             token: slot.token,
-            visible: self.visible,
+            visible,
             dirty: &mut slot.dirty,
             timers: &mut slot.timers,
             activity: &mut self.pending_activity,
@@ -499,13 +532,86 @@ impl App {
         }
     }
 
+    /// 只送給目前頁面上的模組（Shown／Hidden：其他頁的模組本來就看不到）。
+    fn dispatch_shown(&mut self, event: Event) {
+        for n in 0..self.shown.len() {
+            self.dispatch(self.shown[n], event);
+        }
+    }
+
+    // ── 頁面 ──────────────────────────────────────────────
+
+    /// 依目前頁面重算 `shown`（設定或頁面改變後呼叫）。
+    fn sync_shown(&mut self) {
+        self.shown.clear();
+        if let Some(page) = self.config.pages.get(self.page) {
+            for id in &page.modules {
+                if let Some(i) = self.slots.iter().position(|s| s.module.id() == id)
+                    && !self.shown.contains(&i)
+                {
+                    self.shown.push(i);
+                }
+            }
+        }
+    }
+
+    /// 重畫背景（品牌、頁面點點、圖釘、錯誤訊息），不提交。
+    fn draw_background(&mut self, pinned: bool) -> Result<()> {
+        let accent = self.config.theme.accent;
+        let mut dots = [accent; config::MAX_PAGES];
+        let n = self.config.pages.len().clamp(1, config::MAX_PAGES);
+        for (d, p) in dots.iter_mut().zip(&self.config.pages) {
+            *d = p.color.unwrap_or(accent);
+        }
+        let empty = self.shown.is_empty();
+        self.gfx.draw_background(&self.layout, empty, self.error.as_deref(), pinned, &dots[..n], self.page)
+    }
+
+    /// 點了第 `page` 個點點：換成那一頁。離開的模組收到 Hidden、計時器停掉、surface 釋放；
+    /// 新的模組收到 Shown 並畫好。面板大小用 clip 動畫過去，視窗大小不變。
+    fn switch_page(&mut self, page: usize) -> Result<()> {
+        if page == self.page || page >= self.config.pages.len() {
+            return Ok(());
+        }
+        let old = std::mem::take(&mut self.shown);
+        self.page = page;
+        self.sync_shown();
+        if self.visible {
+            // 離開的模組：這時已不在 shown 裡，dispatch 給它的 visible 是 false，Hidden 裡設的計時器會被擋下
+            let leaving: Vec<usize> = old.iter().copied().filter(|i| !self.shown.contains(i)).collect();
+            for i in leaving {
+                self.kill_module_timers(&self.slots[i]);
+                self.slots[i].timers = 0;
+                self.dispatch(i, Event::Hidden);
+            }
+        }
+        // 排版會讓形狀直接停在新的大小：先記住目前的形狀，排完再從這裡播動畫過去
+        let now = self.anim_start.elapsed().as_secs_f32();
+        let from = self.tracks.map(|t| t.value_at(now));
+        self.relayout()?;
+        if self.visible {
+            let entering: Vec<usize> = self.shown.iter().copied().filter(|i| !old.contains(i)).collect();
+            for i in entering {
+                self.dispatch(i, Event::Shown);
+            }
+            self.draw_dirty()?;
+        }
+        let spring = self.spring_close;
+        self.tracks = from.map(|v| Track::still(v, spring));
+        let shape = Shape { left: from[0], right: from[1], bottom: from[2], radius: from[3] };
+        self.gfx.set_shape(shape, self.layout.border)?;
+        self.animate_to(self.target)?;
+        self.flush()
+    }
+
     /// 重畫有變動的模組（不提交）。面板收起時什麼都不畫，等展開時再畫。
     fn draw_dirty(&mut self) -> Result<bool> {
         if !self.visible {
             return Ok(false);
         }
         let mut drawn = false;
-        for slot in &mut self.slots {
+        for &i in &self.shown {
+            let slot = &mut self.slots[i];
             if slot.dirty {
                 self.gfx.draw_slot(&slot.visual, &self.layout, slot.module.as_mut())?;
                 slot.dirty = false;
@@ -570,15 +676,24 @@ impl App {
     fn on_click(&mut self, lp: LPARAM) -> Result<()> {
         let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
         let (x, y) = self.layout.client_to_dip(x, y);
+        // 頁面點點：只有一頁時不算（那顆就是品牌綠點，點了照舊固定／收合）
+        let pages = self.config.pages.len();
+        let dot = if pages > 1 { (0..pages).find(|&i| self.layout.dot_hit(i, x, y)) } else { None };
         if self.target != Target::Expanded {
             self.expand_pending = false;
             self.kill_timer(TIMER_EXPAND);
+            if let Some(page) = dot {
+                self.switch_page(page)?;
+            }
             self.set_pinned(true)?;
             return self.expand();
         }
-        if let Some(i) = self.layout.slots.iter().position(|r| r.contains(x, y)) {
-            let r = self.layout.slots[i];
-            self.dispatch(i, Event::Click { x: x - r.x, y: y - r.y });
+        if let Some(page) = dot {
+            return self.switch_page(page);
+        }
+        if let Some(n) = self.layout.slots.iter().position(|r| r.contains(x, y)) {
+            let r = self.layout.slots[n];
+            self.dispatch(self.shown[n], Event::Click { x: x - r.x, y: y - r.y });
             return self.flush();
         }
         if self.pinned {
@@ -602,9 +717,9 @@ impl App {
         }
         let (x, y) = self.layout.client_to_dip(pt.x, pt.y);
         let delta = ((wp.0 >> 16) & 0xFFFF) as i16;
-        if let Some(i) = self.layout.slots.iter().position(|r| r.contains(x, y)) {
-            let r = self.layout.slots[i];
-            self.dispatch(i, Event::Wheel { x: x - r.x, y: y - r.y, notches: f32::from(delta) / WHEEL_DELTA as f32 });
+        if let Some(n) = self.layout.slots.iter().position(|r| r.contains(x, y)) {
+            let r = self.layout.slots[n];
+            self.dispatch(self.shown[n], Event::Wheel { x: x - r.x, y: y - r.y, notches: f32::from(delta) / WHEEL_DELTA as f32 });
             return self.flush();
         }
         Ok(())
@@ -614,7 +729,7 @@ impl App {
     fn set_pinned(&mut self, pinned: bool) -> Result<()> {
         if self.pinned != pinned {
             self.pinned = pinned;
-            self.gfx.draw_background(&self.layout, self.slots.is_empty(), self.error.as_deref(), pinned)?;
+            self.draw_background(pinned)?;
         }
         Ok(())
     }
@@ -853,7 +968,7 @@ impl App {
                 }
                 slot.timers = 0;
             }
-            self.dispatch_all(Event::Hidden);
+            self.dispatch_shown(Event::Hidden);
             // 模組在 Hidden 裡要求的活動會被 start_activity 延後
             self.flush()?;
         }
@@ -891,7 +1006,7 @@ impl App {
         }
         if !self.visible {
             self.visible = true;
-            self.dispatch_all(Event::Shown);
+            self.dispatch_shown(Event::Shown);
             // 在動畫提交前畫好，展開的第一幀就是最新內容
             self.draw_dirty()?;
         }
@@ -926,7 +1041,7 @@ impl App {
                 }
                 slot.timers = 0;
             }
-            self.dispatch_all(Event::Hidden);
+            self.dispatch_shown(Event::Hidden);
             self.flush()?;
         }
         Ok(())
@@ -1118,7 +1233,16 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 check(hwnd, (*app).on_fullscreen_notice(lp.0 != 0));
             }
             // 檔案總管重新啟動後，AppBar 註冊會消失，要重新註冊
+            WM_APP_TRAY => match tray::on_event(hwnd, (lp.0 & 0xFFFF) as u32) {
+                Some(tray::Command::OpenConfig) => tray::open_config(),
+                Some(tray::Command::Reload) => check(hwnd, (*app).reload_config()),
+                Some(tray::Command::Quit) => {
+                    let _ = DestroyWindow(hwnd);
+                }
+                None => {}
+            },
             m if m != 0 && m == WM_TASKBAR_CREATED.load(Ordering::Relaxed) => {
+                tray::add(hwnd, WM_APP_TRAY);
                 (*app).appbar = false;
                 check(hwnd, (*app).sync_fullscreen_watch());
             }
@@ -1144,6 +1268,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let _ = DestroyWindow(hwnd);
             }
             WM_DESTROY => {
+                tray::remove(hwnd);
                 if (*app).appbar {
                     fullscreen::unregister(hwnd);
                 }
@@ -1226,6 +1351,8 @@ fn main() -> Result<()> {
         trace::mark("通知模組啟動");
         config::watch(hwnd, WM_APP_CONFIG);
         trace::mark("啟動設定檔監看");
+        tray::add(hwnd, WM_APP_TRAY);
+        trace::mark("加入系統匣圖示");
         let hwnd_raw = hwnd.0 as isize;
         ipc::serve(server, move || {
             let _ = PostMessageW(Some(HWND(hwnd_raw as _)), WM_APP_NOTIFY, WPARAM(0), LPARAM(0));
