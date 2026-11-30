@@ -32,7 +32,7 @@ use windows::core::{Error, Result, w};
 
 use config::Config;
 use gfx::{Gfx, SlotVisual};
-use layout::{Layout, Shape, panel_size};
+use layout::{Geometry, Layout, Shape, panel_size};
 use spring::{Spring, Track};
 
 // ── 互動參數 ─────────────────────────────────────────────
@@ -245,7 +245,7 @@ impl App {
         let mut app = App {
             hwnd,
             gfx,
-            layout: Layout::compute(RECT::default(), 96, &[], false, ovelo_api::Size::default()),
+            layout: Layout::compute(RECT::default(), 96, &[], false, ovelo_api::Size::default(), Geometry::default()),
             config: Config::default(),
             error: None,
             slots: Vec::new(),
@@ -403,7 +403,9 @@ impl App {
                 room = ovelo_api::Size { w: room.w.max(p.w), h: room.h.max(p.h) };
             }
             let sizes: Vec<_> = self.shown.iter().map(|&i| self.slots[i].module.size()).collect();
-            self.layout = Layout::compute(info.rcMonitor, dpi_x, &sizes, footer, room);
+            let cap = &self.config.capsule;
+            let geo = Geometry { width: cap.width as f32, top: cap.top as f32 };
+            self.layout = Layout::compute(info.rcMonitor, dpi_x, &sizes, footer, room, geo);
             let l = &self.layout;
             SetWindowPos(self.hwnd, Some(HWND_TOPMOST), l.win_x, l.win_y, l.win_w, l.win_h, SWP_NOACTIVATE)?;
         }
@@ -561,12 +563,14 @@ impl App {
     fn draw_background(&mut self, pinned: bool) -> Result<()> {
         let accent = self.config.theme.accent;
         let mut dots = [accent; config::MAX_PAGES];
-        let n = self.config.pages.len().clamp(1, config::MAX_PAGES);
+        // 關掉點點：只有一個模式時本來就只有一顆（品牌綠點），一樣拿掉
+        let n = if self.config.capsule.dots { self.config.pages.len().clamp(1, config::MAX_PAGES) } else { 0 };
         for (d, p) in dots.iter_mut().zip(&self.config.pages) {
             *d = p.color.unwrap_or(accent);
         }
         let empty = self.shown.is_empty();
-        let backdrop = gfx::Backdrop { empty, error: self.error.as_deref(), pinned, dots: &dots[..n], page: self.page };
+        let label = &self.config.capsule.label;
+        let backdrop = gfx::Backdrop { empty, error: self.error.as_deref(), pinned, dots: &dots[..n], page: self.page, label };
         self.gfx.draw_background(&self.layout, &backdrop)
     }
 
@@ -681,7 +685,7 @@ impl App {
         let (x, y) = self.layout.client_to_dip(x, y);
         // 頁面點點：只有一頁時不算（那顆就是品牌綠點，點了照舊固定／收合）
         let pages = self.config.pages.len();
-        let dot = if pages > 1 { (0..pages).find(|&i| self.layout.dot_hit(i, x, y)) } else { None };
+        let dot = if pages > 1 && self.config.capsule.dots { (0..pages).find(|&i| self.layout.dot_hit(i, x, y)) } else { None };
         if self.target != Target::Expanded {
             self.expand_pending = false;
             self.kill_timer(TIMER_EXPAND);

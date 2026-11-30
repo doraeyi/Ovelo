@@ -29,6 +29,13 @@ leave_delay_ms = 220
 # 有程式全螢幕（看影片、玩遊戲、簡報）時完全隱藏膠囊，期間的通知延到離開全螢幕後一次告訴你。
 hide_in_fullscreen = true
 
+[capsule]
+# 收合時膠囊的樣子。也可以在設定視窗（系統匣「設定…」）的「瀏海」頁調整。
+label = "Ovelo"     # 膠囊中間的文字；空字串 "" 就只留點點
+dots = true         # 有多個模式時，左邊顯示模式點點（可以點來切換）
+width = 188         # 收合時的寬度（160–300）
+top = 8             # 離螢幕上緣的距離（0–24）
+
 [appearance]
 # 顏色格式："#RRGGBB" 或 "#RGB"，一定要加雙引號。
 accent = "#34D399"      # 強調色（狀態燈、重點數字）
@@ -99,6 +106,7 @@ pub struct Config {
     pub hover_delay_ms: u32,
     pub leave_delay_ms: u32,
     pub hide_in_fullscreen: bool,
+    pub capsule: Capsule,
     pub theme: Theme,
     /// 所有要建立的模組（有頁面時是各頁模組的聯集，依第一次出現的順序）。
     pub enabled: Vec<String>,
@@ -107,6 +115,29 @@ pub struct Config {
     /// `[module]` 區段，底下是各模組的 `[module.<id>]`。
     pub modules: Table,
 }
+
+/// `[capsule]`：收合時膠囊的樣子。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Capsule {
+    /// 膠囊中間的文字；空字串就不顯示。
+    pub label: String,
+    /// 有多個模式時顯示模式點點。
+    pub dots: bool,
+    /// 收合時的寬度（DIP）。
+    pub width: u32,
+    /// 離螢幕上緣的距離（DIP）。
+    pub top: u32,
+}
+
+impl Default for Capsule {
+    fn default() -> Self {
+        Capsule { label: "Ovelo".to_owned(), dots: true, width: 188, top: 8 }
+    }
+}
+
+/// 收合寬度與上緣距離的範圍。寬度上限比即時活動的寬度（340）小，活動時膠囊才會變寬。
+pub const CAPSULE_WIDTH: (u32, u32) = (160, 300);
+pub const CAPSULE_TOP: (u32, u32) = (0, 24);
 
 /// 一個頁面：膠囊上的一個點點。
 #[derive(Clone, Debug, PartialEq)]
@@ -132,6 +163,7 @@ impl Default for Config {
             hover_delay_ms: 120,
             leave_delay_ms: 220,
             hide_in_fullscreen: true,
+            capsule: Capsule::default(),
             theme: Theme::default(),
             enabled: vec!["clock".to_owned(), "media".to_owned()],
             pages: vec![Page { name: None, label: None, color: None, modules: vec!["clock".to_owned(), "media".to_owned()] }],
@@ -197,6 +229,28 @@ pub(crate) fn from_table(root: &Table) -> (Config, Vec<String>) {
         Ok(Some(v)) => cfg.hide_in_fullscreen = v,
         Ok(None) => {}
         Err(e) => errors.push(e),
+    }
+
+    let capsule = root.table("capsule").unwrap_or(&empty);
+    match capsule.str("label") {
+        Ok(Some(v)) => cfg.capsule.label = v.chars().take(20).collect(),
+        Ok(None) => {}
+        Err(e) => errors.push(e),
+    }
+    match capsule.bool("dots") {
+        Ok(Some(v)) => cfg.capsule.dots = v,
+        Ok(None) => {}
+        Err(e) => errors.push(e),
+    }
+    for (key, slot, (lo, hi)) in
+        [("width", &mut cfg.capsule.width, CAPSULE_WIDTH), ("top", &mut cfg.capsule.top, CAPSULE_TOP)]
+    {
+        match capsule.int(key) {
+            Ok(None) => {}
+            Ok(Some(v)) if (i64::from(lo)..=i64::from(hi)).contains(&v) => *slot = v as u32,
+            Ok(Some(v)) => errors.push(format!("[capsule] {key} = {v} 超出範圍，請填 {lo} 到 {hi}")),
+            Err(e) => errors.push(e),
+        }
     }
 
     let appearance = root.table("appearance").unwrap_or(&empty);
@@ -383,6 +437,7 @@ mod tests {
         assert_eq!(cfg.hover_delay_ms, Config::default().hover_delay_ms);
         assert_eq!(cfg.leave_delay_ms, Config::default().leave_delay_ms);
         assert_eq!(cfg.hide_in_fullscreen, Config::default().hide_in_fullscreen);
+        assert_eq!(cfg.capsule, Capsule::default());
         assert_eq!(cfg.theme, Theme::default());
         assert_eq!(cfg.enabled, Config::default().enabled);
         assert_eq!(cfg.module_table("clock").bool("hour12"), Ok(Some(false)));

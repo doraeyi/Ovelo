@@ -17,7 +17,7 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR, w};
 
-use crate::config::{self, Config, MAX_MODULES, MAX_PAGES};
+use crate::config::{self, CAPSULE_TOP, CAPSULE_WIDTH, Config, MAX_MODULES, MAX_PAGES};
 use crate::edit;
 use crate::modules;
 
@@ -53,6 +53,50 @@ const PAGES: [(Page, &str, &str); 3] = [
     (Page::Capsule, "瀏海", "\u{E7F4}"),
     (Page::About, "關於", "\u{E946}"),
 ];
+
+/// 瀏海頁：主題（背景、卡片、文字、次要文字、邊框）；強調色另外選。
+const THEMES: [(&str, [u32; 5]); 4] = [
+    ("預設", [0x0E0E12, 0x1C1C22, 0xF4F4F6, 0x9A9AA6, 0x34343E]),
+    ("純黑", [0x000000, 0x141416, 0xF4F4F6, 0x8E8E96, 0x2A2A2E]),
+    ("石墨", [0x1A1B1E, 0x26282C, 0xEDEDF0, 0xA0A2A8, 0x3A3C42]),
+    ("午夜藍", [0x0B1220, 0x16213A, 0xE8EEF8, 0x93A3BF, 0x2A3A5C]),
+];
+const THEME_KEYS: [&str; 5] = ["background", "surface", "text", "text_dim", "border"];
+/// 瀏海頁的卡片：標題列高度、每一列高度。
+const SEC_TITLE: f32 = 48.0;
+const ROW: f32 = 44.0;
+
+/// 輸入框正在編輯的東西。主程式用它判斷要不要重設輸入框的內容。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EditKey {
+    /// 第幾個模式的名稱。
+    ModeName(usize),
+    /// 膠囊中間的文字。
+    CapsuleLabel,
+}
+
+/// 瀏海頁上的一個控制項。
+#[derive(Clone, Copy)]
+enum Control {
+    /// 「−」「＋」調整整數：區段、key、目前值、每次加減多少、範圍。
+    Step { section: &'static str, key: &'static str, value: u32, step: u32, lo: u32, hi: u32 },
+    Toggle { section: &'static str, key: &'static str, value: bool },
+    /// 文字輸入框（由主程式擺 Windows 的輸入框）。
+    Text,
+    /// 只顯示文字說明。
+    Note(&'static str),
+    Themes,
+    Accent,
+}
+
+/// 瀏海頁的版面：每張卡片的範圍、標題，以及每一列的（說明, 控制項, 控制項範圍）。
+/// 一列：說明文字、控制項、控制項的範圍。
+type Row = (&'static str, Control, Rect);
+
+struct CapsuleLayout {
+    /// 每張卡片：範圍、標題、各列。
+    sections: Vec<(Rect, &'static str, Vec<Row>)>,
+}
 
 /// 拖曳的東西。
 #[derive(Clone, Copy)]
@@ -167,13 +211,37 @@ impl View {
         ModesLayout { cards, chips, add, pool, name, swatches, delete, editor_top }
     }
 
-    /// 名稱輸入框的位置（DIP）與目前的名稱；不在模式頁時是 None。主程式用它擺 Windows 的輸入框。
-    pub fn name_box(&self, size: Size) -> Option<(Rect, String, usize)> {
-        if self.page != Page::Modes || self.cfg.pages.is_empty() {
-            return None;
+    /// 輸入框的位置（DIP）、目前的內容與它在編輯什麼；這一頁沒有輸入框時是 None。
+    /// 主程式用它擺 Windows 的輸入框。
+    pub fn edit_box(&self, size: Size) -> Option<(Rect, String, EditKey)> {
+        let area = Self::area(size);
+        match self.page {
+            Page::Modes if !self.cfg.pages.is_empty() => {
+                let l = self.modes_layout(area);
+                Some((l.name, self.label(self.selected), EditKey::ModeName(self.selected)))
+            }
+            Page::Capsule => {
+                let l = self.capsule_layout(area);
+                let r = l.sections.iter().flat_map(|(_, _, rows)| rows).find(|(_, c, _)| matches!(c, Control::Text))?.2;
+                Some((r, self.cfg.capsule.label.clone(), EditKey::CapsuleLabel))
+            }
+            _ => None,
         }
-        let l = self.modes_layout(Self::area(size));
-        Some((l.name, self.label(self.selected), self.selected))
+    }
+
+    /// 輸入框失去焦點或按 Enter：存下內容。回傳是否有改。
+    pub fn commit_text(&mut self, key: EditKey, text: &str) -> bool {
+        match key {
+            EditKey::ModeName(page) => self.rename(page, text),
+            EditKey::CapsuleLabel => {
+                let text: String = text.trim().chars().take(20).collect();
+                if text == self.cfg.capsule.label {
+                    return false;
+                }
+                self.set_values(&[("capsule", "label", edit::quote(&text))]);
+                true
+            }
+        }
     }
 
     // ── 繪製 ──────────────────────────────────────────────
@@ -295,42 +363,176 @@ impl View {
         c.text(name, r, TextStyle::Small, fg, Align::Center);
     }
 
-    fn draw_capsule(&self, c: &mut Canvas, area: Rect) {
-        Self::header(c, area, "瀏海", "膠囊收合與展開時的樣子。目前先顯示現在的設定，調整功能即將加入。");
-        let mut y = area.y + 68.0;
+    fn capsule_layout(&self, area: Rect) -> CapsuleLayout {
         let cfg = &self.cfg;
-        let timing = format!(
-            "滑鼠停留 {} ms 後展開・離開 {} ms 後收合・全螢幕時{}",
-            cfg.hover_delay_ms,
-            cfg.leave_delay_ms,
-            if cfg.hide_in_fullscreen { "隱藏" } else { "不隱藏" }
-        );
-        let sections: [(&str, String); 3] = [
-            ("收合時顯示什麼", "Ovelo 字樣與模式點點".to_owned()),
-            ("展開／收合的時機", timing),
-            ("大小與位置", "主螢幕上緣置中".to_owned()),
+        let col_w = (area.w - 24.0) / 2.0;
+        let left = [
+            (
+                "收合時顯示什麼",
+                vec![
+                    ("中間的文字（留空就只有點點）", Control::Text),
+                    ("模式點點", Control::Toggle { section: "capsule", key: "dots", value: cfg.capsule.dots }),
+                ],
+            ),
+            (
+                "大小與位置",
+                vec![
+                    (
+                        "收合時的寬度",
+                        Control::Step { section: "capsule", key: "width", value: cfg.capsule.width, step: 4, lo: CAPSULE_WIDTH.0, hi: CAPSULE_WIDTH.1 },
+                    ),
+                    (
+                        "離螢幕上緣",
+                        Control::Step { section: "capsule", key: "top", value: cfg.capsule.top, step: 2, lo: CAPSULE_TOP.0, hi: CAPSULE_TOP.1 },
+                    ),
+                    ("位置", Control::Note("主螢幕上緣置中")),
+                ],
+            ),
         ];
-        for (i, (title, value)) in sections.iter().enumerate() {
-            let card = Rect::new(area.x, y, area.w, 64.0);
-            c.fill(card, Color::Surface, 12.0);
-            c.text(title, Rect::new(card.x + 20.0, card.y + 10.0, card.w - 40.0, 22.0), TextStyle::Label, Color::Text, Align::Leading);
-            c.text(value, Rect::new(card.x + 20.0, card.y + 34.0, card.w - 40.0, 20.0), TextStyle::Small, Color::TextDim, Align::Leading);
-            y += 76.0;
-            if i == 0 {
-                let card = Rect::new(area.x, y, area.w, 88.0);
-                c.fill(card, Color::Surface, 12.0);
-                c.text("顏色與主題", Rect::new(card.x + 20.0, card.y + 10.0, card.w - 40.0, 22.0), TextStyle::Label, Color::Text, Align::Leading);
-                let t = cfg.theme;
-                let swatches =
-                    [("強調", t.accent), ("背景", t.background), ("卡片", t.surface), ("文字", t.text), ("次要文字", t.text_dim), ("邊框", t.border)];
-                for (k, (label, rgb)) in swatches.iter().enumerate() {
-                    let x = card.x + 20.0 + k as f32 * 96.0;
-                    fill_rgb(c, Rect::new(x, card.y + 42.0, 28.0, 28.0), *rgb, 8.0);
-                    c.text(label, Rect::new(x + 34.0, card.y + 46.0, 60.0, 20.0), TextStyle::Small, Color::TextDim, Align::Leading);
+        let right = [
+            (
+                "展開／收合的時機",
+                vec![
+                    (
+                        "滑鼠停留多久展開",
+                        Control::Step { section: "general", key: "hover_delay_ms", value: cfg.hover_delay_ms, step: 20, lo: 0, hi: 2000 },
+                    ),
+                    (
+                        "離開多久收合",
+                        Control::Step { section: "general", key: "leave_delay_ms", value: cfg.leave_delay_ms, step: 20, lo: 0, hi: 2000 },
+                    ),
+                    ("有程式全螢幕時隱藏", Control::Toggle { section: "general", key: "hide_in_fullscreen", value: cfg.hide_in_fullscreen }),
+                ],
+            ),
+            ("顏色與主題", vec![("主題", Control::Themes), ("強調色", Control::Accent)]),
+        ];
+        let mut sections = Vec::new();
+        for (col, list) in [(0.0, &left[..]), (col_w + 24.0, &right[..])] {
+            let mut y = area.y + 68.0;
+            for (title, rows) in list {
+                let mut out = Vec::new();
+                let mut ry = y + SEC_TITLE;
+                for (label, control) in rows {
+                    // 主題要兩列（2×2 的主題按鈕）
+                    let h = if matches!(control, Control::Themes) { 2.0 * ROW } else { ROW };
+                    let x = area.x + col;
+                    let r = match control {
+                        Control::Step { .. } => Rect::new(x + col_w - 20.0 - 132.0, ry + 8.0, 132.0, 28.0),
+                        Control::Toggle { .. } => Rect::new(x + col_w - 20.0 - 40.0, ry + 12.0, 40.0, 20.0),
+                        Control::Text => Rect::new(x + col_w - 20.0 - 170.0, ry + 6.0, 170.0, 32.0),
+                        Control::Note(_) => Rect::new(x + col_w - 20.0 - 170.0, ry, 170.0, ROW),
+                        Control::Themes => Rect::new(x + 20.0, ry + 30.0, col_w - 40.0, h - 30.0),
+                        Control::Accent => Rect::new(x + col_w - 20.0 - 8.0 * 26.0, ry + 12.0, 8.0 * 26.0, 20.0),
+                    };
+                    out.push((*label, *control, r));
+                    ry += h;
                 }
-                y += 100.0;
+                let card = Rect::new(area.x + col, y, col_w, ry - y + 8.0);
+                sections.push((card, *title, out));
+                y = card.y + card.h + 16.0;
             }
         }
+        CapsuleLayout { sections }
+    }
+
+    /// 主題按鈕（2×2）。
+    fn theme_rects(r: Rect) -> [Rect; 4] {
+        let w = (r.w - 10.0) / 2.0;
+        std::array::from_fn(|k| Rect::new(r.x + (k % 2) as f32 * (w + 10.0), r.y + (k / 2) as f32 * 40.0, w, 32.0))
+    }
+
+    fn draw_capsule(&self, c: &mut Canvas, area: Rect) {
+        Self::header(c, area, "瀏海", "膠囊收合與展開時的樣子。每改一項就存檔，Ovelo 會自動套用。");
+        let l = self.capsule_layout(area);
+        let t = self.cfg.theme;
+        for (card, title, rows) in &l.sections {
+            c.fill(*card, Color::Surface, 12.0);
+            c.text(title, Rect::new(card.x + 20.0, card.y + 14.0, card.w - 40.0, 22.0), TextStyle::Label, Color::Text, Align::Leading);
+            for (label, control, r) in rows {
+                let row_y = match control {
+                    Control::Step { .. } => r.y - 8.0,
+                    Control::Toggle { .. } | Control::Accent => r.y - 12.0,
+                    Control::Text => r.y - 6.0,
+                    Control::Note(_) => r.y,
+                    Control::Themes => r.y - 30.0,
+                };
+                let label_h = if matches!(control, Control::Themes) { 30.0 } else { ROW };
+                c.text(label, Rect::new(card.x + 20.0, row_y, card.w - 40.0, label_h), TextStyle::Body, Color::Text, Align::Leading);
+                match *control {
+                    Control::Step { value, key, .. } => {
+                        let minus = Rect::new(r.x, r.y, 28.0, 28.0);
+                        let plus = Rect::new(r.x + r.w - 28.0, r.y, 28.0, 28.0);
+                        c.fill(minus, Color::Background, 6.0);
+                        c.fill(plus, Color::Background, 6.0);
+                        c.text("−", minus, TextStyle::Body, Color::Text, Align::Center);
+                        c.text("＋", plus, TextStyle::Body, Color::Text, Align::Center);
+                        let unit = if key.ends_with("_ms") { " ms" } else { "" };
+                        let text = format!("{value}{unit}");
+                        c.text(&text, Rect::new(r.x + 28.0, r.y, r.w - 56.0, r.h), TextStyle::Body, Color::Text, Align::Center);
+                    }
+                    Control::Toggle { value, .. } => {
+                        c.fill(*r, if value { Color::Accent } else { Color::Background }, r.h / 2.0);
+                        let knob = r.h - 6.0;
+                        let kx = if value { r.x + r.w - 3.0 - knob } else { r.x + 3.0 };
+                        c.fill(Rect::new(kx, r.y + 3.0, knob, knob), if value { Color::Background } else { Color::TextDim }, knob / 2.0);
+                    }
+                    Control::Text => c.fill(*r, Color::Background, 6.0),
+                    Control::Note(text) => c.text(text, *r, TextStyle::Small, Color::TextDim, Align::Trailing),
+                    Control::Themes => {
+                        for (k, b) in Self::theme_rects(*r).iter().enumerate() {
+                            let (name, colors) = THEMES[k];
+                            fill_rgb(c, *b, colors[0], 8.0);
+                            let selected = colors[0] == t.background && colors[1] == t.surface;
+                            stroke_rgb(c, *b, if selected { t.accent } else { colors[4] }, 8.0, if selected { 2.0 } else { 1.0 });
+                            // 用主題自己的卡片色、文字色畫兩個小圓點，看得出整體感覺
+                            fill_rgb(c, Rect::new(b.x + 12.0, b.y + 10.0, 12.0, 12.0), colors[1], 6.0);
+                            fill_rgb(c, Rect::new(b.x + 28.0, b.y + 10.0, 12.0, 12.0), colors[2], 6.0);
+                            c.text(name, Rect::new(b.x + 48.0, b.y, b.w - 56.0, b.h), TextStyle::Small, Color::Text, Align::Leading);
+                        }
+                    }
+                    Control::Accent => {
+                        for (k, color) in PALETTE.iter().enumerate() {
+                            let s = Rect::new(r.x + k as f32 * 26.0, r.y, 20.0, 20.0);
+                            fill_rgb(c, s, *color, 10.0);
+                            if *color == t.accent {
+                                stroke_rgb(c, Rect::new(s.x - 3.0, s.y - 3.0, 26.0, 26.0), t.text, 13.0, 1.5);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn click_capsule(&mut self, x: f32, y: f32, area: Rect) -> bool {
+        let l = self.capsule_layout(area);
+        let hit = l.sections.iter().flat_map(|(_, _, rows)| rows).find(|(_, _, r)| r.contains(x, y)).map(|(_, c, r)| (*c, *r));
+        let Some((control, r)) = hit else { return false };
+        match control {
+            Control::Step { section, key, value, step, lo, hi } => {
+                let next = if x < r.x + r.w / 2.0 { value.saturating_sub(step).max(lo) } else { (value + step).min(hi) };
+                if next == value {
+                    return false;
+                }
+                self.set_values(&[(section, key, next.to_string())]);
+            }
+            Control::Toggle { section, key, value } => {
+                self.set_values(&[(section, key, (!value).to_string())]);
+            }
+            Control::Themes => {
+                let Some(k) = Self::theme_rects(r).iter().position(|b| b.contains(x, y)) else { return false };
+                let values: Vec<(&str, &str, String)> =
+                    THEME_KEYS.iter().zip(THEMES[k].1).map(|(key, c)| ("appearance", *key, edit::quote(&format!("#{c:06X}")))).collect();
+                self.set_values(&values);
+            }
+            Control::Accent => {
+                let k = ((x - r.x) / 26.0).floor() as usize;
+                let Some(color) = PALETTE.get(k) else { return false };
+                self.set_values(&[("appearance", "accent", edit::quote(&format!("#{color:06X}")))]);
+            }
+            Control::Text | Control::Note(_) => return false,
+        }
+        true
     }
 
     fn draw_about(&self, c: &mut Canvas, area: Rect) {
@@ -421,7 +623,7 @@ impl View {
                 }
                 false
             }
-            Page::Capsule => false,
+            Page::Capsule => self.click_capsule(x, y, area),
             Page::Modes => self.click_modes(x, y, area),
         }
     }
@@ -457,8 +659,8 @@ impl View {
         false
     }
 
-    /// 改名（名稱輸入框失去焦點或按 Enter 時）。空白或沒變就不寫。
-    pub fn rename(&mut self, page: usize, text: &str) -> bool {
+    /// 改模式名稱。空白或沒變就不寫。
+    fn rename(&mut self, page: usize, text: &str) -> bool {
         let text = text.trim();
         if text.is_empty() || page >= self.cfg.pages.len() || text == self.label(page) {
             return false;
@@ -510,6 +712,28 @@ impl View {
         (0..self.cfg.pages.len())
             .map(|i| Draft { label: self.label(i), color: self.color(i), modules: self.cfg.pages[i].modules.clone() })
             .collect()
+    }
+
+    /// 寫幾個單一值：(區段, key, 已寫好的 TOML 值)。只換掉那幾個值的文字，其他內容原樣保留。
+    fn set_values(&mut self, values: &[(&str, &str, String)]) {
+        self.errors.clear();
+        let path = config::path();
+        let mut src = match std::fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                self.errors = vec![format!("讀不到設定檔：{e}")];
+                return;
+            }
+        };
+        for (section, key, text) in values {
+            src = edit::set_raw(&src, section, key, text);
+        }
+        if let Err(e) = std::fs::write(&path, src) {
+            self.errors = vec![format!("存不了設定檔：{e}")];
+            return;
+        }
+        self.reload();
     }
 
     /// 把所有模式重新寫成 `[page.p1]`、`[page.p2]`…：先刪掉現有的 `[page.*]` 區段，再依序加在檔案最後。

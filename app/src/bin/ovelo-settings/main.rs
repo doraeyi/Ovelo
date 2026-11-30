@@ -60,11 +60,13 @@ struct App {
     scratch: Vec<u16>,
     /// 模式名稱的輸入框（Windows 內建的 EDIT，打字與輸入法都交給系統）。
     edit: HWND,
-    /// 輸入框目前在編輯哪個模式；換了模式才重設內容，打字中不會被蓋掉。
-    edit_page: Option<usize>,
+    /// 輸入框目前在編輯什麼；換了對象才重設內容，打字中不會被蓋掉。
+    edit_key: Option<view::EditKey>,
     font: HFONT,
     /// 輸入框底色（WM_CTLCOLOREDIT 用）。
     edit_bg: HBRUSH,
+    /// 目前繪圖資源用的主題。
+    theme: ovelo_api::Theme,
 }
 
 impl App {
@@ -141,8 +143,8 @@ impl App {
     fn place_edit(&mut self) {
         let scale = self.scale();
         unsafe {
-            match self.view.name_box(self.size_dip()) {
-                Some((r, label, page)) => {
+            match self.view.edit_box(self.size_dip()) {
+                Some((r, label, key)) => {
                     let pad = 8.0;
                     let _ = SetWindowPos(
                         self.edit,
@@ -153,33 +155,44 @@ impl App {
                         ((r.h - 12.0) * scale) as i32,
                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                     );
-                    if self.edit_page != Some(page) {
-                        self.edit_page = Some(page);
+                    if self.edit_key != Some(key) {
+                        self.edit_key = Some(key);
                         let text = windows::core::HSTRING::from(label);
                         let _ = SetWindowTextW(self.edit, &text);
                     }
                 }
                 None => {
                     let _ = ShowWindow(self.edit, SW_HIDE);
-                    self.edit_page = None;
+                    self.edit_key = None;
                 }
             }
         }
     }
 
-    /// 輸入框失去焦點（點了別的地方或按 Enter）：存下名稱。
+    /// 輸入框失去焦點（點了別的地方或按 Enter）：存下內容。
     fn commit_name(&mut self) {
-        let Some(page) = self.edit_page else { return };
+        let Some(key) = self.edit_key else { return };
         let mut buf = [0u16; 64];
         let n = unsafe { GetWindowTextW(self.edit, &mut buf) } as usize;
         let text = String::from_utf16_lossy(&buf[..n]);
-        if self.view.rename(page, &text) {
-            self.edit_page = None; // 重新讀取後的名稱
+        if self.view.commit_text(key, &text) {
+            self.edit_key = None; // 重新讀取後的內容
             self.after_change();
         }
     }
 
     fn after_change(&mut self) {
+        // 主題改了：重建繪圖資源（顏色）與輸入框底色，設定視窗自己也跟著換
+        let theme = self.view.theme();
+        if theme != self.theme {
+            self.theme = theme;
+            self.target = None;
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(self.edit_bg.0));
+                self.edit_bg = CreateSolidBrush(colorref(theme.surface));
+                let _ = InvalidateRect(Some(self.edit), None, true);
+            }
+        }
         self.place_edit();
         self.redraw();
     }
@@ -376,10 +389,12 @@ fn main() -> Result<()> {
             view: view::View::load(),
             scratch: Vec::new(),
             edit,
-            edit_page: None,
+            edit_key: None,
             font,
             edit_bg: HBRUSH::default(),
+            theme: ovelo_api::Theme::default(),
         }));
+        (*app).theme = (*app).view.theme();
         (*app).edit_bg = CreateSolidBrush(colorref((*app).view.theme().surface));
         (*app).place_edit();
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);

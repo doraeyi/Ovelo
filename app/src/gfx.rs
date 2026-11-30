@@ -145,8 +145,10 @@ pub struct Backdrop<'a> {
     pub empty: bool,
     pub error: Option<&'a str>,
     pub pinned: bool,
-    /// 各頁面點點的顏色（0xRRGGBB）；只有一頁時就是原本的單一綠點。
+    /// 各頁面點點的顏色（0xRRGGBB）；只有一頁時就是原本的單一綠點。空的就不畫點點。
     pub dots: &'a [u32],
+    /// 膠囊中間的文字（設定檔 `[capsule] label`），空字串就不畫。
+    pub label: &'a str,
     pub page: usize,
 }
 
@@ -560,7 +562,7 @@ impl Gfx {
     /// 背景只在排版、固定、切換頁面時重畫（使用者操作才發生，不在每幀的路徑上），
     /// 點點顏色由設定檔決定、數量不定，所以在這裡建一支 brush 重複 SetColor，和 draw_border_color 同樣做法。
     pub fn draw_background(&mut self, l: &Layout, b: &Backdrop) -> Result<()> {
-        let Backdrop { empty, error, pinned, dots, page } = *b;
+        let Backdrop { empty, error, pinned, dots, page, label } = *b;
         let surface = unsafe {
             let surface = self.r.surface(l.surf_w, l.surf_h)?;
             self.content.SetContent(&surface)?;
@@ -594,7 +596,9 @@ impl Gfx {
                     }
                 }
             }
-            c.text("Ovelo", cap, TextStyle::Label, Color::Text, Align::Center);
+            if !label.is_empty() {
+                c.text(label, cap, TextStyle::Label, Color::Text, Align::Center);
+            }
             // Segoe Fluent Icons「Settings」：打開設定視窗
             c.text("\u{E713}", l.gear_dip(), TextStyle::Icon, Color::TextDim, Align::Center);
             if pinned {

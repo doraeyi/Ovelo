@@ -8,9 +8,19 @@
 use ovelo_api::{RICH_ACTIVITY, Rect, Size};
 use windows::Win32::Foundation::RECT;
 
-/// 膠囊頂端與螢幕上緣的距離。
-const TOP_GAP: f32 = 8.0;
-const COLLAPSED_W: f32 = 188.0;
+/// 收合膠囊的寬度與離螢幕上緣的距離（DIP），來自設定檔 `[capsule]`。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Geometry {
+    pub width: f32,
+    pub top: f32,
+}
+
+impl Default for Geometry {
+    fn default() -> Self {
+        Geometry { width: 188.0, top: 8.0 }
+    }
+}
+
 const COLLAPSED_H: f32 = 34.0;
 /// 即時活動時膠囊拉長後的寬度（高度與收合時相同）。
 const ACTIVITY_W: f32 = 340.0;
@@ -83,7 +93,7 @@ impl Layout {
     /// `sizes`：各模組想要的大小（DIP）；`footer`：是否要顯示錯誤訊息列；
     /// `room`：視窗至少要放得下的面板大小（DIP）。有多個頁面時傳最大那頁的面板大小，
     /// 切換頁面就不必改視窗大小，只播 clip 動畫（CLAUDE.md 第 3 節）。
-    pub fn compute(monitor: RECT, dpi: u32, sizes: &[Size], footer: bool, room: Size) -> Self {
+    pub fn compute(monitor: RECT, dpi: u32, sizes: &[Size], footer: bool, room: Size, geo: Geometry) -> Self {
         let s = dpi as f32 / 96.0;
         let px = |v: f32| (v * s).round();
 
@@ -97,16 +107,17 @@ impl Layout {
         let surf_w = px(panel_w.max(room.w) + 2.0 * OVERSHOOT_PAD);
         // 卡片可能比面板高（模組都很矮時）：視窗取兩者較高的，卡片才不會被切掉。視窗大小只在排版時決定
         let surf_h = px(panel_h.max(room.h).max(RICH_ACTIVITY.h) + OVERSHOOT_PAD);
-        let top_gap = px(TOP_GAP);
+        let top_gap = px(geo.top);
         let win_w = surf_w as i32;
         let win_h = (top_gap + surf_h) as i32;
         let mon_w = monitor.right - monitor.left;
 
         let cx = surf_w / 2.0;
-        let cw = px(COLLAPSED_W);
+        let cw = px(geo.width);
         let ch = px(COLLAPSED_H);
         // 活動膠囊不能比面板寬，否則展開時反而變窄
-        let aw = px(ACTIVITY_W).min(px(panel_w));
+        // 活動膠囊比收合寬一些（收合設得很寬時也一樣），但不能比面板寬，否則展開時反而變窄
+        let aw = px(ACTIVITY_W.max(geo.width + 40.0)).min(px(panel_w));
         let pad = px(OVERSHOOT_PAD);
         // 卡片不能比視窗寬（面板最窄 420，卡片 340，實際上一定放得下）
         let rw = px(RICH_ACTIVITY.w).min(surf_w - 2.0 * pad);
@@ -264,7 +275,7 @@ mod tests {
     #[test]
     fn centered_on_monitor_at_any_dpi() {
         for dpi in [96, 120, 144, 192] {
-            let l = Layout::compute(MON, dpi, &[Size { w: 168.0, h: 84.0 }], false, Size::default());
+            let l = Layout::compute(MON, dpi, &[Size { w: 168.0, h: 84.0 }], false, Size::default(), Geometry::default());
             let center = l.win_x + l.win_w / 2;
             assert!((center - (1920 + 1280)).abs() <= 1, "dpi {dpi}");
             assert!(l.collapsed.left > l.expanded.left && l.collapsed.right < l.expanded.right);
@@ -284,7 +295,7 @@ mod tests {
     fn slots_are_inside_panel_and_do_not_overlap() {
         let sizes = [Size { w: 168.0, h: 84.0 }, Size { w: 200.0, h: 60.0 }, Size { w: 120.0, h: 84.0 }];
         for dpi in [96, 144] {
-            let l = Layout::compute(MON, dpi, &sizes, true, Size::default());
+            let l = Layout::compute(MON, dpi, &sizes, true, Size::default(), Geometry::default());
             let s = l.scale;
             let (left, right, bottom) = (l.expanded.left / s, l.expanded.right / s, l.expanded.bottom / s);
             for (i, r) in l.slots.iter().enumerate() {
@@ -301,10 +312,10 @@ mod tests {
 
     #[test]
     fn panel_grows_to_fit_wide_content() {
-        let narrow = Layout::compute(MON, 96, &[Size { w: 100.0, h: 50.0 }], false, Size::default());
-        let wide = Layout::compute(MON, 96, &[Size { w: 400.0, h: 50.0 }, Size { w: 300.0, h: 50.0 }], false, Size::default());
+        let narrow = Layout::compute(MON, 96, &[Size { w: 100.0, h: 50.0 }], false, Size::default(), Geometry::default());
+        let wide = Layout::compute(MON, 96, &[Size { w: 400.0, h: 50.0 }, Size { w: 300.0, h: 50.0 }], false, Size::default(), Geometry::default());
         assert!(wide.win_w > narrow.win_w);
-        let footer = Layout::compute(MON, 96, &[Size { w: 100.0, h: 50.0 }], true, Size::default());
+        let footer = Layout::compute(MON, 96, &[Size { w: 100.0, h: 50.0 }], true, Size::default(), Geometry::default());
         // 比較面板本身：模組很矮時視窗高度由卡片（RICH_ACTIVITY）決定，不一定變高
         assert!(footer.expanded.bottom > narrow.expanded.bottom);
     }
@@ -314,7 +325,7 @@ mod tests {
         // 模組很矮（或沒有模組）時，視窗也要放得下卡片，包含回彈邊距
         for sizes in [&[][..], &[Size { w: 100.0, h: 20.0 }][..], &[Size { w: 300.0, h: 200.0 }][..]] {
             for dpi in [96, 144, 192] {
-                let l = Layout::compute(MON, dpi, sizes, false, Size::default());
+                let l = Layout::compute(MON, dpi, sizes, false, Size::default(), Geometry::default());
                 let r = l.rich_dip();
                 assert!((r.w - RICH_ACTIVITY.w).abs() < 1.0 && (r.h - RICH_ACTIVITY.h).abs() < 1.0, "dpi {dpi}");
                 assert!(l.rich.left >= 0.0 && l.rich.right <= l.surf_w as f32);
@@ -330,8 +341,8 @@ mod tests {
         let small = [Size { w: 168.0, h: 84.0 }];
         let room = panel_size(&big, false);
         for dpi in [96, 144] {
-            let a = Layout::compute(MON, dpi, &big, false, room);
-            let b = Layout::compute(MON, dpi, &small, false, room);
+            let a = Layout::compute(MON, dpi, &big, false, room, Geometry::default());
+            let b = Layout::compute(MON, dpi, &small, false, room, Geometry::default());
             assert_eq!((a.win_w, a.win_h), (b.win_w, b.win_h), "切頁不改視窗大小");
             assert!(b.expanded.right - b.expanded.left < a.expanded.right - a.expanded.left);
             // 小頁面置中、在視窗內，可點擊範圍不超出面板太多
@@ -345,8 +356,22 @@ mod tests {
     }
 
     #[test]
+    fn geometry_moves_and_resizes_capsule() {
+        let wide = Geometry { width: 260.0, top: 0.0 };
+        for dpi in [96, 144] {
+            let d = Layout::compute(MON, dpi, &[], false, Size::default(), Geometry::default());
+            let g = Layout::compute(MON, dpi, &[], false, Size::default(), wide);
+            let s = g.scale;
+            assert!(((g.collapsed.right - g.collapsed.left) / s - 260.0).abs() < 1.0);
+            assert!(g.top_gap < d.top_gap);
+            // 活動膠囊仍比收合寬
+            assert!(g.activity.right - g.activity.left > g.collapsed.right - g.collapsed.left);
+        }
+    }
+
+    #[test]
     fn dots_fit_left_of_brand() {
-        let l = Layout::compute(MON, 96, &[], false, Size::default());
+        let l = Layout::compute(MON, 96, &[], false, Size::default(), Geometry::default());
         let cap = l.collapsed_dip();
         let last = l.dot_dip(crate::config::MAX_PAGES - 1);
         // 品牌名約 40 DIP 寬、置中：最後一個點要在它左邊
@@ -357,7 +382,7 @@ mod tests {
 
     #[test]
     fn empty_module_list_still_has_room_for_hint() {
-        let l = Layout::compute(MON, 96, &[], false, Size::default());
+        let l = Layout::compute(MON, 96, &[], false, Size::default(), Geometry::default());
         assert!(l.slots.is_empty());
         assert!(l.content.h > 0.0);
     }
