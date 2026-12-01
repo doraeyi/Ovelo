@@ -14,6 +14,21 @@
 
 Ovelo 在螢幕上方放一顆小膠囊，平常只顯示時間，有事情時往兩側拉長一行重點（換歌、Claude 跑完、會議快開始），滑鼠移上去或按快捷鍵就展開成完整面板。名字取自 **Over**（在上方）＋ **Velo**（速度）。
 
+<p align="center">
+  <img src="docs/images/capsule.png" alt="收合時的膠囊：模式點點與正在播放的歌" width="480"><br>
+  <sub>收合：平常只是一顆小膠囊</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/panel.png" alt="展開的面板：時鐘、音樂、倒數計時器、鬧鐘" width="900"><br>
+  <sub>展開：時鐘、音樂、倒數計時器、鬧鐘</sub>
+</p>
+
+<p align="center">
+  <img src="docs/images/settings.png" alt="設定視窗的模式頁：把模組拖進模式" width="720"><br>
+  <sub>設定視窗：拖曳模組安排每個模式</sub>
+</p>
+
 ## 特色
 
 - **幾乎不佔資源**：閒置約 10 MB 記憶體、0% CPU（不輪詢，全部靠系統事件喚醒），執行檔不到 2 MB。
