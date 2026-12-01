@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ovelo – Windows 動態島｜輕量、免費、開源的頂端動態膠囊</title>
+<meta name="description" content="Ovelo 讓 Windows 10／11 也有動態島：音樂控制、Claude Code 完成提醒、倒數計時器、鬧鐘、AirPods 電量。閒置約 10 MB 記憶體、0% CPU，用 Rust 打造，免費開源。">
+<link rel="canonical" href="https://doraeyi.github.io/Ovelo/zh/">
+<link rel="alternate" hreflang="en" href="https://doraeyi.github.io/Ovelo/">
+<link rel="alternate" hreflang="zh-Hant" href="https://doraeyi.github.io/Ovelo/zh/">
+<link rel="alternate" hreflang="x-default" href="https://doraeyi.github.io/Ovelo/">
+<meta name="theme-color" content="#0b0b10">
+<link rel="icon" href="../favicon.ico">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Ovelo">
+<meta property="og:title" content="Ovelo – Windows 動態島">
+<meta property="og:description" content="輕量、事件驅動的 Windows 頂端動態膠囊：音樂、Claude Code 提醒、計時器、鬧鐘、AirPods 電量。免費開源。">
+<meta property="og:url" content="https://doraeyi.github.io/Ovelo/zh/">
+<meta property="og:image" content="https://doraeyi.github.io/Ovelo/images/social-preview.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:locale" content="zh_TW">
+<meta property="og:locale:alternate" content="en_US">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="stylesheet" href="../style.css">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "Ovelo",
+  "inLanguage": "zh-Hant",
+  "description": "Windows 10／11 的頂端動態膠囊（動態島）：音樂控制、Claude Code 提醒、倒數計時器、鬧鐘與藍牙電量。",
+  "applicationCategory": "UtilitiesApplication",
+  "operatingSystem": "Windows 10, Windows 11",
+  "url": "https://doraeyi.github.io/Ovelo/zh/",
+  "downloadUrl": "https://github.com/doraeyi/Ovelo/releases/latest",
+  "image": "https://doraeyi.github.io/Ovelo/images/panel.png",
+  "license": "https://opensource.org/licenses/MIT",
+  "offers": { "@type": "Offer", "price": "0", "priceCurrency": "TWD" }
+}
+</script>
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="./"><img src="../favicon.ico" alt="" width="24" height="24">Ovelo</a>
+    <nav>
+      <a class="hide-sm" href="#features">特色</a>
+      <a class="hide-sm" href="#modules">模組</a>
+      <a href="#install">安裝</a>
+      <a href="https://github.com/doraeyi/Ovelo">GitHub</a>
+      <a href="../" hreflang="en" lang="en">English</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <div class="hero">
+    <div class="wrap">
+      <h1>Windows 的動態島</h1>
+      <p class="lead">Ovelo 在螢幕上方放一顆小膠囊，平常只顯示時間；換歌、Claude 跑完、鬧鐘快響時往兩側拉長一行重點，滑鼠移上去就展開成完整面板。</p>
+      <div class="cta">
+        <a class="btn primary" href="https://github.com/doraeyi/Ovelo/releases/latest">下載 Windows 版</a>
+        <a class="btn" href="https://github.com/doraeyi/Ovelo">在 GitHub 上查看</a>
+      </div>
+      <p class="note">免費開源（MIT）· Windows 10／11 64 位元 · 免安裝</p>
+      <div class="shot small"><img src="../images/capsule.png" alt="Ovelo 收合時：螢幕上方的小膠囊顯示正在播放的歌" width="186" height="32"></div>
+      <div class="shot"><img src="../images/panel.png" alt="Ovelo 在 Windows 上展開的面板：時鐘、Spotify 音樂控制、倒數計時器、鬧鐘" width="1142" height="190"></div>
+    </div>
+  </div>
+
+  <section id="features">
+    <div class="wrap">
+      <h2>輕到你會忘記它在執行</h2>
+      <p class="sub">從頭以效能為第一優先打造：不用 Electron、不用網頁引擎、不輪詢。</p>
+      <div class="grid">
+        <div class="card"><div class="num">約 10 MB</div><h3>閒置記憶體</h3><p>比一個瀏覽器分頁還小。</p></div>
+        <div class="card"><div class="num">0%</div><h3>閒置 CPU</h3><p>事件驅動，只有真的有事發生時才醒來。</p></div>
+        <div class="card"><div class="num">0.1 秒</div><h3>啟動</h3><p>膠囊幾乎是立刻出現。</p></div>
+        <div class="card"><div class="num">&lt; 2 MB</div><h3>下載大小</h3><p>三個小小的原生執行檔，不用另外裝執行環境。</p></div>
+      </div>
+      <div class="grid" style="margin-top:16px">
+        <div class="card"><h3>流暢的彈簧動畫</h3><p>展開、收合交給 DirectComposition 與 DWM 用 GPU 執行，不掉幀。</p></div>
+        <div class="card"><h3>全螢幕不打擾</h3><p>玩遊戲、看影片、簡報時自動隱藏，結束後整理成一則摘要。</p></div>
+        <div class="card"><h3>全域快捷鍵</h3><p>按 <code>Ctrl+Alt+O</code> 展開並固定面板，再按一次收合。</p></div>
+        <div class="card"><h3>重視隱私</h3><p>不用帳號、不蒐集資料，Ovelo 本身不連網，所有資料都留在你的電腦上。</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="modules">
+    <div class="wrap">
+      <h2>模組</h2>
+      <p class="sub">每個模式最多放 4 個模組，點一下就能切換模式。</p>
+      <div class="modules">
+        <div class="module"><i class="dot"></i><div><b>音樂</b><span>Spotify、YouTube Music、瀏覽器等任何支援系統媒體控制的播放器：封面、曲名、進度與播放控制。</span></div></div>
+        <div class="module"><i class="dot"></i><div><b>Claude Code</b><span>5 小時與每週用量；Claude 完成或需要你回應時跳通知。一鍵連接。</span></div></div>
+        <div class="module"><i class="dot"></i><div><b>通知列</b><span>像手機的通知中心，列出 Outlook、Teams、LINE、瀏覽器等程式的通知。</span></div></div>
+        <div class="module"><i class="dot"></i><div><b>Outlook 會議</b><span>今天接下來的會議與倒數（傳統版 Outlook）。</span></div></div>
+        <div class="module"><i class="dot"></i><div><b>倒數計時器</b><span>常用時長、計時中 ±1 分鐘，時間到播放提示音。</span></div></div>
+        <div class="module"><i class="dot"></i><div><b>鬧鐘</b><span>最多 4 個每天的鬧鐘，膠囊收合時也會響。</span></div></div>
+        <div class="module"><i class="dot"></i><div><b>藍牙與 AirPods</b><span>已配對裝置的電量，AirPods 左耳、右耳與充電盒分開顯示。</span></div></div>
+        <div class="module"><i class="dot"></i><div><b>備忘錄</b><span>簡單的待辦清單，存成純文字檔，用記事本也能改。</span></div></div>
+        <div class="module"><i class="dot"></i><div><b>程式切換</b><span>列出開著的視窗，點一下切過去，適合自動隱藏工作列的人。</span></div></div>
+        <div class="module"><i class="dot"></i><div><b>隱私指示燈</b><span>有程式在用麥克風或鏡頭時提醒，點一下麥克風靜音。</span></div></div>
+        <div class="module"><i class="dot"></i><div><b>時鐘與輸入法</b><span>時間、日期與目前的中／英輸入狀態。</span></div></div>
+        <div class="module"><i class="dot"></i><div><b>外掛區塊</b><span>用 JSON 或 <code>ovelo-cli</code> 指令，讓你自己的腳本顯示任何內容。</span></div></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="settings">
+    <div class="wrap split">
+      <div>
+        <h2>照你的方式安排</h2>
+        <p class="sub" style="margin-bottom:16px">原生的設定視窗，附即時預覽，不必手改設定檔。</p>
+        <p style="color:var(--dim);margin:0">把模組拖進模式、選強調色與主題、調整膠囊寬度與位置、決定什麼時候展開、設定開機自動啟動。也可以把一個模式放大鋪滿副螢幕，當成支援觸控的儀表板。</p>
+      </div>
+      <img src="../images/settings.png" alt="Ovelo 設定視窗：把模組拖進模式" width="986" height="673" loading="lazy">
+    </div>
+  </section>
+
+  <section id="install">
+    <div class="wrap">
+      <h2>一分鐘裝好</h2>
+      <p class="sub">不用安裝程式，也不需要系統管理員權限。</p>
+      <ol class="steps">
+        <li>到 <a href="https://github.com/doraeyi/Ovelo/releases/latest">GitHub Releases</a> 下載最新的 <b>Ovelo-v&lt;版本&gt;.zip</b>。</li>
+        <li>解壓縮到固定的位置，例如 <code>D:\Apps\Ovelo</code>。三個 <code>.exe</code> 要放在一起。</li>
+        <li>執行 <code>ovelo.exe</code>。若出現「Windows 已保護您的電腦」，按 <b>其他資訊 → 仍要執行</b>（目前沒有程式碼簽章）。</li>
+        <li>在系統匣圖示按右鍵 → <b>設定…</b>，挑選模組、開啟開機自動啟動。</li>
+      </ol>
+      <h3 style="margin:28px 0 12px">從任何腳本送通知</h3>
+<pre><code>ovelo-cli notify "建置完成"
+ovelo-cli notify "測試失敗：3 個錯誤" --danger
+ovelo-cli timer 25
+ovelo-cli widget build --text "通過" --sub "3 分 12 秒"</code></pre>
+    </div>
+  </section>
+
+  <section id="faq">
+    <div class="wrap">
+      <h2>常見問題</h2>
+      <details><summary>Windows 11 要怎麼有動態島？</summary><p>下載 Ovelo、解壓縮後執行 <code>ovelo.exe</code>，螢幕上方中央就會出現膠囊；滑鼠移上去或按 Ctrl+Alt+O 展開。</p></details>
+      <details><summary>Ovelo 要錢嗎？</summary><p>不用。Ovelo 免費，並以 MIT 授權開放原始碼。</p></details>
+      <details><summary>會不會拖慢電腦或遊戲？</summary><p>不會。閒置時約 10 MB 記憶體、0% CPU，遇到全螢幕的程式和遊戲會自動隱藏。</p></details>
+      <details><summary>支援 Spotify 嗎？</summary><p>支援，YouTube Music、瀏覽器和任何支援 Windows 系統媒體控制的播放器也都可以。</p></details>
+      <details><summary>為什麼 Windows 會跳出 SmartScreen 警告？</summary><p>因為執行檔還沒有程式碼簽章。按「其他資訊 → 仍要執行」即可；完整的原始碼都在 GitHub 上可以檢視。</p></details>
+      <details><summary>可以連接 Claude Code 嗎？</summary><p>可以。在設定 → 模組選項 →「Claude 用量」按「連接」，Claude 完成工作或需要你回應時膠囊就會提醒，並顯示用量。修改前會自動備份 Claude Code 的設定檔。</p></details>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>Ovelo · MIT 授權</span>
+    <span><a href="https://github.com/doraeyi/Ovelo">GitHub</a> · <a href="https://github.com/doraeyi/Ovelo/releases">所有版本</a> · <a href="https://github.com/doraeyi/Ovelo/issues">回報問題</a> · <a href="../" hreflang="en" lang="en">English</a></span>
+  </div>
+</footer>
+
+</body>
+</html>

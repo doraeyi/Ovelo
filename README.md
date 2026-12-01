@@ -13,7 +13,7 @@
 ![Rust](https://img.shields.io/badge/Rust-DirectComposition-B7410E)
 [![MIT](https://img.shields.io/github/license/doraeyi/Ovelo)](LICENSE)
 
-[下載最新版](https://github.com/doraeyi/Ovelo/releases/latest) · [使用說明](#使用方式) · [Claude Code 整合](docs/claude-code.md) · [開發](#從原始碼編譯) · [English](#english)
+[官方網站](https://doraeyi.github.io/Ovelo/zh/) · [下載最新版](https://github.com/doraeyi/Ovelo/releases/latest) · [使用說明](#使用方式) · [Claude Code 整合](docs/claude-code.md) · [開發](#從原始碼編譯) · [English](#english)
 
 </div>
 
@@ -22,7 +22,7 @@
 Ovelo 在螢幕上方放一顆小膠囊，平常只顯示時間，有事情時往兩側拉長一行重點（換歌、Claude 跑完、會議快開始），滑鼠移上去或按快捷鍵就展開成完整面板。名字取自 **Over**（在上方）＋ **Velo**（速度）。
 
 <p align="center">
-  <img src="docs/images/capsule.png" alt="收合時的膠囊：模式點點與正在播放的歌" width="480"><br>
+  <img src="docs/images/capsule.png" alt="收合時的膠囊：模式點點與正在播放的歌" width="220"><br>
   <sub>收合：平常只是一顆小膠囊</sub>
 </p>
 

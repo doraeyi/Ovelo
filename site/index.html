@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ovelo – Dynamic Island for Windows 10/11 (lightweight, free, open source)</title>
+<meta name="description" content="Ovelo brings a Dynamic Island–style notch to Windows 10 and 11: music controls, Claude Code alerts, timers, alarms, AirPods battery and more. About 10 MB of RAM, 0% idle CPU, written in Rust. Free and open source.">
+<link rel="canonical" href="https://doraeyi.github.io/Ovelo/">
+<link rel="alternate" hreflang="en" href="https://doraeyi.github.io/Ovelo/">
+<link rel="alternate" hreflang="zh-Hant" href="https://doraeyi.github.io/Ovelo/zh/">
+<link rel="alternate" hreflang="x-default" href="https://doraeyi.github.io/Ovelo/">
+<meta name="theme-color" content="#0b0b10">
+<link rel="icon" href="favicon.ico">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Ovelo">
+<meta property="og:title" content="Ovelo – Dynamic Island for Windows 10/11">
+<meta property="og:description" content="A lightweight, event-driven notch for Windows: music, Claude Code alerts, timers, alarms, AirPods battery. Free and open source.">
+<meta property="og:url" content="https://doraeyi.github.io/Ovelo/">
+<meta property="og:image" content="https://doraeyi.github.io/Ovelo/images/social-preview.png">
+<meta property="og:image:width" content="1280">
+<meta property="og:image:height" content="640">
+<meta property="og:locale" content="en_US">
+<meta property="og:locale:alternate" content="zh_TW">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="stylesheet" href="style.css">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareApplication",
+  "name": "Ovelo",
+  "description": "A lightweight Dynamic Island–style notch for Windows 10 and 11 with music controls, Claude Code alerts, timers, alarms and Bluetooth battery levels.",
+  "applicationCategory": "UtilitiesApplication",
+  "operatingSystem": "Windows 10, Windows 11",
+  "url": "https://doraeyi.github.io/Ovelo/",
+  "downloadUrl": "https://github.com/doraeyi/Ovelo/releases/latest",
+  "image": "https://doraeyi.github.io/Ovelo/images/panel.png",
+  "license": "https://opensource.org/licenses/MIT",
+  "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" }
+}
+</script>
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="./"><img src="favicon.ico" alt="" width="24" height="24">Ovelo</a>
+    <nav>
+      <a class="hide-sm" href="#features">Features</a>
+      <a class="hide-sm" href="#modules">Modules</a>
+      <a href="#install">Install</a>
+      <a href="https://github.com/doraeyi/Ovelo">GitHub</a>
+      <a href="zh/" hreflang="zh-Hant" lang="zh-Hant">中文</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <div class="hero">
+    <div class="wrap">
+      <h1>Dynamic Island for Windows</h1>
+      <p class="lead">Ovelo puts a small capsule at the top of your screen. It shows what matters – the song that's playing, Claude Code finishing a task, your next alarm – and expands into a full panel when you hover over it.</p>
+      <div class="cta">
+        <a class="btn primary" href="https://github.com/doraeyi/Ovelo/releases/latest">Download for Windows</a>
+        <a class="btn" href="https://github.com/doraeyi/Ovelo">View on GitHub</a>
+      </div>
+      <p class="note">Free and open source (MIT) · Windows 10 / 11, 64-bit · No installer needed</p>
+      <div class="shot small"><img src="images/capsule.png" alt="Ovelo collapsed: a small capsule at the top of the screen showing the current song" width="186" height="32"></div>
+      <div class="shot"><img src="images/panel.png" alt="Ovelo expanded panel on Windows with clock, Spotify music controls, countdown timer and alarms" width="1142" height="190"></div>
+    </div>
+  </div>
+
+  <section id="features">
+    <div class="wrap">
+      <h2>Light enough to forget it's running</h2>
+      <p class="sub">Built from the ground up for performance – no Electron, no webview, no polling.</p>
+      <div class="grid">
+        <div class="card"><div class="num">~10 MB</div><h3>Idle memory</h3><p>Smaller than a single browser tab.</p></div>
+        <div class="card"><div class="num">0%</div><h3>Idle CPU</h3><p>Event-driven: it only wakes up when something actually happens.</p></div>
+        <div class="card"><div class="num">0.1 s</div><h3>Startup</h3><p>The capsule appears almost instantly.</p></div>
+        <div class="card"><div class="num">&lt; 2 MB</div><h3>Download</h3><p>Three small native executables, no runtime to install.</p></div>
+      </div>
+      <div class="grid" style="margin-top:16px">
+        <div class="card"><h3>Smooth spring animations</h3><p>Expand and collapse run on the GPU through DirectComposition and DWM, so they never stutter.</p></div>
+        <div class="card"><h3>Out of your way in full screen</h3><p>Hides automatically during games, videos and presentations, then sums up what you missed.</p></div>
+        <div class="card"><h3>Global hotkey</h3><p>Press <code>Ctrl+Alt+O</code> to pin the panel open, press again to close it.</p></div>
+        <div class="card"><h3>Private by design</h3><p>No account, no telemetry – Ovelo itself never goes online. Everything stays on your PC.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="modules">
+    <div class="wrap">
+      <h2>Modules</h2>
+      <p class="sub">Drag up to four modules into each mode and switch modes with a click.</p>
+      <div class="modules">
+        <div class="module"><i class="dot"></i><div><b>Music</b><span>Album art, title, progress and playback controls for Spotify, YouTube Music, browsers and any player that supports Windows media controls.</span></div></div>
+        <div class="module"><i class="dot"></i><div><b>Claude Code</b><span>5-hour and weekly usage, plus a notification when Claude finishes or needs your input. One-click setup.</span></div></div>
+        <div class="module"><i class="dot"></i><div><b>Notification center</b><span>A phone-style list of notifications from Outlook, Teams, LINE, browsers and more.</span></div></div>
+        <div class="module"><i class="dot"></i><div><b>Outlook meetings</b><span>Today's upcoming meetings with a countdown (classic Outlook).</span></div></div>
+        <div class="module"><i class="dot"></i><div><b>Countdown timer</b><span>Presets, ±1 minute while running, and a chime when time's up.</span></div></div>
+        <div class="module"><i class="dot"></i><div><b>Alarms</b><span>Up to four daily alarms that ring even when the capsule is collapsed.</span></div></div>
+        <div class="module"><i class="dot"></i><div><b>Bluetooth &amp; AirPods</b><span>Battery levels for paired devices, including AirPods left, right and case.</span></div></div>
+        <div class="module"><i class="dot"></i><div><b>Memo</b><span>A tiny to-do list saved as plain text – edit it in Notepad if you like.</span></div></div>
+        <div class="module"><i class="dot"></i><div><b>Window switcher</b><span>Your open windows, one click away – great with an auto-hidden taskbar.</span></div></div>
+        <div class="module"><i class="dot"></i><div><b>Privacy indicator</b><span>Shows when an app uses your microphone or camera; click to mute the mic.</span></div></div>
+        <div class="module"><i class="dot"></i><div><b>Clock &amp; IME indicator</b><span>Time, date and your current input-method state at a glance.</span></div></div>
+        <div class="module"><i class="dot"></i><div><b>Custom widgets</b><span>Show anything from your own scripts via JSON or the <code>ovelo-cli</code> command.</span></div></div>
+      </div>
+    </div>
+  </section>
+
+  <section id="settings">
+    <div class="wrap split">
+      <div>
+        <h2>Make it yours</h2>
+        <p class="sub" style="margin-bottom:16px">A native settings app with a live preview – no config files required.</p>
+        <p style="color:var(--dim);margin:0">Arrange modules into modes, pick an accent color and theme, set the capsule width and position, choose when it expands, and turn on start with Windows. You can also put a mode on a second monitor as a full-screen dashboard, with touch support.</p>
+      </div>
+      <img src="images/settings.png" alt="Ovelo settings window: drag modules into modes" width="986" height="673" loading="lazy">
+    </div>
+  </section>
+
+  <section id="install">
+    <div class="wrap">
+      <h2>Install in a minute</h2>
+      <p class="sub">No installer, no admin rights.</p>
+      <ol class="steps">
+        <li>Download the latest <b>Ovelo-v&lt;version&gt;.zip</b> from <a href="https://github.com/doraeyi/Ovelo/releases/latest">GitHub Releases</a>.</li>
+        <li>Unzip it to a permanent folder, for example <code>D:\Apps\Ovelo</code>. Keep the three <code>.exe</code> files together.</li>
+        <li>Run <code>ovelo.exe</code>. If SmartScreen says “Windows protected your PC”, choose <b>More info → Run anyway</b> (the app isn't code-signed yet).</li>
+        <li>Right-click the tray icon → <b>Settings…</b> to pick your modules and turn on start with Windows.</li>
+      </ol>
+      <h3 style="margin:28px 0 12px">Send notifications from any script</h3>
+<pre><code>ovelo-cli notify "Build finished"
+ovelo-cli notify "Tests failed: 3 errors" --danger
+ovelo-cli timer 25
+ovelo-cli widget build --text "Passed" --sub "3 min 12 s"</code></pre>
+    </div>
+  </section>
+
+  <section id="faq">
+    <div class="wrap">
+      <h2>FAQ</h2>
+      <details><summary>How do I get a Dynamic Island on Windows 11?</summary><p>Download Ovelo, unzip it and run <code>ovelo.exe</code>. A capsule appears at the top center of your screen; hover over it or press Ctrl+Alt+O to expand it.</p></details>
+      <details><summary>Is Ovelo free?</summary><p>Yes. Ovelo is free and open source under the MIT license.</p></details>
+      <details><summary>Does it slow down my PC or games?</summary><p>No. It uses about 10 MB of memory, 0% CPU when idle, and hides itself in full-screen apps and games.</p></details>
+      <details><summary>Does it work with Spotify?</summary><p>Yes – and with YouTube Music, browsers and any player that supports Windows' system media transport controls.</p></details>
+      <details><summary>Why does Windows show a SmartScreen warning?</summary><p>The executables aren't code-signed yet. Choose “More info → Run anyway”; you can review the full source code on GitHub.</p></details>
+      <details><summary>What language is the interface in?</summary><p>The interface is currently in Traditional Chinese. Most features are icon-driven and easy to use either way.</p></details>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>Ovelo · MIT License</span>
+    <span><a href="https://github.com/doraeyi/Ovelo">GitHub</a> · <a href="https://github.com/doraeyi/Ovelo/releases">Releases</a> · <a href="https://github.com/doraeyi/Ovelo/issues">Report an issue</a> · <a href="zh/" hreflang="zh-Hant" lang="zh-Hant">繁體中文</a></span>
+  </div>
+</footer>
+
+</body>
+</html>
