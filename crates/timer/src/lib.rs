@@ -1,4 +1,5 @@
-//! 計時器（番茄鐘）：點 5／15／25／45 分鐘開始倒數，可以暫停、停止；時間到用停留型即時活動提醒。
+//! 倒數計時器：點 5／15／25 分鐘或自訂時長（大字兩側 −／＋ 一分鐘）開始倒數，計時中也能 ±1 分鐘；
+//! 可以暫停、停止；時間到用停留型即時活動提醒，並可播放系統的「鬧鐘」音效。
 //!
 //! 效能重點：
 //! - 收合時不逐秒更新：膠囊右側標記只顯示「⏱15:30」（結束的時刻），開始、暫停、結束時各改一次。
@@ -17,7 +18,9 @@ use std::time::{Duration, Instant};
 use ovelo_api::{Align, Canvas, Color, Context, Event, Module, Rect, Size, Table, TextStyle};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
-use logic::{H, Hit, PAD, PRESETS, W};
+use logic::{CUSTOM_MAX, CUSTOM_MIN, H, Hit, PAD, PRESETS, W};
+use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC};
+use windows::core::w;
 
 const TICK: u8 = 0;
 
@@ -36,7 +39,11 @@ pub struct Timer {
     remaining: String,
     status: String,
     badge: String,
+    activity: String,
     announce: bool,
+    sound: bool,
+    /// 自訂時長（分鐘）：閒置時大字顯示的值，按「開始」用它。
+    custom: u32,
 }
 
 impl Default for Timer {
@@ -54,7 +61,10 @@ impl Timer {
             remaining: String::with_capacity(16),
             status: String::with_capacity(32),
             badge: String::with_capacity(16),
+            activity: String::with_capacity(48),
             announce: true,
+            sound: true,
+            custom: 10,
         };
         t.refresh_text();
         t
@@ -73,9 +83,8 @@ impl Timer {
         self.status.clear();
         match self.state {
             State::Idle => {
-                self.remaining.clear();
-                self.remaining.push_str("計時器");
-                self.status.push_str("選一個時間開始");
+                logic::write_remaining(u64::from(self.custom) * 60_000, &mut self.remaining);
+                self.status.push_str("−／＋ 調整時長，按 ▶ 開始");
             }
             State::Running { total_ms, .. } => {
                 logic::write_remaining(left, &mut self.remaining);
@@ -138,6 +147,31 @@ impl Timer {
         self.after_change(cx);
     }
 
+    /// −／＋：閒置時改自訂時長，計時中（或暫停中）改剩餘時間，總長一起調整。
+    fn adjust(&mut self, plus: bool, cx: &mut dyn Context) {
+        match self.state {
+            State::Idle => {
+                let next = if plus { self.custom + 1 } else { self.custom.saturating_sub(1) }.clamp(CUSTOM_MIN, CUSTOM_MAX);
+                if next == self.custom {
+                    return;
+                }
+                self.custom = next;
+            }
+            State::Running { total_ms, .. } => {
+                let left = self.left_ms();
+                let Some(next) = logic::adjust_left(left, plus) else { return };
+                let total_ms = (total_ms + next).saturating_sub(left).max(60_000);
+                self.state = State::Running { end: Instant::now() + Duration::from_millis(next), total_ms };
+                self.arm(next, cx);
+            }
+            State::Paused { left_ms, total_ms } => {
+                let Some(next) = logic::adjust_left(left_ms, plus) else { return };
+                self.state = State::Paused { left_ms: next, total_ms: (total_ms + next).saturating_sub(left_ms).max(60_000) };
+            }
+        }
+        self.after_change(cx);
+    }
+
     fn reset(&mut self, cx: &mut dyn Context) {
         self.state = State::Idle;
         self.disarm(cx);
@@ -173,7 +207,15 @@ impl Timer {
         self.disarm(cx);
         if self.announce {
             // 停留到使用者展開面板看過為止，不會錯過
-            cx.show_activity(&format!("⏱ 時間到・{} 分鐘", total / 60_000), Color::Accent, 0);
+            self.activity.clear();
+            let _ = write!(self.activity, "⏱ 時間到・{} 分鐘", total.div_ceil(60_000));
+            cx.show_activity(&self.activity, Color::Accent, 0);
+        }
+        if self.sound {
+            // 系統音效配置裡的「鬧鐘 1」，非同步播放、不擋主執行緒
+            unsafe {
+                let _ = PlaySoundW(w!("Notification.Looping.Alarm"), None, SND_ALIAS | SND_ASYNC);
+            }
         }
         self.after_change(cx);
     }
@@ -193,7 +235,10 @@ impl Module for Timer {
     }
 
     fn configure(&mut self, table: &Table) -> Result<(), String> {
-        self.announce = table.bool("announce")?.unwrap_or(true);
+        let announce = table.bool("announce")?.unwrap_or(true);
+        let sound = table.bool("sound")?.unwrap_or(true);
+        self.announce = announce;
+        self.sound = sound;
         Ok(())
     }
 
@@ -216,6 +261,9 @@ impl Module for Timer {
             }
             Event::Click { x, y } => match logic::hit(x, y, self.active()) {
                 Some(Hit::Preset(i)) => self.start(PRESETS[i], cx),
+                Some(Hit::Start) => self.start(self.custom, cx),
+                Some(Hit::Minus) => self.adjust(false, cx),
+                Some(Hit::Plus) => self.adjust(true, cx),
                 Some(Hit::Toggle) => self.toggle(cx),
                 Some(Hit::Reset) => self.reset(cx),
                 None => {}
@@ -239,8 +287,12 @@ impl Module for Timer {
         Some(match logic::hit(x, y, self.active())? {
             Hit::Preset(0) => "開始 5 分鐘",
             Hit::Preset(1) => "開始 15 分鐘",
-            Hit::Preset(2) => "開始 25 分鐘（一個番茄鐘）",
-            Hit::Preset(_) => "開始 45 分鐘",
+            Hit::Preset(_) => "開始 25 分鐘（一個番茄鐘）",
+            Hit::Start => "用上面的時間開始",
+            Hit::Minus if self.active() => "少一分鐘",
+            Hit::Minus => "時長減一分鐘",
+            Hit::Plus if self.active() => "多一分鐘",
+            Hit::Plus => "時長加一分鐘",
             Hit::Toggle if matches!(self.state, State::Paused { .. }) => "繼續計時",
             Hit::Toggle => "暫停",
             Hit::Reset => "停止並歸零",
@@ -250,19 +302,22 @@ impl Module for Timer {
     fn draw(&mut self, c: &mut Canvas) {
         let Size { w, h } = c.size();
         c.fill(Rect::new(0.0, 0.0, w, h), Color::Surface, 14.0);
-        let style = if self.active() { TextStyle::Display } else { TextStyle::Title };
+        let style = TextStyle::Display;
         let color = if matches!(self.state, State::Paused { .. }) { Color::TextDim } else { Color::Text };
         c.text(&self.remaining, Rect::new(PAD, 4.0, w - 2.0 * PAD, 50.0), style, color, Align::Center);
         c.text(&self.status, Rect::new(PAD, 50.0, w - 2.0 * PAD, 18.0), TextStyle::Small, Color::TextDim, Align::Center);
         let paused = matches!(self.state, State::Paused { .. });
-        for (hit, r) in logic::buttons(self.active()) {
+        let (buttons, n) = logic::buttons(self.active());
+        for &(hit, r) in &buttons[..n] {
             c.fill(r, Color::Background, r.h / 2.0);
             // Segoe Fluent Icons：Pause、Play、Stop
             let (text, style) = match hit {
                 Hit::Preset(0) => ("5 分", TextStyle::Label),
                 Hit::Preset(1) => ("15 分", TextStyle::Label),
-                Hit::Preset(2) => ("25 分", TextStyle::Label),
-                Hit::Preset(_) => ("45 分", TextStyle::Label),
+                Hit::Preset(_) => ("25 分", TextStyle::Label),
+                Hit::Start => ("\u{E768}", TextStyle::Icon),
+                Hit::Minus => ("−", TextStyle::Title),
+                Hit::Plus => ("＋", TextStyle::Title),
                 Hit::Toggle if paused => ("\u{E768}", TextStyle::Icon),
                 Hit::Toggle => ("\u{E769}", TextStyle::Icon),
                 Hit::Reset => ("\u{E71A}", TextStyle::Icon),

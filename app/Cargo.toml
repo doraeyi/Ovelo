@@ -25,6 +25,7 @@ ovelo-outlook = { path = "../crates/outlook" }
 ovelo-privacy = { path = "../crates/privacy" }
 ovelo-widget = { path = "../crates/widget" }
 ovelo-timer = { path = "../crates/timer" }
+ovelo-alarm = { path = "../crates/alarm" }
 windows-numerics = { version = "0.3", default-features = false }
 windows = { workspace = true, features = [
     "Win32_Foundation",

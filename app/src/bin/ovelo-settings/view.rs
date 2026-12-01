@@ -76,7 +76,15 @@ enum Opt {
     Bool(bool),
     /// 預設、最小、最大、每次加減。
     Int(u32, u32, u32, u32),
+    /// 鬧鐘的時間清單（`times = ["07:30", …]`）：每個鬧鐘一列，最後多一列「新增」。
+    Alarms,
 }
+
+/// 鬧鐘控制項分成 7 格：時 −、時、時 ＋、分 −、分、分 ＋、刪除。
+const ALARM_W: f32 = 7.0 * 28.0;
+const ALARM_LABELS: [&str; ovelo_alarm::logic::MAX_ALARMS] = ["鬧鐘 1", "鬧鐘 2", "鬧鐘 3", "鬧鐘 4"];
+/// 每按一下分鐘 ± 多少。
+const ALARM_MINUTE_STEP: u16 = 5;
 
 /// 「模組選項」頁：各模組可以調的選項（key, 顯示名稱, 種類）。完整說明取自預設設定檔的註解，顯示在提示裡。
 /// 一個模組的選項：（模組 id, [（key, 顯示名稱, 種類）]）。
@@ -113,7 +121,8 @@ const MODULE_OPTIONS: &[ModuleOptions] = &[
     ),
     ("apps", &[("show_titles", "顯示視窗標題", Opt::Bool(true))]),
     ("ime", &[("badge", "顯示「中」「英」標記", Opt::Bool(true))]),
-    ("timer", &[("announce", "時間到時提醒", Opt::Bool(true))]),
+    ("timer", &[("announce", "時間到時提醒", Opt::Bool(true)), ("sound", "時間到時播放音效", Opt::Bool(true))]),
+    ("alarm", &[("sound", "響的時候播放音效", Opt::Bool(true)), ("times", "", Opt::Alarms)]),
     ("privacy", &[("badge", "膠囊亮麥克風／鏡頭圖示", Opt::Bool(true)), ("announce", "開始使用時顯示是哪個程式", Opt::Bool(true))]),
 ];
 
@@ -159,6 +168,9 @@ enum Control {
     DashMode { index: usize },
     /// 「連接 Claude Code」按鈕（Claude 卡片的最後一列），說明文字是目前的狀態。
     ClaudeLink { status: crate::claude_link::Status },
+    /// 第 `slot` 個鬧鐘：`times[..count]` 是設定檔裡全部的鬧鐘（一天中的第幾分鐘，照設定檔順序）；
+    /// `slot == count` 是「新增」那一列。
+    Alarm { slot: usize, times: [u16; ovelo_alarm::logic::MAX_ALARMS], count: usize },
 }
 
 /// 瀏海頁的版面：每張卡片的範圍、標題，以及每一列的（說明, 控制項, 控制項範圍）。
@@ -577,6 +589,7 @@ impl View {
                         Control::Choice { .. } | Control::DashMode { .. } => Rect::new(x + col_w - 20.0 - 172.0, ry + 8.0, 172.0, 28.0),
                         Control::Toggle { .. } => Rect::new(x + col_w - 20.0 - 40.0, ry + 12.0, 40.0, 20.0),
                         Control::ClaudeLink { .. } => Rect::new(x + col_w - 20.0 - 96.0, ry + 8.0, 96.0, 28.0),
+                        Control::Alarm { .. } => Rect::new(x + col_w - 20.0 - ALARM_W, ry + 8.0, ALARM_W, 28.0),
                         Control::Text => Rect::new(x + col_w - 20.0 - 170.0, ry + 6.0, 170.0, 32.0),
                         Control::Themes => Rect::new(x + 20.0, ry + 30.0, col_w - 40.0, h - 30.0),
                         Control::Accent => Rect::new(x + col_w - 20.0 - 8.0 * 26.0, ry + 12.0, 8.0 * 26.0, 20.0),
@@ -616,7 +629,11 @@ impl View {
             c.text(title, Rect::new(card.x + 20.0, card.y + 14.0, card.w - 40.0, 22.0), TextStyle::Label, Color::Text, Align::Leading);
             for (label, control, r) in rows {
                 let row_y = match control {
-                    Control::Step { .. } | Control::Choice { .. } | Control::DashMode { .. } | Control::ClaudeLink { .. } => r.y - 8.0,
+                    Control::Step { .. }
+                    | Control::Choice { .. }
+                    | Control::DashMode { .. }
+                    | Control::ClaudeLink { .. }
+                    | Control::Alarm { .. } => r.y - 8.0,
                     Control::Toggle { .. } | Control::Accent => r.y - 12.0,
                     Control::Text => r.y - 6.0,
                     Control::Themes => r.y - 30.0,
@@ -646,6 +663,24 @@ impl View {
                         c.fill(Rect::new(kx, r.y + 3.0, knob, knob), if value { Color::Background } else { Color::TextDim }, knob / 2.0);
                     }
                     Control::Text => c.fill(*r, Color::Background, 6.0),
+                    Control::Alarm { slot, times, count } => {
+                        let cell = |k: usize| Rect::new(r.x + k as f32 * 28.0, r.y, 28.0, 28.0);
+                        if slot >= count {
+                            let b = Rect::new(r.x + 3.0 * 28.0, r.y, 4.0 * 28.0, 28.0);
+                            c.fill(b, Color::Background, 6.0);
+                            c.text("＋ 新增", b, TextStyle::Body, Color::Text, Align::Center);
+                        } else {
+                            let m = times[slot];
+                            // 最後一格是 Segoe Fluent Icons 的 Cancel（刪除）
+                            for (k, text) in [(0, "−"), (2, "＋"), (3, "−"), (5, "＋"), (6, "\u{E711}")] {
+                                c.fill(cell(k), Color::Background, 6.0);
+                                let (style, color) = if k == 6 { (TextStyle::Icon, Color::TextDim) } else { (TextStyle::Body, Color::Text) };
+                                c.text(text, cell(k), style, color, Align::Center);
+                            }
+                            c.text(&format!("{:02}", m / 60), cell(1), TextStyle::Label, Color::Text, Align::Center);
+                            c.text(&format!("{:02}", m % 60), cell(4), TextStyle::Label, Color::Text, Align::Center);
+                        }
+                    }
                     Control::ClaudeLink { status } => {
                         // 還沒連接：強調色的主要按鈕；已連接：低調的次要按鈕
                         let primary = status == crate::claude_link::Status::NotConnected;
@@ -730,6 +765,28 @@ impl View {
                 self.set_values(&[("appearance", "accent", edit::quote(&format!("#{color:06X}")))]);
             }
             Control::Text => return false,
+            Control::Alarm { slot, mut times, mut count } => {
+                let k = ((x - r.x) / 28.0).floor() as usize;
+                if slot >= count {
+                    if !(3..7).contains(&k) {
+                        return false;
+                    }
+                    times[count] = 7 * 60;
+                    count += 1;
+                } else {
+                    let Some(m) = alarm_step(times[slot], k) else {
+                        if k != 6 {
+                            return false;
+                        }
+                        times.copy_within(slot + 1..count, slot);
+                        count -= 1;
+                        self.write_alarms(&times[..count]);
+                        return true;
+                    };
+                    times[slot] = m;
+                }
+                self.write_alarms(&times[..count]);
+            }
             Control::ClaudeLink { status } => {
                 use crate::claude_link::Status;
                 let result = match status {
@@ -777,20 +834,35 @@ impl View {
             let Some((_, name, _)) = modules::INFO.iter().find(|(i, _, _)| i == id) else { continue };
             let table = self.cfg.module_table(id);
             let section = SECTIONS.iter().find(|s| s[7..] == **id).copied().unwrap_or("module");
-            let rows: Vec<(&'static str, Control)> = opts
-                .iter()
-                .map(|&(key, label, opt)| {
-                    let control = match opt {
-                        Opt::Bool(d) => Control::Toggle { section, key, value: table.bool(key).ok().flatten().unwrap_or(d) },
-                        Opt::Int(d, lo, hi, step) => {
-                            let v = table.int(key).ok().flatten().map_or(d, |v| v.clamp(i64::from(lo), i64::from(hi)) as u32);
-                            Control::Step { section, key, value: v, step, lo, hi }
+            let mut rows: Vec<(&'static str, Control)> = Vec::new();
+            for &(key, label, opt) in *opts {
+                let control = match opt {
+                    Opt::Bool(d) => Control::Toggle { section, key, value: table.bool(key).ok().flatten().unwrap_or(d) },
+                    Opt::Int(d, lo, hi, step) => {
+                        let v = table.int(key).ok().flatten().map_or(d, |v| v.clamp(i64::from(lo), i64::from(hi)) as u32);
+                        Control::Step { section, key, value: v, step, lo, hi }
+                    }
+                    Opt::Alarms => {
+                        // 看不懂的值略過（Ovelo 本體會顯示錯誤）；調整後會被寫成合法的清單
+                        let mut times = [0u16; ovelo_alarm::logic::MAX_ALARMS];
+                        let mut count = 0;
+                        for t in table.str_array(key).ok().flatten().unwrap_or_default() {
+                            if let Some(m) = ovelo_alarm::logic::parse_time(t)
+                                && count < times.len()
+                            {
+                                times[count] = m;
+                                count += 1;
+                            }
                         }
-                    };
-                    (label, control)
-                })
-                .collect();
-            let mut rows = rows;
+                        let slots = (count + 1).min(times.len());
+                        for (slot, label) in ALARM_LABELS.iter().enumerate().take(slots) {
+                            rows.push((label, Control::Alarm { slot, times, count }));
+                        }
+                        continue;
+                    }
+                };
+                rows.push((label, control));
+            }
             if *id == "claude" {
                 rows.push((self.claude.label(), Control::ClaudeLink { status: self.claude }));
             }
@@ -940,6 +1012,21 @@ impl View {
                                 return Some(status.tooltip().into());
                             }
                             continue;
+                        }
+                        if let Control::Alarm { slot, count, .. } = *control {
+                            if !r.contains(x, y) {
+                                continue;
+                            }
+                            let tip = match ((x - r.x) / 28.0).floor() as usize {
+                                _ if slot >= count => "新增一個鬧鐘（每天 07:00，再調整時間）",
+                                0 => "早一小時",
+                                2 => "晚一小時",
+                                3 => "早 5 分鐘",
+                                5 => "晚 5 分鐘",
+                                6 => "刪除這個鬧鐘",
+                                _ => "每天這個時間響；用兩側的 −／＋ 調整",
+                            };
+                            return Some(tip.into());
                         }
                         let (Control::Toggle { section, key, .. } | Control::Step { section, key, .. }) = control else { continue };
                         let row = Rect::new(card.x, r.y + r.h / 2.0 - ROW / 2.0, card.w, ROW);
@@ -1165,6 +1252,12 @@ impl View {
     }
 
     /// 寫幾個單一值：(區段, key, 已寫好的 TOML 值)。只換掉那幾個值的文字，其他內容原樣保留。
+    /// 鬧鐘清單照目前順序寫回 `[module.alarm] times`。
+    fn write_alarms(&mut self, times: &[u16]) {
+        let values: Vec<String> = times.iter().map(|m| format!("{:02}:{:02}", m / 60, m % 60)).collect();
+        self.set_values(&[("module.alarm", "times", edit::array_text(&values))]);
+    }
+
     fn set_values(&mut self, values: &[(&str, &str, String)]) {
         self.errors.clear();
         let path = config::path();
@@ -1267,7 +1360,22 @@ const SECTIONS: &[&str] = &[
     "module.ime",
     "module.privacy",
     "module.timer",
+    "module.alarm",
 ];
+
+/// 鬧鐘控制項第 `k` 格按下後的新時間（一天中的第幾分鐘）；不是 ± 格就回傳 None。
+/// 小時循環（23 → 0），分鐘以 5 分鐘為一格循環、不進位到小時。
+fn alarm_step(m: u16, k: usize) -> Option<u16> {
+    let (h, mi) = (m / 60, m % 60);
+    let s = ALARM_MINUTE_STEP;
+    Some(match k {
+        0 => (h + 23) % 24 * 60 + mi,
+        2 => (h + 1) % 24 * 60 + mi,
+        3 => h * 60 + if mi == 0 { 60 - s } else { (mi - 1) / s * s },
+        5 => h * 60 + (mi / s + 1) * s % 60,
+        _ => return None,
+    })
+}
 
 /// 預設設定檔裡 `[section]` 底下那個 key 的說明：同一行 `# 說明`，沒有的話用上面緊接著的註解行。
 fn option_comment(section: &str, key: &str) -> Option<String> {
@@ -1301,6 +1409,7 @@ mod tests {
             for (key, _, opt) in *opts {
                 assert!(option_comment(&format!("module.{id}"), key).is_some(), "預設設定檔沒有 [module.{id}] {key} 的說明");
                 match *opt {
+                    Opt::Alarms => assert_eq!(table.str_array(key).unwrap(), Some(vec![]), "[module.{id}] {key}"),
                     Opt::Bool(d) => assert_eq!(table.bool(key).unwrap(), Some(d), "[module.{id}] {key}"),
                     Opt::Int(d, lo, hi, _) => {
                         assert_eq!(table.int(key).unwrap(), Some(i64::from(d)), "[module.{id}] {key}");
@@ -1309,6 +1418,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn alarm_steps_wrap() {
+        assert_eq!(alarm_step(7 * 60 + 30, 0), Some(6 * 60 + 30));
+        assert_eq!(alarm_step(30, 0), Some(23 * 60 + 30), "0 點往前是 23 點");
+        assert_eq!(alarm_step(23 * 60, 2), Some(0));
+        assert_eq!(alarm_step(7 * 60 + 55, 5), Some(7 * 60), "分鐘循環、不進位");
+        assert_eq!(alarm_step(7 * 60, 3), Some(7 * 60 + 55));
+        assert_eq!(alarm_step(7 * 60 + 7, 3), Some(7 * 60 + 5), "不是 5 的倍數時先對齊");
+        assert_eq!(alarm_step(7 * 60 + 7, 5), Some(7 * 60 + 10));
+        assert_eq!(alarm_step(7 * 60, 1), None);
     }
 
     #[test]

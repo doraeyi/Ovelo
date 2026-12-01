@@ -8,35 +8,71 @@ pub const W: f32 = 260.0;
 pub const H: f32 = 120.0;
 pub const PAD: f32 = 14.0;
 /// 快速開始的分鐘數。
-pub const PRESETS: [u32; 4] = [5, 15, 25, 45];
+pub const PRESETS: [u32; 3] = [5, 15, 25];
+/// 自訂時長的範圍（分鐘）。
+pub const CUSTOM_MIN: u32 = 1;
+pub const CUSTOM_MAX: u32 = 600;
 const CHIP_H: f32 = 28.0;
 const CHIP_GAP: f32 = 8.0;
+/// 大字兩側「−」「＋」的大小與位置。
+const ADJ: f32 = 32.0;
+const ADJ_Y: f32 = 13.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Hit {
     /// 第 i 個快速開始。
     Preset(usize),
+    /// 用自訂的分鐘數開始。
+    Start,
+    /// 少一分鐘（閒置時改自訂時長，計時中改剩餘時間）。
+    Minus,
+    /// 多一分鐘。
+    Plus,
     /// 暫停／繼續。
     Toggle,
     /// 停止並歸零。
     Reset,
 }
 
-/// 下排的按鈕。計時中（或暫停中）是「暫停／繼續」與「停止」，閒置時是快速開始的分鐘數。
-pub fn buttons(active: bool) -> Vec<(Hit, Rect)> {
+/// 最多幾個按鈕（閒置時：−、＋、三個預設、開始）。
+pub const MAX_BUTTONS: usize = 6;
+
+/// 所有按鈕：（按鈕們, 實際個數）。固定大小的陣列，繪製時不配置記憶體。
+/// 兩側永遠是「−」「＋」；下排計時中（或暫停中）是「暫停／繼續」與「停止」，閒置時是快速開始與「開始」。
+pub fn buttons(active: bool) -> ([(Hit, Rect); MAX_BUTTONS], usize) {
+    let none = (Hit::Reset, Rect::new(0.0, 0.0, 0.0, 0.0));
+    let mut out = [none; MAX_BUTTONS];
+    out[0] = (Hit::Minus, Rect::new(PAD, ADJ_Y, ADJ, ADJ));
+    out[1] = (Hit::Plus, Rect::new(W - PAD - ADJ, ADJ_Y, ADJ, ADJ));
     let y = H - PAD - CHIP_H;
     if active {
         let w = (W - 2.0 * PAD - CHIP_GAP) / 2.0;
-        vec![(Hit::Toggle, Rect::new(PAD, y, w, CHIP_H)), (Hit::Reset, Rect::new(PAD + w + CHIP_GAP, y, w, CHIP_H))]
+        out[2] = (Hit::Toggle, Rect::new(PAD, y, w, CHIP_H));
+        out[3] = (Hit::Reset, Rect::new(PAD + w + CHIP_GAP, y, w, CHIP_H));
+        (out, 4)
     } else {
-        let n = PRESETS.len() as f32;
+        let n = (PRESETS.len() + 1) as f32;
         let w = (W - 2.0 * PAD - CHIP_GAP * (n - 1.0)) / n;
-        (0..PRESETS.len()).map(|i| (Hit::Preset(i), Rect::new(PAD + i as f32 * (w + CHIP_GAP), y, w, CHIP_H))).collect()
+        for i in 0..=PRESETS.len() {
+            let hit = if i < PRESETS.len() { Hit::Preset(i) } else { Hit::Start };
+            out[2 + i] = (hit, Rect::new(PAD + i as f32 * (w + CHIP_GAP), y, w, CHIP_H));
+        }
+        (out, 3 + PRESETS.len())
     }
 }
 
 pub fn hit(x: f32, y: f32, active: bool) -> Option<Hit> {
-    buttons(active).into_iter().find(|(_, r)| r.contains(x, y)).map(|(h, _)| h)
+    let (b, n) = buttons(active);
+    b[..n].iter().find(|(_, r)| r.contains(x, y)).map(|(h, _)| *h)
+}
+
+/// 剩餘時間加減一分鐘後的值；剩不到一分鐘時不能再減（回傳 None）。
+pub fn adjust_left(left_ms: u64, plus: bool) -> Option<u64> {
+    if plus {
+        Some((left_ms + 60_000).min(u64::from(CUSTOM_MAX) * 60_000))
+    } else {
+        (left_ms > 60_000).then(|| left_ms - 60_000)
+    }
 }
 
 /// 剩餘時間「24:59」；一小時以上「1:02:03」。秒數無條件進位（還剩 0.2 秒顯示 0:01）。
@@ -84,12 +120,26 @@ mod tests {
 
     #[test]
     fn buttons_hit() {
-        let idle = buttons(false);
-        assert_eq!(idle.len(), PRESETS.len());
-        let r = idle[2].1;
+        let (idle, n) = buttons(false);
+        assert_eq!(n, PRESETS.len() + 3);
+        let r = idle[4].1;
         assert_eq!(hit(r.x + 2.0, r.y + 2.0, false), Some(Hit::Preset(2)));
-        let run = buttons(true);
-        assert_eq!(hit(run[1].1.x + 2.0, run[1].1.y + 2.0, true), Some(Hit::Reset));
-        assert_eq!(hit(5.0, 5.0, true), None);
+        let r = idle[n - 1].1;
+        assert_eq!(hit(r.x + 2.0, r.y + 2.0, false), Some(Hit::Start));
+        assert!(r.x + r.w <= W - PAD + 0.01);
+        let (run, n) = buttons(true);
+        assert_eq!(n, 4);
+        assert_eq!(hit(run[3].1.x + 2.0, run[3].1.y + 2.0, true), Some(Hit::Reset));
+        assert_eq!(hit(PAD + 2.0, ADJ_Y + 2.0, true), Some(Hit::Minus));
+        assert_eq!(hit(W - PAD - 2.0, ADJ_Y + 2.0, false), Some(Hit::Plus));
+        assert_eq!(hit(W / 2.0, 5.0, true), None);
+    }
+
+    #[test]
+    fn adjust() {
+        assert_eq!(adjust_left(90_000, false), Some(30_000));
+        assert_eq!(adjust_left(60_000, false), None, "剩不到一分鐘不能再減");
+        assert_eq!(adjust_left(30_000, true), Some(90_000));
+        assert_eq!(adjust_left(u64::from(CUSTOM_MAX) * 60_000, true), Some(u64::from(CUSTOM_MAX) * 60_000));
     }
 }
