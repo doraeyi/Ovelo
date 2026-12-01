@@ -153,6 +153,10 @@ impl Module for Memo {
         "memo"
     }
 
+    fn anchor_top(&self) -> bool {
+        true
+    }
+
     fn size(&self) -> Size {
         Size { w: W, h: HEADER_H + ROW_H * self.rows as f32 + PAD }
     }

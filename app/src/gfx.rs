@@ -498,14 +498,15 @@ impl Gfx {
         Ok(())
     }
 
-    /// 呼叫模組的 draw。Canvas 已填好背景色。
+    /// 呼叫模組的 draw。surface 先清成透明：模組底下是背景上的等高卡片（`Layout::cards`），
+    /// 模組卡片的圓角與邊緣要透出同色的卡片，不能填面板底色，否則會看到一條接縫。
     pub fn draw_slot(&mut self, slot: &SlotVisual, l: &Layout, module: &mut dyn Module) -> Result<()> {
         let Some(surface) = slot.surface.clone() else {
             return Ok(());
         };
         let size = slot.size;
         self.with_canvas(&surface, l, size, |canvas| {
-            canvas.fill(Rect::new(0.0, 0.0, size.w, size.h), Color::Background, 0.0);
+            unsafe { canvas.d2d().Clear(Some(&windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F::default())) };
             module.draw(canvas);
         })
     }
@@ -692,6 +693,10 @@ impl Gfx {
                 c.text(label, r, TextStyle::Small, Color::Text, Align::Center);
             } else if !label.is_empty() {
                 c.text(label, cap, TextStyle::Label, Color::Text, Align::Center);
+            }
+            // 模組卡片：同一列等高，模組畫在上面（顏色相同，看起來就是一張卡片）
+            for &card in &l.cards {
+                c.fill(card, Color::Surface, crate::layout::CARD_RADIUS);
             }
             // Segoe Fluent Icons「Settings」：打開設定視窗
             c.text("\u{E713}", l.gear_dip(), TextStyle::Icon, Color::TextDim, Align::Center);

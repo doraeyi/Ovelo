@@ -119,7 +119,12 @@ impl Preview {
         let cap = &cfg.capsule;
         let geo = Geometry { width: cap.width as f32, top: 0.0 };
         let mon = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 3840, bottom: 2160 };
-        let l = Layout::compute(mon, 96, &sizes, false, Size::default(), geo);
+        let mut l = Layout::compute(mon, 96, &sizes, false, Size::default(), geo);
+        for (n, &i) in idx.iter().enumerate() {
+            if self.slots[i].module.anchor_top() {
+                l.anchor_top(n);
+            }
+        }
         let panel = Rect::new(l.expanded.left, 0.0, l.expanded.right - l.expanded.left, l.expanded.bottom);
         // 面板放不下就縮小（很少見：四個寬模組）
         let fit = (area.w / panel.w).min(area.h / panel.h).min(1.0);
@@ -163,10 +168,13 @@ impl Preview {
             if sizes.is_empty() {
                 root.text("這個模式還沒有模組：到「模式」頁把模組拖進來", l.content, TextStyle::Small, Color::TextDim, Align::Center);
             }
+            // 和 Ovelo 本體一樣：先畫等高的卡片，模組畫在上面
+            for &card in &l.cards {
+                root.fill(card, Color::Surface, crate::layout::CARD_RADIUS);
+            }
             for (n, &i) in idx.iter().enumerate() {
                 let r = l.slots[n];
                 let mut mc = Canvas::new(dc, res, r.x, r.y, Size { w: r.w, h: r.h }, &mut scratch);
-                mc.fill(Rect::new(0.0, 0.0, r.w, r.h), Color::Background, 0.0);
                 self.slots[i].module.draw(&mut mc);
             }
             dc.SetTransform(&old);

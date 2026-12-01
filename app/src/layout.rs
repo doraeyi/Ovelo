@@ -47,6 +47,8 @@ const OVERSHOOT_PAD: f32 = 16.0;
 const DOT_LEFT: f32 = 16.0;
 pub const DOT: f32 = 7.0;
 const DOT_STEP: f32 = 14.0;
+/// 模組卡片的圓角（和各模組自己畫的卡片底相同）。
+pub const CARD_RADIUS: f32 = 14.0;
 
 /// 膠囊形狀，座標相對於根 visual（像素）。上緣固定為 0。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -82,6 +84,9 @@ pub struct Layout {
     pub border: f32,
     /// 每個模組的位置（visual 座標，DIP），順序與傳入的 sizes 相同。
     pub slots: Vec<Rect>,
+    /// 每個模組底下的卡片（和 `slots` 同寬、同一列最高的高度）。核心畫在背景上，
+    /// 模組垂直置中放在裡面：一列卡片等高，矮的模組不會參差地浮在中間。
+    pub cards: Vec<Rect>,
     /// 內容區（visual 座標，DIP）。沒有模組時用來放提示文字。
     pub content: Rect,
     /// 錯誤訊息列（visual 座標，DIP）。
@@ -122,14 +127,17 @@ impl Layout {
         // 卡片不能比視窗寬（面板最窄 420，卡片 340，實際上一定放得下）
         let rw = px(RICH_ACTIVITY.w).min(surf_w - 2.0 * pad);
 
-        // ── 模組位置（DIP，visual 座標）：一列置中排列，垂直置中 ──
+        // ── 模組位置（DIP，visual 座標）：一列置中排列；卡片等高，模組在卡片裡垂直置中 ──
         let pad_dip = pad / s;
         let panel_left = (surf_w / s - panel_w) / 2.0;
         let mut x = panel_left + (panel_w - row_w) / 2.0;
+        let mut cards = Vec::with_capacity(sizes.len());
         let slots = sizes
             .iter()
             .map(|z| {
-                let r = Rect::new(x, HEADER_H + (row_h - z.h) / 2.0, z.w, z.h);
+                // 置中後取整數 DIP，模組的文字才不會落在半像素上變糊
+                let r = Rect::new(x, HEADER_H + ((row_h - z.h) / 2.0).round(), z.w, z.h);
+                cards.push(Rect::new(x, HEADER_H, z.w, row_h));
                 x += z.w + GAP;
                 r
             })
@@ -166,8 +174,16 @@ impl Layout {
             },
             border: px(BORDER).max(1.0),
             slots,
+            cards,
             content,
             footer,
+        }
+    }
+
+    /// 讓第 `i` 個模組貼齊卡片上緣（[`ovelo_api::Module::anchor_top`]），而不是在卡片裡置中。
+    pub fn anchor_top(&mut self, i: usize) {
+        if let (Some(slot), Some(card)) = (self.slots.get_mut(i), self.cards.get(i)) {
+            slot.y = card.y;
         }
     }
 
@@ -307,6 +323,20 @@ mod tests {
             }
             let f = l.footer.unwrap();
             assert!(f.y + f.h <= bottom);
+        }
+    }
+
+    #[test]
+    fn cards_share_row_height_and_contain_their_module() {
+        let sizes = [Size { w: 168.0, h: 84.0 }, Size { w: 380.0, h: 236.0 }, Size { w: 236.0, h: 92.0 }];
+        let l = Layout::compute(MON, 96, &sizes, false, Size::default(), Geometry::default());
+        assert_eq!(l.cards.len(), sizes.len());
+        for (c, r) in l.cards.iter().zip(&l.slots) {
+            assert_eq!(c.h, 236.0);
+            assert_eq!(c.y, l.cards[0].y);
+            assert_eq!((c.x, c.w), (r.x, r.w));
+            assert!(r.y >= c.y && r.y + r.h <= c.y + c.h);
+            assert_eq!(r.y, r.y.round());
         }
     }
 

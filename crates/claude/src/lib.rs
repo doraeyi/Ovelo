@@ -298,6 +298,10 @@ impl Module for ClaudeUsage {
         "claude"
     }
 
+    fn anchor_top(&self) -> bool {
+        true
+    }
+
     fn size(&self) -> Size {
         Size { w: 236.0, h: 92.0 }
     }

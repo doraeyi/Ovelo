@@ -377,6 +377,10 @@ impl Module for Notifications {
         "notifications"
     }
 
+    fn anchor_top(&self) -> bool {
+        true
+    }
+
     fn size(&self) -> Size {
         Size { w: W, h: logic::height(self.rows) }
     }

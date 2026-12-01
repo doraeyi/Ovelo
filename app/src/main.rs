@@ -476,6 +476,11 @@ impl App {
             let cap = &self.config.capsule;
             let geo = Geometry { width: cap.width as f32, top: cap.top as f32 };
             self.layout = Layout::compute(monitor_rect, dpi_x, &sizes, footer, room, geo);
+            for (n, &i) in self.shown.iter().enumerate() {
+                if self.slots[i].module.anchor_top() {
+                    self.layout.anchor_top(n);
+                }
+            }
             let l = &self.layout;
             SetWindowPos(self.hwnd, Some(HWND_TOPMOST), l.win_x, l.win_y, l.win_w, l.win_h, SWP_NOACTIVATE)?;
         }

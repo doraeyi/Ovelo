@@ -180,7 +180,14 @@ pub trait Module {
         None
     }
 
-    /// 畫出模組內容。Canvas 已經填好背景色，座標原點是模組左上角（DIP）。
+    /// 面板上同一列的卡片等高（取最高的模組），比較矮的模組預設在卡片裡垂直置中。
+    /// 有標題列、內容往下排的模組（清單、用量）回傳 true，改成貼齊卡片上緣。
+    fn anchor_top(&self) -> bool {
+        false
+    }
+
+    /// 畫出模組內容。背景是透明的，模組自己畫卡片底（`Color::Surface`、圓角 14）；
+    /// 核心會在底下畫一張同色、同寬、和同列最高模組等高的卡片。座標原點是模組左上角（DIP）。
     fn draw(&mut self, canvas: &mut Canvas);
 
     /// 畫大型即時活動（[`Context::show_rich_activity`]）的內容。Canvas 大小為 [`RICH_ACTIVITY`]，已填好背景色。
