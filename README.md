@@ -1,23 +1,120 @@
+<div align="center">
+
 # Ovelo
 
-Windows 10/11 的頂端動態膠囊。極輕量、事件驅動、為重度使用者與 AI 工作流程而生。
+**Windows 10/11 的頂端動態膠囊**
 
-## 下載與使用
+極輕量、事件驅動，為重度使用者與 AI 工作流程而生。
 
-1. 到 [Releases](../../releases) 下載最新的 `Ovelo-v<版本>.zip`。
-2. 解壓縮到固定的位置（例如 `D:\Apps\Ovelo`），三個 `.exe` 要放在一起。
-3. 執行 `ovelo.exe`。第一次若出現「Windows 已保護您的電腦」，按「其他資訊」→「仍要執行」（目前沒有程式碼簽章）。
-4. 系統匣圖示按右鍵 →「設定…」可以調整模組、開機自動啟動、連接 Claude Code。
+[下載最新版](https://github.com/doraeyi/Ovelo/releases/latest) · [使用說明](#使用方式) · [Claude Code 整合](docs/claude-code.md) · [開發](#從原始碼編譯)
 
-## 開發
+</div>
 
-- 開發規範與效能預算：[CLAUDE.md](CLAUDE.md)
-- 開發路線：[docs/roadmap.md](docs/roadmap.md)
-- 本機 API 與 `ovelo-cli`：[docs/local-api.md](docs/local-api.md)
-- 日常使用版安裝：`./scripts/install-local.ps1`（加 `-AutoStart` 開機執行）
-- Claude Code 整合（完成提醒、用量）：[docs/claude-code.md](docs/claude-code.md)
-- 打包下載檔：`./scripts/package.ps1`（產出 `dist\Ovelo-v<版本>.zip`）
-- 發行版本：`git tag v0.2.0; git push origin v0.2.0`，GitHub Actions 會自動編譯、打包並建立 Release（`.github/workflows/release.yml`）
+---
+
+Ovelo 在螢幕上方放一顆小膠囊，平常只顯示時間，有事情時往兩側拉長一行重點（換歌、Claude 跑完、會議快開始），滑鼠移上去或按快捷鍵就展開成完整面板。名字取自 **Over**（在上方）＋ **Velo**（速度）。
+
+## 特色
+
+- **幾乎不佔資源**：閒置約 10 MB 記憶體、0% CPU（不輪詢，全部靠系統事件喚醒），執行檔不到 2 MB。
+- **快**：約 0.1 秒出現；展開／收合動畫交給 Windows 的合成器（DWM）用 GPU 跑，不掉幀。
+- **不打擾**：全螢幕（看影片、簡報、遊戲）時自動隱藏，期間的通知等你離開全螢幕再整合成一則摘要。
+- **原生**：Rust + Direct2D + DirectComposition，不用網頁引擎、不用 GUI 框架。
+
+## 模組
+
+在設定視窗把模組拖進「模式」，每個模式最多 4 個區塊，可以有多個模式用點點切換。
+
+| 模組 | 功能 |
+|---|---|
+| 時鐘 | 時間與日期 |
+| 音樂 | 任何支援系統媒體控制的播放器（Spotify、瀏覽器、YouTube Music…）的封面、曲名、進度與播放控制 |
+| Claude 用量 | Claude Code 的 5 小時與每週用量，接近上限時提醒；Claude 完成或需要你回應時跳通知 |
+| 通知列 | 像手機的通知中心，列出 Outlook、Teams、LINE、瀏覽器等程式的通知 |
+| Outlook 會議 | 今天接下來的會議與倒數（傳統版 Outlook） |
+| 備忘錄 | 簡單的待辦清單，存成純文字檔，用記事本也能改 |
+| 倒數計時器 | 自訂時長、±1 分鐘、時間到提示音 |
+| 鬧鐘 | 多組鬧鐘，膠囊收合時也會響 |
+| 藍牙裝置 | 已配對裝置的連線狀態與電量，AirPods 左右耳與充電盒電量 |
+| 程式切換 | 列出開著的視窗，點一下切過去（適合自動隱藏工作列的人） |
+| 輸入法 | 中／英輸入狀態指示 |
+| 隱私指示燈 | 麥克風、鏡頭使用中提示，點一下麥克風靜音 |
+| 外掛區塊 | 讓你自己的腳本或程式在膠囊上顯示內容（見 [docs/plugins.md](docs/plugins.md)） |
+
+另外支援**副螢幕儀表板**：把一個模式放大鋪滿另一個螢幕（例如 2560×720 的長條螢幕），支援觸控。
+
+## 安裝
+
+**系統需求**：Windows 10 或 11（64 位元）。
+
+1. 到 [Releases](https://github.com/doraeyi/Ovelo/releases/latest) 下載 `Ovelo-v<版本>.zip`。
+2. 解壓縮到固定的位置，例如 `D:\Apps\Ovelo`。資料夾裡的三個 `.exe` 要放在一起，不要拆開。
+3. 執行 `ovelo.exe`，螢幕上方就會出現膠囊。
+
+> **第一次執行出現「Windows 已保護您的電腦」？**
+> Ovelo 目前沒有程式碼簽章，Windows 會先擋下來。按「其他資訊」→「仍要執行」即可，之後不會再問。
+
+**更新**：在系統匣的 Ovelo 圖示按右鍵結束，用新版的檔案覆蓋舊的，再執行 `ovelo.exe`。設定會保留。
+
+**移除**：在設定裡關掉開機自動啟動（連接過 Claude Code 的話先按「中斷連接」），結束 Ovelo 後刪掉資料夾。設定檔在 `%APPDATA%\Ovelo`，可以一起刪掉。
+
+## 使用方式
+
+| 操作 | 方式 |
+|---|---|
+| 展開面板 | 滑鼠移到膠囊上，或按 `Ctrl+Alt+O`（再按一次收合） |
+| 開啟設定 | 系統匣圖示按右鍵 →「設定…」，或面板上的齒輪 |
+| 切換模式 | 點面板下方的點點 |
+| 結束 | 系統匣圖示按右鍵 →「結束 Ovelo」 |
+
+設定視窗可以調整：模式與模組排列（有即時預覽）、各模組選項、膠囊寬度與位置、主題與強調色、全螢幕時是否隱藏、快捷鍵、開機自動啟動。所有設定存在 `%APPDATA%\Ovelo\config.toml`，也可以直接用文字編輯器改，存檔後立即套用。
+
+### 連接 Claude Code
+
+設定 → 模組選項 →「Claude 用量」卡片最下面按 **連接**。之後 Claude Code 完成工作或需要你回應時，膠囊會跳出提醒，並顯示用量。
+
+Ovelo 會修改 `%USERPROFILE%\.claude\settings.json`，修改前先備份成 `settings.json.ovelo-backup`，你原本的 hook 與 status line 都會保留。按「中斷連接」只會拿掉 Ovelo 加的項目。手動設定方式見 [docs/claude-code.md](docs/claude-code.md)。
+
+### 從指令列或腳本送通知
+
+資料夾裡的 `ovelo-cli.exe` 可以讓任何腳本控制執行中的 Ovelo：
+
+```powershell
+ovelo-cli notify "建置完成"
+ovelo-cli notify "測試失敗：3 個錯誤" --danger
+ovelo-cli timer 25          # 倒數 25 分鐘
+ovelo-cli memo "買牛奶"      # 加一項備忘
+ovelo-cli widget build --text "通過" --sub "3 分 12 秒"
+```
+
+完整說明見 [docs/local-api.md](docs/local-api.md)。溝通只走本機的 named pipe，不開任何網路埠。
+
+## 隱私
+
+Ovelo 本身不連網、不蒐集任何資料，所有資料（設定、備忘錄）都留在你的電腦上。唯一的例外是 Claude 用量模組的「主動探測」選項（預設關閉）：開啟後會在背景執行你電腦上的 `claude` 指令來讀取用量。
+
+## 從原始碼編譯
+
+需要 [Rust](https://rustup.rs/)（stable）與 Visual Studio Build Tools（含「使用 C++ 的桌面開發」）。
+
+```powershell
+git clone https://github.com/doraeyi/Ovelo.git
+cd Ovelo
+. ./scripts/dev-env.ps1     # 載入 MSVC 環境
+cargo build --release       # 產出 target\release\ovelo.exe、ovelo-cli.exe、ovelo-settings.exe
+```
+
+| 文件 | 內容 |
+|---|---|
+| [CLAUDE.md](CLAUDE.md) | 開發規範與效能預算 |
+| [docs/modules.md](docs/modules.md) | 寫一個新模組 |
+| [docs/plugins.md](docs/plugins.md) | 外掛（獨立行程 + JSON） |
+| [docs/local-api.md](docs/local-api.md) | 本機 API 與 `ovelo-cli` |
+| [docs/decisions.md](docs/decisions.md) | 經過實測的技術決策 |
+| [docs/perf-log.md](docs/perf-log.md) | 每次改動的效能紀錄 |
+| [docs/roadmap.md](docs/roadmap.md) | 開發路線 |
+
+**打包與發行**：`./scripts/package.ps1` 產出 `dist\Ovelo-v<版本>.zip`。推一個 `v*` tag（例如 `git tag v0.2.0; git push origin v0.2.0`），GitHub Actions 會自動編譯、打包並建立 Release。
 
 ## 授權
 

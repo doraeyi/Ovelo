@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "ovelo"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ovelo-alarm",
  "ovelo-api",
@@ -27,7 +27,7 @@ dependencies = [
 
 [[package]]
 name = "ovelo-alarm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ovelo-api",
  "windows",
@@ -35,7 +35,7 @@ dependencies = [
 
 [[package]]
 name = "ovelo-api"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "windows",
  "windows-numerics",
@@ -43,7 +43,7 @@ dependencies = [
 
 [[package]]
 name = "ovelo-apps"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ovelo-api",
  "windows",
@@ -51,7 +51,7 @@ dependencies = [
 
 [[package]]
 name = "ovelo-bluetooth"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ovelo-api",
  "windows",
@@ -60,14 +60,14 @@ dependencies = [
 
 [[package]]
 name = "ovelo-claude"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ovelo-api",
 ]
 
 [[package]]
 name = "ovelo-clock"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ovelo-api",
  "windows",
@@ -75,7 +75,7 @@ dependencies = [
 
 [[package]]
 name = "ovelo-ime"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ovelo-api",
  "windows",
@@ -83,7 +83,7 @@ dependencies = [
 
 [[package]]
 name = "ovelo-media"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ovelo-api",
  "windows",
@@ -92,7 +92,7 @@ dependencies = [
 
 [[package]]
 name = "ovelo-memo"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ovelo-api",
  "windows",
@@ -100,7 +100,7 @@ dependencies = [
 
 [[package]]
 name = "ovelo-notifications"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ovelo-api",
  "windows",
@@ -108,7 +108,7 @@ dependencies = [
 
 [[package]]
 name = "ovelo-outlook"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ovelo-api",
  "windows",
@@ -116,7 +116,7 @@ dependencies = [
 
 [[package]]
 name = "ovelo-privacy"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ovelo-api",
  "windows",
@@ -124,7 +124,7 @@ dependencies = [
 
 [[package]]
 name = "ovelo-timer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ovelo-api",
  "windows",
@@ -132,7 +132,7 @@ dependencies = [
 
 [[package]]
 name = "ovelo-widget"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ovelo-api",
  "windows",
