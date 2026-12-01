@@ -6,7 +6,14 @@
 
 極輕量、事件驅動，為重度使用者與 AI 工作流程而生。
 
-[下載最新版](https://github.com/doraeyi/Ovelo/releases/latest) · [使用說明](#使用方式) · [Claude Code 整合](docs/claude-code.md) · [開發](#從原始碼編譯)
+*A lightweight Dynamic Island–style notch for Windows 10/11, written in Rust.*
+
+[![最新版本](https://img.shields.io/github/v/release/doraeyi/Ovelo?label=%E4%B8%8B%E8%BC%89)](https://github.com/doraeyi/Ovelo/releases/latest)
+![Windows 10/11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4)
+![Rust](https://img.shields.io/badge/Rust-DirectComposition-B7410E)
+[![MIT](https://img.shields.io/github/license/doraeyi/Ovelo)](LICENSE)
+
+[下載最新版](https://github.com/doraeyi/Ovelo/releases/latest) · [使用說明](#使用方式) · [Claude Code 整合](docs/claude-code.md) · [開發](#從原始碼編譯) · [English](#english)
 
 </div>
 
@@ -134,3 +141,22 @@ cargo build --release       # 產出 target\release\ovelo.exe、ovelo-cli.exe、
 ## 授權
 
 [MIT](LICENSE)
+
+---
+
+## English
+
+**Ovelo** is a **Dynamic Island–style notch for Windows 10 and Windows 11**: a small capsule at the top of the screen that shows the time, stretches out for live activities (song changes, Claude Code finished, meeting starting soon), and expands into a full panel on hover or with a global hotkey (`Ctrl+Alt+O`).
+
+**Why Ovelo**
+
+- **Tiny footprint** – about 10 MB of RAM and 0% CPU when idle (event-driven, no polling); the executable is under 2 MB.
+- **Fast and smooth** – appears in about 0.1 s; expand/collapse animations run on the GPU through DirectComposition and DWM.
+- **Stays out of the way** – hides automatically in full-screen apps, games and presentations, and summarizes notifications afterwards.
+- **Native** – Rust, Win32, Direct2D and DirectComposition. No Electron, no webview, no GUI framework.
+
+**Modules**: clock · music / media controls for Spotify, YouTube Music and any SMTC player · Claude Code usage and completion alerts · notification center (Outlook, Teams, LINE, browsers) · Outlook meetings · to-do memo · countdown timer · alarms · Bluetooth battery levels including AirPods (left, right and case) · window switcher · input-method (IME) indicator · microphone / camera privacy indicator · custom widgets from your own scripts · second-screen dashboard.
+
+**Install**: download `Ovelo-v<version>.zip` from [Releases](https://github.com/doraeyi/Ovelo/releases/latest), unzip it to a permanent folder (keep the three `.exe` files together) and run `ovelo.exe`. The binaries are not code-signed yet, so on first launch choose *More info → Run anyway* in the SmartScreen dialog.
+
+**Scripting**: `ovelo-cli notify "Build finished"` shows a notification from any script; see [docs/local-api.md](docs/local-api.md). The UI and documentation are currently in Traditional Chinese.
