@@ -56,8 +56,8 @@ try {
     $ErrorActionPreference = 'Stop'
 }
 
-# ── 只關掉日常版，不動開發中正在測試的那份 ──
-Get-Process ovelo -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $installed } | ForEach-Object {
+# ── 只關掉日常版（含它的設定視窗），不動開發中正在測試的那份 ──
+Get-Process ovelo, ovelo-settings -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$installDir\*" } | ForEach-Object {
     Stop-Process -Id $_.Id -Force
     $_.WaitForExit(3000) | Out-Null
 }
@@ -67,6 +67,8 @@ New-Item -ItemType Directory -Force -Path $installDir | Out-Null
 Copy-Item (Join-Path $root 'target\release\ovelo.exe') $installed -Force
 # 指令列工具：ovelo-cli notify "…"（Claude Code hooks 等腳本用）
 Copy-Item (Join-Path $root 'target\release\ovelo-cli.exe') (Join-Path $installDir 'ovelo-cli.exe') -Force
+# 設定視窗：系統匣「設定…」和面板齒輪會找 ovelo.exe 旁邊的這個檔案
+Copy-Item (Join-Path $root 'target\release\ovelo-settings.exe') (Join-Path $installDir 'ovelo-settings.exe') -Force
 $ErrorActionPreference = 'Continue'
 $commit = (git -C $root rev-parse --short HEAD 2>$null)
 $ErrorActionPreference = 'Stop'

@@ -1,0 +1,59 @@
+# 發行版本：推一個 v* tag（例如 git tag v0.2.0 && git push origin v0.2.0），
+# GitHub 就會編譯 release 版、打包成 zip、建立 Release 並附上下載檔。
+# 也可以在 Actions 頁手動執行（workflow_dispatch）：只編譯打包、上傳成 artifact，不建立 Release。
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 決定版本號
+        id: ver
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') { $v = $env:GITHUB_REF_NAME.TrimStart('v') }
+          else { $v = "0.0.0-dev.$($env:GITHUB_SHA.Substring(0, 7))" }
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+      - name: 編譯並打包
+        shell: pwsh   # PowerShell 7：Compress-Archive 產生的 zip 路徑用 /，任何解壓縮工具都認得
+        run: ./scripts/package.ps1 -Version '${{ steps.ver.outputs.version }}'
+
+      - name: 上傳 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ovelo-v${{ steps.ver.outputs.version }}
+          path: |
+            dist/*.zip
+            dist/*.sha256
+
+      - name: 建立 Release
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $v = '${{ steps.ver.outputs.version }}'
+          $notes = @"
+          下載 **Ovelo-v$v.zip**，解壓縮到固定的位置，執行 ``ovelo.exe`` 即可，不需要安裝。
+
+          - 三個 .exe 要放在同一個資料夾。
+          - 第一次執行若出現「Windows 已保護您的電腦」：按「其他資訊」→「仍要執行」（目前沒有程式碼簽章）。
+          - 詳細說明見 zip 裡的「使用說明.txt」。
+          "@
+          # Windows 上的 PowerShell 不會替外部程式展開萬用字元，自己列出檔案
+          $files = (Get-ChildItem dist -File -Include *.zip, *.sha256 -Recurse).FullName
+          $ghArgs = @($env:GITHUB_REF_NAME) + $files + @('--title', "Ovelo v$v", '--notes', $notes, '--generate-notes')
+          if ($v -match '-') { $ghArgs += '--prerelease' }   # v0.2.0-beta.1 這類標成預先發行
+          gh release create @ghArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
