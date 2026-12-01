@@ -22,6 +22,16 @@
 
 ## 設定
 
+**最簡單的做法**：設定視窗（系統匣「設定…」）→「模組選項」→「Claude 用量」卡片最下面按「連接」。
+Ovelo 會把下面第 2 步的 hook 與 status line 寫進 Claude Code 的 `settings.json`：
+- 寫入前先備份成 `settings.json.ovelo-backup`；你原本的 hook 全部保留。
+- 已經有別的 status line 就不動（狀態顯示「已連接提醒」：有完成提醒，但終端機版拿不到用量，可改開「主動查詢用量」）。
+- 舊位置或格式寫錯的 Ovelo 項目會一併換成正確的；路徑用 `ovelo-settings.exe` 旁邊的 `ovelo-cli.exe`。
+- 「中斷連接」只拿掉 Ovelo 加的項目。`settings.json` 不是合法 JSON 時不會修改。
+- 遵守 `CLAUDE_CONFIG_DIR`（沒設定就是 `%USERPROFILE%\.claude`）。
+
+下面是手動設定的方法。
+
 ### 1. Ovelo 設定檔
 
 `%APPDATA%\Ovelo\config.toml` 的模組清單加上 `claude`：

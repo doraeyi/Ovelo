@@ -710,3 +710,17 @@ CLAUDE.md 第 3 節已加入「設定視窗」一段（使用者同意）。
 **為什麼這樣做**：不改模組的大小與繪製（模組不用知道卡片多高），也不增加 surface：卡片畫在本來就有的背景 surface 上，只在排版、切換頁面時重畫。模組 surface 原本先填面板底色，改成清成透明，模組卡片的圓角才會透出底下同色的卡片，不會看到接縫。`anchor_top` 有預設值，既有模組與外掛區塊不用改。
 
 **驗證**：使用者設定（時鐘、通知列、Claude、Outlook）展開截圖：四張卡片等高、沒有接縫，時鐘置中，三個標題在同一條線上。clippy 零警告、測試全過（新增 `cards_share_row_height_and_contain_their_module`）。
+
+## 2026-12-01　設定視窗「連接 Claude Code」按鈕
+
+**做了什麼**：設定視窗「模組選項」的 Claude 卡片加一列狀態與按鈕（`app/src/bin/ovelo-settings/claude_link.rs`），一鍵把 `ovelo-cli.exe hook`（Stop、Notification）與 `ovelo-cli.exe statusline` 寫進 Claude Code 的 `settings.json`，或拿掉。一般使用者不必手改 JSON、也不必知道 ovelo-cli 裝在哪。
+
+**怎麼改檔案**：
+- 自己寫一個保留原文的小 JSON 樹（數字、字串照原樣），寫回用和 Claude Code 相同的兩格縮排：Claude Code 寫的檔案改完只有 Ovelo 那幾行不同（測試 `round_trip_keeps_claude_code_formatting`）。不引入 serde_json，只在設定視窗裡，不影響 ovelo.exe。
+- 連接前先拿掉所有指向 ovelo-cli 的項目再加新的：舊安裝位置、格式寫錯的項目都會被換掉，連按兩次不會重複。
+- status line 只能有一個：別的程式在用就不搶。
+- 先備份成 `settings.json.ovelo-backup`，寫到暫存檔再改名取代；不是合法 JSON 就不碰。
+
+**順便發現**：開發機的 `settings.json` 裡，`Notification` 的 Ovelo handler 直接放在事件陣列裡、少了外層 `{ "hooks": [...] }`，Claude Code 不會執行它，所以「需要你回應」的提醒一直沒有生效。按「連接」會換成正確格式。
+
+**驗證**：單元測試 6 項（保留格式、修正寫錯的項目、重複連接不重複、只拿掉 Ovelo、保留別人的 status line、跳脫字元與不合法 JSON）。實測用假的 `USERPROFILE`（仿照開發機格式的 settings.json），按「連接」後檔案正確、有備份、狀態變「已連接」；按「中斷連接」回到只剩原本的 hook。沒有動到開發機真正的 Claude Code 設定。

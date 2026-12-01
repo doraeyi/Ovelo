@@ -32,6 +32,7 @@ mod tooltip;
 mod layout;
 
 mod autostart;
+mod claude_link;
 mod edit;
 mod preview;
 mod view;

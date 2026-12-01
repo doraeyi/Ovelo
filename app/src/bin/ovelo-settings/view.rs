@@ -157,6 +157,8 @@ enum Control {
     Choice { section: &'static str, key: &'static str, index: Option<usize>, options: &'static [(&'static str, &'static str)] },
     /// 「‹」「›」選儀表板要顯示的模式（選項是目前的模式，所以不能用 Choice 的固定清單）。
     DashMode { index: usize },
+    /// 「連接 Claude Code」按鈕（Claude 卡片的最後一列），說明文字是目前的狀態。
+    ClaudeLink { status: crate::claude_link::Status },
 }
 
 /// 瀏海頁的版面：每張卡片的範圍、標題，以及每一列的（說明, 控制項, 控制項範圍）。
@@ -220,17 +222,20 @@ pub struct View {
     scroll: f32,
     /// 開機自動啟動（讀自登錄檔與啟動資料夾，不在設定檔裡）。
     autostart: bool,
+    /// Claude Code 的 settings.json 有沒有接上 Ovelo（不在 Ovelo 設定檔裡）。
+    claude: crate::claude_link::Status,
 }
 
 impl View {
     pub fn load() -> Self {
-        let mut v = View { cfg: Config::default(), errors: Vec::new(), page: Page::Modes, selected: 0, drag: None, monitors: 1, scroll: 0.0, autostart: crate::autostart::enabled() };
+        let mut v = View { cfg: Config::default(), errors: Vec::new(), page: Page::Modes, selected: 0, drag: None, monitors: 1, scroll: 0.0, autostart: crate::autostart::enabled(), claude: crate::claude_link::Status::NotConnected };
         v.reload();
         v
     }
 
     fn reload(&mut self) {
         self.monitors = crate::monitors::list().len().max(1) as u32;
+        self.claude = crate::claude_link::status();
         match config::load(&config::path()) {
             Ok((cfg, errors)) => {
                 self.cfg = cfg;
@@ -571,6 +576,7 @@ impl View {
                         Control::Step { .. } => Rect::new(x + col_w - 20.0 - 132.0, ry + 8.0, 132.0, 28.0),
                         Control::Choice { .. } | Control::DashMode { .. } => Rect::new(x + col_w - 20.0 - 172.0, ry + 8.0, 172.0, 28.0),
                         Control::Toggle { .. } => Rect::new(x + col_w - 20.0 - 40.0, ry + 12.0, 40.0, 20.0),
+                        Control::ClaudeLink { .. } => Rect::new(x + col_w - 20.0 - 96.0, ry + 8.0, 96.0, 28.0),
                         Control::Text => Rect::new(x + col_w - 20.0 - 170.0, ry + 6.0, 170.0, 32.0),
                         Control::Themes => Rect::new(x + 20.0, ry + 30.0, col_w - 40.0, h - 30.0),
                         Control::Accent => Rect::new(x + col_w - 20.0 - 8.0 * 26.0, ry + 12.0, 8.0 * 26.0, 20.0),
@@ -610,7 +616,7 @@ impl View {
             c.text(title, Rect::new(card.x + 20.0, card.y + 14.0, card.w - 40.0, 22.0), TextStyle::Label, Color::Text, Align::Leading);
             for (label, control, r) in rows {
                 let row_y = match control {
-                    Control::Step { .. } | Control::Choice { .. } | Control::DashMode { .. } => r.y - 8.0,
+                    Control::Step { .. } | Control::Choice { .. } | Control::DashMode { .. } | Control::ClaudeLink { .. } => r.y - 8.0,
                     Control::Toggle { .. } | Control::Accent => r.y - 12.0,
                     Control::Text => r.y - 6.0,
                     Control::Themes => r.y - 30.0,
@@ -640,6 +646,12 @@ impl View {
                         c.fill(Rect::new(kx, r.y + 3.0, knob, knob), if value { Color::Background } else { Color::TextDim }, knob / 2.0);
                     }
                     Control::Text => c.fill(*r, Color::Background, 6.0),
+                    Control::ClaudeLink { status } => {
+                        // 還沒連接：強調色的主要按鈕；已連接：低調的次要按鈕
+                        let primary = status == crate::claude_link::Status::NotConnected;
+                        c.fill(*r, if primary { Color::Accent } else { Color::Background }, 8.0);
+                        c.text(status.button(), *r, TextStyle::Label, if primary { Color::Background } else { Color::Text }, Align::Center);
+                    }
                     Control::Choice { index, options, key, .. } => {
                         let prev = Rect::new(r.x, r.y, 28.0, 28.0);
                         let next = Rect::new(r.x + r.w - 28.0, r.y, 28.0, 28.0);
@@ -718,6 +730,21 @@ impl View {
                 self.set_values(&[("appearance", "accent", edit::quote(&format!("#{color:06X}")))]);
             }
             Control::Text => return false,
+            Control::ClaudeLink { status } => {
+                use crate::claude_link::Status;
+                let result = match status {
+                    Status::Connected | Status::HooksOnly => crate::claude_link::set(false),
+                    Status::NotConnected => crate::claude_link::set(true),
+                    _ => Ok(crate::claude_link::status()),
+                };
+                match result {
+                    Ok(s) => self.claude = s,
+                    Err(e) => {
+                        self.claude = crate::claude_link::status();
+                        self.errors.push(e);
+                    }
+                }
+            }
             Control::DashMode { index } => {
                 let n = self.cfg.pages.len();
                 if n < 2 {
@@ -763,6 +790,10 @@ impl View {
                     (label, control)
                 })
                 .collect();
+            let mut rows = rows;
+            if *id == "claude" {
+                rows.push((self.claude.label(), Control::ClaudeLink { status: self.claude }));
+            }
             let k = if heights[0] <= heights[1] { 0 } else { 1 };
             heights[k] += SEC_TITLE + ROW * rows.len() as f32 + 24.0;
             cols[k].push((name, rows));
@@ -903,6 +934,13 @@ impl View {
                 // 停在選項那一列（說明文字或控制項）上：顯示預設設定檔裡的完整說明
                 for (card, _, rows) in &l.sections {
                     for (_, control, r) in rows {
+                        if let Control::ClaudeLink { status } = control {
+                            let row = Rect::new(card.x, r.y + r.h / 2.0 - ROW / 2.0, card.w, ROW);
+                            if row.contains(x, y) {
+                                return Some(status.tooltip().into());
+                            }
+                            continue;
+                        }
                         let (Control::Toggle { section, key, .. } | Control::Step { section, key, .. }) = control else { continue };
                         let row = Rect::new(card.x, r.y + r.h / 2.0 - ROW / 2.0, card.w, ROW);
                         if row.contains(x, y) {
