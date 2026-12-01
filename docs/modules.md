@@ -33,6 +33,12 @@ Ovelo 的每個功能（時鐘、音樂、Claude 用量、RustDesk…）都是�
 | `Click { x, y }` | 在模組範圍內按左鍵 | 座標是模組內的 DIP |
 | `Wheel { x, y, notches }` | 面板展開時，滑鼠在模組上滾動滾輪 | `notches` 往上為正，觸控板會有小數，自己累積到整格再捲。範例見 `crates/notifications` |
 
+**副螢幕儀表板**（`[dashboard]`）上的模組一直算看得到：開啟儀表板時收到 `Shown`，之後收合面板不會收到 `Hidden`、計時器也不會被停掉，
+`request_redraw()` 後儀表板那一份會馬上重畫（面板那一份等展開才畫）。所以 `Shown` 可能連續收到兩次（儀表板與面板），要能重複處理；
+`draw` 也可能用比較大的 DPI 呼叫，照原本的 DIP 排版即可，不要假設像素大小。
+
+不想寫 Rust 的功能可以做成**外掛區塊**：任何語言的程式印 JSON 就能在面板上放一塊，見 [plugins.md](plugins.md)。
+
 另外，外部程式透過本機 API 的 `send` 指令送資料給模組時，會呼叫 `Module::receive(&Table, cx)`（預設不做事）。
 面板收起時也會呼叫；只讀自己認得的欄位。範例見 `crates/claude`（接收 Claude Code status line 的用量）。
 
@@ -176,6 +182,25 @@ c.image(img, Rect::new(14.0, 14.0, 68.0, 68.0), 10.0);   // 縮放填滿矩形�
 - `Image` 不能跨執行緒傳（裡面快取了 D2D 物件），背景執行緒請傳像素。
 - 先縮到顯示大小再交給 `Image`（例如 68 DIP 的封面縮到 136 px，200% 縮放仍清晰），不要把原圖整張留在記憶體。
 - 不准引入圖片解碼 crate，解碼一律用 WIC。
+
+## 按鈕提示
+
+模組裡每個可以點的東西都要有提示（CLAUDE.md 第 7 節）。實作 `Module::tooltip(x, y)`，回傳滑鼠停在模組內 `(x, y)` 時要顯示的文字：
+
+```rust
+fn tooltip(&self, x: f32, y: f32) -> Option<&str> {
+    PLAY_BUTTON.contains(x, y).then_some("播放／暫停")
+}
+```
+
+- 核心只在面板展開、滑鼠移動時呼叫，停留約半秒才顯示；這裡只做判斷，不要做重的事。
+- 可以回傳存在結構裡的字串（例如被截斷的標題全文），不用另外配置。
+- 點擊判定和提示最好共用同一個 `hit` 函式，範例見 `crates/memo` 和 `crates/notifications`。
+
+## 收合膠囊上的一行字
+
+`cx.set_caption("♪ 曲名 – 歌手")`：使用者開了 `[capsule] now_playing` 時，收合膠囊中間顯示這行字（取代膠囊文字），空字串就回到膠囊文字。
+核心每次改變都會重畫膠囊背景，所以**只在內容真的改變時呼叫**（例如換歌），不要逐秒更新。範例見 `crates/media`。
 
 ## 六、大小
 

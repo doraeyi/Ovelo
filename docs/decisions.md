@@ -610,3 +610,82 @@ CLAUDE.md 第 3 節已加入「設定視窗」一段（使用者同意）。
 - 每點一下就用 `edit::set_raw` 只改那一個值寫回；設定檔沒有 `[capsule]` 區段時自動加在最後。
 
 **沒做**：收合時顯示時鐘或正在播放的歌（時鐘要每分鐘喚醒一次，違反「閒置 0 喚醒」，要先討論；歌名要新的模組介面）、自訂顏色碼、選擇顯示在哪個螢幕。
+
+## 2026-11-30　圖示、選擇螢幕、按鈕提示、設定預覽、備忘錄與 Outlook 會議
+
+**圖示**：`scripts/make_icon.py` 只用 Python 標準函式庫畫出 `app/assets/ovelo.ico`（黑色膠囊、左邊綠點、右邊一條淺色字，16–256 px）。`app/build.rs` 用 Windows SDK 的 rc.exe 把圖示與 manifest 編進 ovelo.exe 和 ovelo-settings.exe，不引入 embed-resource 之類的 crate；找不到 rc.exe 只警告，圖示退回系統預設。系統匣與設定視窗用資源編號 1 載入。
+
+**manifest**：宣告 Common Controls 6，tooltip 與輸入框才是現代樣式。DPI 感知仍由程式碼設定。
+
+**選擇螢幕**：`[capsule] monitor`，0 = 主螢幕，1、2… = 依位置由左到右（同一欄由上到下）第幾個螢幕；指定的螢幕不在了就回到主螢幕。只在排版時（啟動、設定變更、`WM_DISPLAYCHANGE`）列舉一次（`app/src/monitors.rs`）。設定視窗「瀏海」頁可以選。右下角卡片仍在主工作列所在的螢幕。
+
+**按鈕提示**（CLAUDE.md 第 7 節「所有按鈕都要有 tooltip」）：
+- `Module::tooltip(x, y) -> Option<&str>`（預設 None），核心只在面板展開、滑鼠移動時問；文字沒變就什麼都不做，所以平常的滑鼠移動不配置記憶體。
+- 用 Windows 內建 tooltip 的追蹤模式，停留 450 ms 才顯示（只在滑鼠停在按鈕上時計時，符合「只在看得到時計時」）。第一次要顯示時才載入 comctl32、建立 tooltip 視窗；從沒停在按鈕上就不花任何資源。
+- 模式點點顯示模式名稱、齒輪顯示「設定」；音樂、通知、藍牙、程式切換、備忘錄、Outlook 的按鈕都有提示。設定視窗的按鈕也有（同一份 `tooltip.rs`）。
+
+**設定視窗「預覽」頁**：建立模式裡用到的模組（第一次打開預覽頁才建立），照常送 `Shown`／`Wake`／`Timer`，用模組自己的 `draw` 畫出面板，外框與品牌列用本體同一份 `Layout` 計算，所以看到的就是展開後的樣子。點擊不轉給模組；即時活動、標記、卡片忽略。Claude 用量模組在預覽裡強制 `probe = false`，避免多花額度。
+
+**備忘錄模組**（`crates/memo`）：`%APPDATA%\Ovelo\memo.txt`，一行一項，格式同 Markdown 待辦（`- [ ]`／`- [x]`），用記事本就能改。不監看檔案：每次展開才在背景讀一次；打勾、清除已完成在背景寫回。新增：`ovelo-cli memo "文字"`（直接附加到檔案，Ovelo 沒在執行也能記）或點面板上的筆用記事本編輯。
+
+**Outlook 會議模組**（`crates/outlook`）：每次展開在背景執行緒用 COM（IDispatch 晚期繫結）問**已經開著**的傳統版 Outlook，讀今天還沒結束的會議（只讀主旨、時間、地點、全天，不會觸發 Outlook 的程式存取安全提示），讀完執行緒就結束。展開期間只在整分喚醒更新倒數。
+- `Restrict` 的日期要用使用者地區設定的格式，所以用 `GetDateFormatEx(DATE_SHORTDATE)` 加 24 小時制 `HH:mm` 組字串。
+- 日期欄位是 `VT_DATE`，`f64::try_from(&VARIANT)` 讀不到（回傳 0），要直接讀 `date` 欄位。
+- 新版 Outlook（olk.exe）沒有 COM 介面，讀不到，顯示「沒有開啟傳統版 Outlook」。
+- **驗證**：`cargo run -p ovelo-outlook --example outlook_probe` 在開發機上連到執行中的 Outlook，132 ms 讀完；把範圍暫時放寬到前後 14 天讀到 5 個會議，時間正確。
+
+## 2026-11-30　全域快捷鍵、收合顯示歌名、模組選項頁、開機自動啟動
+
+**全域快捷鍵**（CLAUDE.md 第 7 節）：`[general] hotkey = "Ctrl+Alt+O"`（`""` 不用）。`RegisterHotKey` 由系統送 `WM_HOTKEY`，不掛鍵盤 hook、不輪詢。收著時按：展開並固定；開著時按：收合；全螢幕時不動作。設定改了才重新註冊；被其他程式佔用時顯示在面板下方。設定視窗「瀏海」頁可以在幾個組合之間切換。**驗證**：Ovelo 執行中從外部再註冊 Ctrl+Alt+O 會失敗，代表 Ovelo 持有它。
+
+**收合時顯示歌名**：`[capsule] now_playing = true`。新的 `Context::set_caption(&str)`（預設空實作），音樂模組在換歌、開始／停止播放時呼叫；核心只在文字真的改變時重畫一次膠囊背景，全螢幕期間只記住、恢復時再畫，閒置時仍然 0 喚醒。沒有做「收合顯示時鐘」：要每分鐘喚醒一次，違反閒置 0 喚醒。
+
+**設定視窗「模組選項」頁**：各模組的開關與數值（時鐘 12 小時制、通知列數、藍牙低電量門檻…）。選項清單寫在設定程式（`MODULE_OPTIONS`），完整說明直接取自預設設定檔的註解，滑鼠停在選項上顯示；測試檢查清單裡的預設值、範圍、說明都和預設設定檔一致。內容比視窗高時用滾輪捲動。
+
+**開機自動啟動**（設定視窗「關於」頁）：寫在 `HKCU\...\CurrentVersion\Run` 的 `Ovelo`。舊的安裝方式是「啟動」資料夾的 `Ovelo.lnk`，判斷時兩者都看，開啟時已有捷徑就不寫登錄檔（避免啟動兩次），關閉時兩者都移除。
+
+**順便修正**：備忘錄模組單獨編譯時 `HSTRING::from(&OsStr)` 不存在（那個轉換要 windows-strings 的 std feature，和其他 crate 一起編時才被打開），改成 `&str`。
+
+## 2026-11-30　隱私指示燈、計時器、每個模組各自的標記
+
+**隱私指示燈**（`crates/privacy`）：Windows 把「誰在用麥克風／鏡頭」記在 `HKCU\...\CapabilityAccessManager\ConsentStore\{microphone,webcam}`（每個 App 一個子機碼，傳統程式在 `NonPackaged` 底下），`LastUsedTimeStop` 為 0 就是正在使用；工作列的麥克風圖示也是看這份紀錄。背景執行緒對兩個機碼用 `RegNotifyChangeKeyValue`（監看子樹）＋ `WaitForMultipleObjects` 等通知，平常 0 CPU；叫醒後重新列舉（實測約 1 ms），狀態變了才喚醒主執行緒。收合膠囊右側亮紅色的麥克風／鏡頭圖示，開始使用時即時活動說是哪個 App；啟動當下就在用的只亮燈不跳通知。只驗證了「沒有人在用」的情況（`cargo run -p ovelo-privacy --example privacy_probe`）；有人在用時的顯示要開會議或相機實測。
+
+**標記可以畫圖示**：標記第一個字是 Segoe Fluent Icons 的私用區字元（U+E000–U+F8FF）時，用圖示字型、警示色畫。
+
+**每個模組各自的標記**：以前整個膠囊只有一個標記值，後設定的蓋過先前的，計時器結束清掉標記時會連麥克風的紅色圖示一起清掉。現在每個 Slot 記住自己的標記與設定順序，核心挑一個顯示：圖示標記（警示）優先，其次最近設定的；模組清掉自己的，就改顯示別人的。模組介面不變。
+
+**計時器**（`crates/timer`）：5／15／25／45 分鐘，可以暫停、停止；`ovelo-cli timer 25`／`timer stop`。收合時不逐秒更新：標記只顯示結束的時刻（⏱15:30），開始、暫停、結束各改一次；時間到由一條背景執行緒 `recv_timeout` 一次等到那一刻（停止或暫停時丟掉傳送端，執行緒立刻結束），用停留型即時活動提醒。面板展開時才每秒重畫剩餘時間。
+
+**量測**：見 perf-log 2026-11-30。啟動到膠囊出現 103 ms（Ovelo 自身），閒置 9.56 MB、0 ms／60 秒。
+
+**麥克風靜音**（隱私指示燈面板）：點麥克風那一列，把預設錄音裝置（「通訊」與「一般」兩個角色）一起靜音或取消，即時活動確認。Core Audio 的呼叫放在短命的背景執行緒（MTA），做完就結束；每次展開讀一次狀態（會議軟體也可能改過），不常駐 `IAudioEndpointVolumeCallback`。開發機目前沒有可用的錄音裝置（AirPods、耳機的麥克風只在連線時出現），所以只驗證了「找不到錄音裝置」的情況。
+
+**每個 crate 要能單獨編譯**：workspace 一起編時 `windows` 的 features 會合併，模組少開了 feature 也編得過（例如 `IMMDevice::Activate` 需要 `Win32_System_Com_StructuredStorage`、`HSTRING::from(&OsStr)` 需要 windows-strings 的 std）。用 `cargo check -p <crate> --all-targets` 逐一檢查，12 個 crate 都通過。
+
+## 2026-11-30　外掛區塊（widget）與副螢幕儀表板
+
+**外掛區塊**（`crates/widget`，說明見 [plugins.md](plugins.md)）：設定檔寫 `[module.widget-<名稱>]`，把 `widget-<名稱>` 放進模式就出現。
+- **做法**：Ovelo 用 `command` 啟動外掛，外掛每印一行 JSON 就更新；面板展開、收合、點擊、滾輪寫成 JSON 事件給外掛的標準輸入。不常駐的資料用 `ovelo-cli widget <名稱> --text ...`（走原本的本機 API `send`）。
+- **為什麼用標準輸入輸出，不讓外掛自己連 named pipe**：CLAUDE.md 第 2 節第 5 條寫的是「透過 named pipe 傳 JSON」。標準輸入輸出本身就是匿名管道（同樣是 pipe、同樣是 JSON），而且外掛的生命週期由 Ovelo 管：外掛不用知道管道名稱、不用處理重連，任何語言 `print` 就能用；Ovelo 結束時外掛一起結束。需要外掛自己連線的情況（不是 Ovelo 啟動的程式）用本機 API 的 `send`。**CLAUDE.md 這一條的文字要不要改，待使用者決定。**
+- **核心不被拖慢**：讀、寫各一條執行緒（32／64 KB 堆疊），主執行緒從不等外掛；外掛不讀標準輸入時，寫入佇列滿了就丟事件。連續很多行時只保留合併後的最新狀態，同一時間最多一則喚醒在排隊。提醒每個外掛最快 3 秒一則。一行最多 4 KB、欄位最多 120 字。
+- **不留孤兒行程**：外掛放進 Job object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）。模組被移除時關掉 Job；Ovelo 被強制結束時系統關掉 Job handle，一樣會結束外掛和它的子行程。
+- **模組 id**：`Module::id` 是 `&'static str`，外掛名稱是設定檔裡的字串，所以核心把名稱 intern（每個名稱只 leak 一次，設定重載不會累積），模組介面不必改。
+- **驗證**：`cargo run -p ovelo-widget --example widget_probe -- "python -u scripts\plugins\sysinfo.py"` 收到 `shown` 後開始輸出、收到 `click` 換成記憶體；結束後沒有殘留 python 行程。在 Ovelo 裡實測外掛區塊與 `ovelo-cli widget` 都正常更新。
+
+**副螢幕儀表板**（`app/src/dashboard.rs`，`[dashboard]`）：把一個模式的模組放大鋪滿另一個螢幕的工作區域。起因是有人想把 Ovelo 放在 Corsair Xeneon Edge（14.5 吋、2560×720 觸控長條螢幕）上一直顯示時間、音樂、通知。
+- **視窗**：`WS_POPUP`、`TOOLWINDOW | NOACTIVATE | NOREDIRECTIONBITMAP`，**不置頂**、放在 `HWND_BOTTOM`（像桌面小工具，拖到那個螢幕的視窗照常蓋住它），點擊不搶焦點。觸控點一下系統會轉成滑鼠左鍵，不必另外處理觸控。
+- **放大**：模組照原本的 DIP 大小畫，只是用「螢幕 DPI × 放大倍數」的 DPI 畫進較大的 surface（Direct2D 向量繪製，放大不會糊；上限 3 倍，避免封面這類點陣圖太糊）。等比例放到剛好放得下，橫向平均分布、垂直置中。背景是 1×1 的 surface 用縮放鋪滿。
+- **看得到的定義**：模組在儀表板上時一直算看得到：`set_timer` 有效、收合面板時不停它的計時器、不送 `Hidden`；內容改變就畫。面板與儀表板各有自己的 dirty 旗標。關掉儀表板時，面板上也看不到的模組停計時器、收到 `Hidden`，並 Trim 繪圖裝置把記憶體還給系統。
+- **不重建**：排版依據（模組、大小、工作區域、DPI、底色）沒變就不動；螢幕改變（WM_DISPLAYCHANGE）、設定改變、繪製管線重建後才重排。重建時視窗一起重建，避免對同一個視窗重複建立 composition target 而洩漏。
+- **DirectComposition 的坑**：`AddVisual(visual, insertAbove, None)` 沒有參考 visual 時，`insertAbove = true` 是放在**最底下**。第一次寫反了，背景蓋住所有模組。
+- **驗證**（開發機兩台 2560×1440，用左邊那台當儀表板，臨時設定檔）：時鐘、音樂、外掛（CPU）、`ovelo-cli widget` 區塊都正確放大顯示；對儀表板送點擊，外掛收到 click 換頁；設定檔關掉儀表板後視窗消失、再打開又出現。開著儀表板（4 個模組、2 倍）Private Working Set 約 21.6 MB，關掉並 Trim 後 14.8 MB；閒置 CPU 開與關都是 0 ms／20 秒（音樂暫停中）。
+- **限制**：儀表板上沒有按鈕提示（觸控螢幕用不到）；有程式在儀表板那台螢幕上全螢幕時，儀表板被蓋住但仍會照常更新。
+
+**設定視窗**：「模式」頁右邊的模組清單改成兩欄、只顯示名稱（說明移到提示）：11 個模組加上外掛區塊原本會超出視窗下緣。設定檔有 `[module.widget-*]` 的外掛區塊自動出現在清單裡。「瀏海」頁新增「副螢幕儀表板」卡片（開關、哪個螢幕、哪個模式），這一頁也改成可以用滾輪捲動。
+
+**一直看得到的模組不能只在 `Shown` 讀資料**（為了儀表板一起修）：通知列、Outlook、備忘錄原本只在展開時讀一次，放在儀表板上會一直停在舊資料。
+- 通知列：看得到時每 30 秒重讀清單（Windows 不讓未打包的程式即時收到新通知，只能重讀；收起時核心停掉計時器，閒置仍 0 喚醒）。
+- Outlook：本來就每分鐘更新倒數，現在每 5 分鐘順便重問一次 Outlook，接住新排的會議。
+- 備忘錄：`ovelo-cli memo` 寫完檔案後送 `send module = "memo" reload = true`，模組重讀；Ovelo 沒開時照樣只寫檔案。
+- 計時器每秒更新的狀態字串改用 `write!` 寫進原本的 `String`，不再每秒配置記憶體。
+- 外掛換了 `command`（設定檔熱重載）：馬上結束舊外掛、啟動新的並清掉舊內容，不必等下一次展開。每次啟動用新的收件匣，舊外掛結束時的通知不會誤殺新外掛。**驗證**：儀表板上把外掛換成另一個指令，舊 python 行程結束、新內容出現；同時改強調色，儀表板也跟著重畫。

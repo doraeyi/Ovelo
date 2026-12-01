@@ -1,0 +1,20 @@
+[package]
+name = "ovelo-widget"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ovelo 外掛區塊：外部程式用 JSON 或本機 API 提供內容"
+
+[lints]
+workspace = true
+
+[dependencies]
+ovelo-api = { path = "../api" }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

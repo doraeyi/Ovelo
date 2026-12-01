@@ -13,9 +13,15 @@ dependencies = [
  "ovelo-clock",
  "ovelo-ime",
  "ovelo-media",
+ "ovelo-memo",
  "ovelo-notifications",
+ "ovelo-outlook",
+ "ovelo-privacy",
+ "ovelo-timer",
+ "ovelo-widget",
  "windows",
  "windows-collections",
+ "windows-numerics",
 ]
 
 [[package]]
@@ -76,7 +82,47 @@ dependencies = [
 ]
 
 [[package]]
+name = "ovelo-memo"
+version = "0.1.0"
+dependencies = [
+ "ovelo-api",
+ "windows",
+]
+
+[[package]]
 name = "ovelo-notifications"
+version = "0.1.0"
+dependencies = [
+ "ovelo-api",
+ "windows",
+]
+
+[[package]]
+name = "ovelo-outlook"
+version = "0.1.0"
+dependencies = [
+ "ovelo-api",
+ "windows",
+]
+
+[[package]]
+name = "ovelo-privacy"
+version = "0.1.0"
+dependencies = [
+ "ovelo-api",
+ "windows",
+]
+
+[[package]]
+name = "ovelo-timer"
+version = "0.1.0"
+dependencies = [
+ "ovelo-api",
+ "windows",
+]
+
+[[package]]
+name = "ovelo-widget"
 version = "0.1.0"
 dependencies = [
  "ovelo-api",

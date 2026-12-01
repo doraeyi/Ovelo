@@ -1,0 +1,170 @@
+//! 按鈕提示（tooltip）：Windows 內建的 tooltip 控制項，用「追蹤」模式由我們決定何時、在哪裡顯示。
+//!
+//! - 第一次要顯示時才載入 comctl32 並建立 tooltip 視窗，從沒停在按鈕上就完全不花資源。
+//! - 不用計時器輪詢：呼叫端在滑鼠移動時判斷停在哪個按鈕上，文字變了才重新計時（停留 [`DELAY_MS`] 才顯示）。
+//! - 執行檔的 manifest（app/assets/ovelo.manifest）指定 Common Controls 6，外觀才會是現代樣式。
+//!
+//! 本體與設定視窗共用（設定程式用 `#[path]` 引入）。
+
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::System::LibraryLoader::LoadLibraryW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CW_USEDEFAULT, CreateWindowExW, DestroyWindow, SendMessageW, WINDOW_STYLE, WS_EX_TOPMOST, WS_POPUP,
+};
+use windows::core::{PWSTR, w};
+
+/// 停留多久才顯示。
+pub const DELAY_MS: u32 = 450;
+
+// commctrl.h；windows crate 要開 Win32_UI_Controls 才有，這裡只用到幾個
+const TTS_ALWAYSTIP: u32 = 0x01;
+const TTS_NOPREFIX: u32 = 0x02;
+const TTF_TRACK: u32 = 0x0020;
+const TTF_ABSOLUTE: u32 = 0x0080;
+const WM_USER: u32 = 0x0400;
+const TTM_TRACKACTIVATE: u32 = WM_USER + 17;
+const TTM_TRACKPOSITION: u32 = WM_USER + 18;
+const TTM_SETMAXTIPWIDTH: u32 = WM_USER + 24;
+const TTM_ADDTOOLW: u32 = WM_USER + 50;
+const TTM_UPDATETIPTEXTW: u32 = WM_USER + 57;
+
+/// TTTOOLINFOW（commctrl.h）。
+#[repr(C)]
+struct ToolInfo {
+    cb_size: u32,
+    flags: u32,
+    hwnd: HWND,
+    id: usize,
+    rect: RECT,
+    hinst: isize,
+    text: PWSTR,
+    lparam: isize,
+    reserved: *mut core::ffi::c_void,
+}
+
+pub struct Tooltip {
+    owner: HWND,
+    hwnd: Option<HWND>,
+    /// 目前（或等待顯示）的文字；空字串代表沒有。
+    text: String,
+    wide: Vec<u16>,
+    visible: bool,
+}
+
+impl Tooltip {
+    pub fn new(owner: HWND) -> Self {
+        Tooltip { owner, hwnd: None, text: String::new(), wide: Vec::new(), visible: false }
+    }
+
+    /// 滑鼠停在 `text` 上（None = 沒停在按鈕上）。文字變了回傳 true：呼叫端要重設計時器
+    /// （有文字就 [`DELAY_MS`] 後呼叫 [`Tooltip::show_at`]，沒有就停掉計時器）。
+    pub fn hover(&mut self, text: Option<&str>) -> bool {
+        let text = text.unwrap_or("");
+        if text == self.text {
+            return false;
+        }
+        self.hide();
+        self.text.clear();
+        self.text.push_str(text);
+        true
+    }
+
+    pub fn current(&self) -> &str {
+        &self.text
+    }
+
+    pub fn pending(&self) -> bool {
+        !self.text.is_empty()
+    }
+
+    /// 在螢幕座標 `(x, y)`（通常是游標下方）顯示目前的文字。
+    pub fn show_at(&mut self, x: i32, y: i32) {
+        if self.text.is_empty() {
+            return;
+        }
+        let Some(hwnd) = self.ensure() else { return };
+        self.wide.clear();
+        self.wide.extend(self.text.encode_utf16());
+        self.wide.push(0);
+        let mut info = self.info(hwnd);
+        info.text = PWSTR(self.wide.as_mut_ptr());
+        unsafe {
+            SendMessageW(hwnd, TTM_UPDATETIPTEXTW, None, Some(LPARAM(&info as *const _ as isize)));
+            let pos = (x as u16 as u32) | ((y as u16 as u32) << 16);
+            SendMessageW(hwnd, TTM_TRACKPOSITION, None, Some(LPARAM(pos as isize)));
+            SendMessageW(hwnd, TTM_TRACKACTIVATE, Some(WPARAM(1)), Some(LPARAM(&info as *const _ as isize)));
+        }
+        self.visible = true;
+    }
+
+    /// 收起提示並忘掉文字（滑鼠離開、面板收合、點擊時）。
+    pub fn clear(&mut self) {
+        self.hide();
+        self.text.clear();
+    }
+
+    fn hide(&mut self) {
+        if let (true, Some(hwnd)) = (self.visible, self.hwnd) {
+            let info = self.info(hwnd);
+            unsafe {
+                SendMessageW(hwnd, TTM_TRACKACTIVATE, Some(WPARAM(0)), Some(LPARAM(&info as *const _ as isize)));
+            }
+        }
+        self.visible = false;
+    }
+
+    fn info(&self, _tip: HWND) -> ToolInfo {
+        ToolInfo {
+            cb_size: size_of::<ToolInfo>() as u32,
+            flags: TTF_TRACK | TTF_ABSOLUTE,
+            hwnd: self.owner,
+            id: 1,
+            rect: RECT::default(),
+            hinst: 0,
+            text: PWSTR::null(),
+            lparam: 0,
+            reserved: core::ptr::null_mut(),
+        }
+    }
+
+    fn ensure(&mut self) -> Option<HWND> {
+        if self.hwnd.is_none() {
+            unsafe {
+                // 載入後 comctl32 會註冊 tooltips_class32
+                LoadLibraryW(w!("comctl32.dll")).ok()?;
+                let hwnd = CreateWindowExW(
+                    WS_EX_TOPMOST,
+                    w!("tooltips_class32"),
+                    None,
+                    WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP | TTS_NOPREFIX),
+                    CW_USEDEFAULT,
+                    CW_USEDEFAULT,
+                    CW_USEDEFAULT,
+                    CW_USEDEFAULT,
+                    Some(self.owner),
+                    None,
+                    None,
+                    None,
+                )
+                .ok()?;
+                let mut info = self.info(hwnd);
+                let mut empty = [0u16];
+                info.text = PWSTR(empty.as_mut_ptr());
+                SendMessageW(hwnd, TTM_ADDTOOLW, None, Some(LPARAM(&info as *const _ as isize)));
+                SendMessageW(hwnd, TTM_SETMAXTIPWIDTH, None, Some(LPARAM(420)));
+                self.hwnd = Some(hwnd);
+            }
+        }
+        self.hwnd
+    }
+}
+
+impl Drop for Tooltip {
+    fn drop(&mut self) {
+        if let Some(hwnd) = self.hwnd.take() {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+    }
+}

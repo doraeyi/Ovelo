@@ -616,6 +616,14 @@ impl Module for Bluetooth {
         }
     }
 
+    fn tooltip(&self, x: f32, y: f32) -> Option<&str> {
+        let r = self.rows.get(row_at(y)?)?;
+        if x < WIDTH - PAD - BTN_W - 8.0 || r.kind != Kind::Audio {
+            return None;
+        }
+        Some(if r.connected { "中斷連線" } else { "連線" })
+    }
+
     fn draw(&mut self, c: &mut Canvas) {
         let Size { w, h } = c.size();
         c.fill(Rect::new(0.0, 0.0, w, h), Color::Surface, 14.0);

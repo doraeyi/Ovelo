@@ -209,6 +209,16 @@ impl Module for Apps {
         }
     }
 
+    fn tooltip(&self, x: f32, y: f32) -> Option<&str> {
+        let pages = logic::page_count(self.entries.len());
+        match logic::hit(x, y, pages > 1) {
+            Hit::Tile(i) => self.entries.get(self.page * PER_PAGE + i).map(|e| e.title.as_str()),
+            Hit::PrevPage => Some("上一頁"),
+            Hit::NextPage => Some("下一頁"),
+            Hit::None => None,
+        }
+    }
+
     fn draw(&mut self, c: &mut Canvas) {
         let Size { w, h } = c.size();
         c.fill(Rect::new(0.0, 0.0, w, h), Color::Surface, 14.0);

@@ -20,6 +20,12 @@ ovelo-ime = { path = "../crates/ime" }
 ovelo-apps = { path = "../crates/apps" }
 ovelo-bluetooth = { path = "../crates/bluetooth" }
 ovelo-notifications = { path = "../crates/notifications" }
+ovelo-memo = { path = "../crates/memo" }
+ovelo-outlook = { path = "../crates/outlook" }
+ovelo-privacy = { path = "../crates/privacy" }
+ovelo-widget = { path = "../crates/widget" }
+ovelo-timer = { path = "../crates/timer" }
+windows-numerics = { version = "0.3", default-features = false }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",
@@ -37,6 +43,7 @@ windows = { workspace = true, features = [
     "Win32_System_Com",
     "Win32_System_IO",
     "Win32_System_Pipes",
+    "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_LibraryLoader",
     "Win32_System_SystemInformation",

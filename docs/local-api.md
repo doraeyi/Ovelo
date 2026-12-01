@@ -22,6 +22,9 @@ ovelo-cli ping
 - 文字有空白時要用引號包起來；超過 200 個字會被截斷，膠囊只顯示一行，建議 20 個中文字以內。
 - 全螢幕期間送出的通知不會打擾你，會在離開全螢幕時整合成一則摘要。
 - 有啟用通知列（`notifications` 模組）時，每則通知也會放進通知列清單，展開面板就看得到。
+- 備忘錄：`ovelo-cli memo "買牛奶"` 直接加到 `%APPDATA%\Ovelo\memo.txt` 最後一行（不經過 Ovelo，沒在執行也能記）。
+- 計時器：`ovelo-cli timer 25` 開始倒數 25 分鐘（1–600），`ovelo-cli timer stop` 停止；計時器模組要放在某個模式裡。
+- 外掛區塊：`ovelo-cli widget build --text "通過" --sub "3 分 12 秒"` 更新 `widget-build` 區塊（選項 `--title`、`--text`、`--sub`、`--value 0~1`、`--badge`、`--notify`、`--danger`），見 [plugins.md](plugins.md)。
 - 為什麼不是 `ovelo.exe notify`：`ovelo.exe` 是視窗程式，PowerShell 不會等它結束，也看不到錯誤訊息。
 
 ## 協定（給想直接串接的程式）

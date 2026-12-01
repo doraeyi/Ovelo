@@ -3,12 +3,16 @@
 
 mod config;
 mod corner;
+mod dashboard;
 mod fullscreen;
 mod gfx;
+mod hotkey;
 mod ipc;
 mod layout;
 mod modules;
+mod monitors;
 mod spring;
+mod tooltip;
 mod trace;
 mod tray;
 
@@ -18,7 +22,7 @@ use std::time::Instant;
 use ovelo_api::{Badge, Color, Context, Event, MAX_TIMERS, Module, Placement, RICH_ACTIVITY, Waker};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateRectRgnIndirect, GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, ScreenToClient, SetWindowRgn,
+    CreateRectRgnIndirect, ScreenToClient, SetWindowRgn,
 };
 use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -54,6 +58,8 @@ const TIMER_ACTIVITY: usize = 5;
 /// 右下角卡片：顯示時間到（開始滑出）、滑出動畫播完（銷毀視窗）。都是一次性。
 const TIMER_CORNER: usize = 6;
 const TIMER_CORNER_DONE: usize = 7;
+/// 按鈕提示：滑鼠停在同一個按鈕上一陣子才顯示。只在面板展開、滑鼠在按鈕上時計時。
+const TIMER_TOOLTIP: usize = 8;
 /// 模組計時器：BASE + 模組代號 × 16 + 模組自訂 id。
 const TIMER_MODULE_BASE: usize = 0x1000;
 
@@ -74,6 +80,10 @@ const WM_APP_NOTIFY: u32 = WM_APP + 6;
 const WM_APP_CORNER_CLICK: u32 = WM_APP + 7;
 /// 系統匣圖示的滑鼠事件。
 const WM_APP_TRAY: u32 = WM_APP + 8;
+/// 儀表板視窗被點擊（lParam 是儀表板視窗內的像素座標）。
+const WM_APP_DASH_CLICK: u32 = WM_APP + 9;
+/// 儀表板視窗收到滾輪（wParam、lParam 同 WM_MOUSEWHEEL）。
+const WM_APP_DASH_WHEEL: u32 = WM_APP + 10;
 /// 檔案總管重新啟動時系統廣播的訊息 id（執行時才知道），收到要重新註冊 AppBar。
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 /// 全螢幕期間累積的通知，離開後的摘要顯示多久。
@@ -100,8 +110,13 @@ struct Slot {
     module: Box<dyn Module>,
     visual: SlotVisual,
     dirty: bool,
+    /// 儀表板上的那一份要重畫（和面板分開記：面板收著時儀表板照樣畫，展開時面板還是要畫）。
+    dash_dirty: bool,
     /// 目前有設定的計時器（第 n 位代表 id n）。
     timers: u16,
+    /// 這個模組要的標記，和設定的先後（數字越大越新）。膠囊只有一個標記位置，由 [`App::pick_badge`] 決定顯示誰的。
+    badge: Badge,
+    badge_seq: u64,
 }
 
 fn module_timer_id(token: usize, id: u8) -> usize {
@@ -124,6 +139,20 @@ struct ActiveNotice {
 /// 模組要求的大型即時活動：模組代號、顯示多久、位置。
 type RichRequest = (usize, u32, Placement);
 
+/// 副螢幕儀表板（`[dashboard]`）：只在開啟、而且那個螢幕存在時才有。
+struct Dash {
+    hwnd: HWND,
+    /// 繪製用的 DPI（螢幕 DPI × 放大倍數）。
+    dpi: u32,
+    /// 各模組在儀表板裡的位置（以 `dpi` 換算的 DIP），和 `tokens` 一一對應。
+    rects: Vec<ovelo_api::Rect>,
+    tokens: Vec<usize>,
+    /// 排版依據：模組大小、螢幕工作區域、螢幕 DPI、主題。都沒變就不重建（設定視窗每點一下都會觸發重新載入）。
+    key: DashKey,
+}
+
+type DashKey = (Vec<ovelo_api::Size>, RECT, u32, ovelo_api::Theme);
+
 /// 右下角卡片視窗：只在顯示期間存在。
 struct CornerCard {
     hwnd: HWND,
@@ -138,17 +167,23 @@ struct ModuleCx<'a> {
     token: usize,
     visible: bool,
     dirty: &'a mut bool,
+    dash_dirty: &'a mut bool,
     timers: &'a mut u16,
     activity: &'a mut Option<ActivityRequest>,
     rich: &'a mut Option<RichRequest>,
-    badge: &'a mut Badge,
+    /// 這個模組自己的標記與設定順序；`seq` 是全域的遞增計數。
+    slot_badge: &'a mut Badge,
+    slot_seq: &'a mut u64,
+    seq: &'a mut u64,
     badge_dirty: &'a mut bool,
-    badge_owner: &'a mut Option<usize>,
+    caption: &'a mut String,
+    caption_dirty: &'a mut bool,
 }
 
 impl Context for ModuleCx<'_> {
     fn request_redraw(&mut self) {
         *self.dirty = true;
+        *self.dash_dirty = true;
     }
 
     fn set_timer(&mut self, id: u8, ms: u32) -> bool {
@@ -182,9 +217,18 @@ impl Context for ModuleCx<'_> {
     }
 
     fn set_badge(&mut self, text: &str) {
-        *self.badge_owner = Some(self.token);
-        if self.badge.set(text) {
+        if self.slot_badge.set(text) {
+            *self.seq += 1;
+            *self.slot_seq = *self.seq;
             *self.badge_dirty = true;
+        }
+    }
+
+    fn set_caption(&mut self, text: &str) {
+        if self.caption != text {
+            self.caption.clear();
+            self.caption.push_str(text);
+            *self.caption_dirty = true;
         }
     }
 }
@@ -213,6 +257,8 @@ struct App {
     tracks: [Track; 4],
     anim_start: Instant,
     tracking_mouse: bool,
+    /// 按鈕提示；第一次需要時才建立 tooltip 視窗。
+    tip: tooltip::Tooltip,
     expand_pending: bool,
     recovering: bool,
     /// 是否已註冊接收全螢幕通知（設定 hide_in_fullscreen 為 true 時）。
@@ -228,10 +274,17 @@ struct App {
     badge: Badge,
     /// 標記改變了還沒畫（全螢幕期間只記住，恢復時畫一次）。
     badge_dirty: bool,
-    /// 最後設定標記的模組代號。那個模組被移除時清掉標記，免得留下過期的值。
-    badge_owner: Option<usize>,
+    /// 模組提供的膠囊文字（歌名）與是否要重畫背景。
+    caption: String,
+    caption_dirty: bool,
+    /// 目前註冊的全域快捷鍵文字；None = 還沒註冊過。
+    hotkey: Option<String>,
+    /// 標記設定順序的計數（見 Slot::badge_seq）。
+    badge_seq: u64,
     /// 右下角卡片視窗（只在顯示期間存在）。
     corner: Option<CornerCard>,
+    /// 副螢幕儀表板（只在開啟時存在）。
+    dash: Option<Dash>,
     /// 目前的頁面（`config.pages` 的索引）。只靠使用者點膠囊上的點點切換，不記到下次啟動。
     page: usize,
     /// 目前頁面上的模組在 `slots` 裡的索引，依面板上的順序。和 `layout.slots` 一一對應。
@@ -260,6 +313,7 @@ impl App {
             tracks: [Track::still(0.0, spring_close); 4],
             anim_start: Instant::now(),
             tracking_mouse: false,
+            tip: tooltip::Tooltip::new(hwnd),
             expand_pending: false,
             recovering: false,
             appbar: false,
@@ -269,8 +323,12 @@ impl App {
             pinned: false,
             badge: Badge::default(),
             badge_dirty: false,
-            badge_owner: None,
+            caption: String::new(),
+            caption_dirty: false,
+            hotkey: None,
+            badge_seq: 0,
             corner: None,
+            dash: None,
             page: 0,
             shown: Vec::new(),
         };
@@ -300,24 +358,36 @@ impl App {
             } else if let Some(module) = modules::create(id) {
                 let token = self.next_token;
                 self.next_token += 1;
-                self.slots.push(Slot { token, module, visual: self.gfx.add_slot()?, dirty: true, timers: 0 });
+                self.slots.push(Slot { token, module, visual: self.gfx.add_slot()?, dirty: true, dash_dirty: true, timers: 0, badge: Badge::default(), badge_seq: 0 });
                 fresh.push(token);
             } else {
-                errors.push(format!("找不到模組「{id}」，目前可用：{}", modules::AVAILABLE.join("、")));
+                errors.push(format!(
+                    "找不到模組「{id}」，目前可用：{}；外掛區塊寫成 widget-<名稱>（小寫英文、數字、-）",
+                    modules::AVAILABLE.join("、")
+                ));
             }
         }
         for slot in old.into_iter().flatten() {
             self.kill_module_timers(&slot);
             self.gfx.remove_slot(&slot.visual);
-            if self.badge_owner == Some(slot.token) {
-                self.badge_owner = None;
-                self.badge_dirty |= self.badge.set("");
+            // 被移除的模組有標記：重新挑一個顯示（沒有就清掉），免得留下過期的值
+            if !slot.badge.is_empty() {
+                self.badge_dirty = true;
             }
         }
         for slot in &mut self.slots {
             if let Err(e) = slot.module.configure(&cfg.module_table(slot.module.id())) {
                 errors.push(e);
             }
+        }
+
+        // 全域快捷鍵：文字變了才重新註冊
+        if self.hotkey.as_deref() != Some(cfg.hotkey.as_str()) {
+            let key = hotkey::parse(&cfg.hotkey).ok().flatten();
+            if let Err(e) = hotkey::set(self.hwnd, key, &cfg.hotkey) {
+                errors.push(e);
+            }
+            self.hotkey = Some(cfg.hotkey.clone());
         }
 
         self.error = match errors.len() {
@@ -340,6 +410,7 @@ impl App {
                 self.dispatch_token(token, event);
             }
             self.flush()?;
+            self.sync_dash()?;
         }
         Ok(())
     }
@@ -348,7 +419,8 @@ impl App {
     /// 需要背景工作的模組（例如音樂）可以在這裡取得 Waker 開始監聽，不必等第一次展開。
     fn start_modules(&mut self) -> Result<()> {
         self.dispatch_all(Event::Hidden);
-        self.flush()
+        self.flush()?;
+        self.sync_dash()
     }
 
     fn reload_config(&mut self) -> Result<()> {
@@ -380,12 +452,10 @@ impl App {
 
     // ── 排版 ──────────────────────────────────────────────
 
-    /// 依主螢幕的位置與 DPI、模組大小重新排版。只在啟動、DPI／螢幕改變、設定改變時執行。
+    /// 依選定螢幕（`[capsule] monitor`）的位置與 DPI、模組大小重新排版。只在啟動、DPI／螢幕改變、設定改變時執行。
     fn relayout(&mut self) -> Result<()> {
         unsafe {
-            let monitor = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
-            let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-            GetMonitorInfoW(monitor, &mut info).ok()?;
+            let (monitor, monitor_rect) = monitors::pick(self.config.capsule.monitor);
             let (mut dpi_x, mut dpi_y) = (96, 96);
             GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)?;
 
@@ -405,7 +475,7 @@ impl App {
             let sizes: Vec<_> = self.shown.iter().map(|&i| self.slots[i].module.size()).collect();
             let cap = &self.config.capsule;
             let geo = Geometry { width: cap.width as f32, top: cap.top as f32 };
-            self.layout = Layout::compute(info.rcMonitor, dpi_x, &sizes, footer, room, geo);
+            self.layout = Layout::compute(monitor_rect, dpi_x, &sizes, footer, room, geo);
             let l = &self.layout;
             SetWindowPos(self.hwnd, Some(HWND_TOPMOST), l.win_x, l.win_y, l.win_w, l.win_h, SWP_NOACTIVATE)?;
         }
@@ -439,6 +509,7 @@ impl App {
             }
         }
         self.gfx.place_badge(&self.layout)?;
+        self.badge = self.pick_badge();
         self.gfx.draw_badge(&self.layout, self.badge.as_str())?;
         self.badge_dirty = false;
 
@@ -460,6 +531,8 @@ impl App {
         self.recovering = true;
         // 卡片視窗的 surface 綁在舊裝置上：直接收掉，不重建（卡片是當下的狀態）
         self.corner_destroy();
+        // 儀表板也綁在舊裝置上：拆掉，重建成功後再開（視窗一起重建，避免對同一個視窗重複建立 target 而洩漏）
+        let _ = self.close_dash_window();
         let theme = self.config.theme;
         let mut result = self.gfx.recreate_renderer(&theme).and_then(|()| self.relayout());
         if result.is_err() {
@@ -478,25 +551,39 @@ impl App {
             })();
         }
         self.recovering = false;
-        result
+        result.and_then(|()| self.sync_dash())
     }
 
     // ── 模組 ──────────────────────────────────────────────
 
+    /// 第 `index` 個模組在儀表板上（一直看得到）。
+    fn on_dash(&self, index: usize) -> bool {
+        self.dash.as_ref().is_some_and(|d| d.tokens.contains(&self.slots[index].token))
+    }
+
+    /// 面板上看得到（展開中、在目前頁面）。
+    fn on_panel(&self, index: usize) -> bool {
+        self.visible && self.shown.contains(&index)
+    }
+
     fn dispatch(&mut self, index: usize, event: Event) {
-        let visible = self.visible && self.shown.contains(&index);
+        let visible = self.on_panel(index) || self.on_dash(index);
         let slot = &mut self.slots[index];
         let mut cx = ModuleCx {
             hwnd: self.hwnd,
             token: slot.token,
             visible,
             dirty: &mut slot.dirty,
+            dash_dirty: &mut slot.dash_dirty,
             timers: &mut slot.timers,
             activity: &mut self.pending_activity,
             rich: &mut self.pending_rich,
-            badge: &mut self.badge,
+            slot_badge: &mut slot.badge,
+            slot_seq: &mut slot.badge_seq,
+            seq: &mut self.badge_seq,
             badge_dirty: &mut self.badge_dirty,
-            badge_owner: &mut self.badge_owner,
+            caption: &mut self.caption,
+            caption_dirty: &mut self.caption_dirty,
         };
         slot.module.event(event, &mut cx);
     }
@@ -506,19 +593,23 @@ impl App {
         let Some(index) = self.slots.iter().position(|s| s.module.id() == module_id) else {
             return Ok(());
         };
-        let visible = self.visible && self.shown.contains(&index);
+        let visible = self.on_panel(index) || self.on_dash(index);
         let slot = &mut self.slots[index];
         let mut cx = ModuleCx {
             hwnd: self.hwnd,
             token: slot.token,
             visible,
             dirty: &mut slot.dirty,
+            dash_dirty: &mut slot.dash_dirty,
             timers: &mut slot.timers,
             activity: &mut self.pending_activity,
             rich: &mut self.pending_rich,
-            badge: &mut self.badge,
+            slot_badge: &mut slot.badge,
+            slot_seq: &mut slot.badge_seq,
+            seq: &mut self.badge_seq,
             badge_dirty: &mut self.badge_dirty,
-            badge_owner: &mut self.badge_owner,
+            caption: &mut self.caption,
+            caption_dirty: &mut self.caption_dirty,
         };
         slot.module.receive(data, &mut cx);
         self.flush()
@@ -569,8 +660,10 @@ impl App {
             *d = p.color.unwrap_or(accent);
         }
         let empty = self.shown.is_empty();
-        let label = &self.config.capsule.label;
-        let backdrop = gfx::Backdrop { empty, error: self.error.as_deref(), pinned, dots: &dots[..n], page: self.page, label };
+        let caption = self.config.capsule.now_playing && !self.caption.is_empty();
+        let label = if caption { &self.caption } else { &self.config.capsule.label };
+        let backdrop =
+            gfx::Backdrop { empty, error: self.error.as_deref(), pinned, dots: &dots[..n], page: self.page, label, caption };
         self.gfx.draw_background(&self.layout, &backdrop)
     }
 
@@ -585,7 +678,8 @@ impl App {
         self.sync_shown();
         if self.visible {
             // 離開的模組：這時已不在 shown 裡，dispatch 給它的 visible 是 false，Hidden 裡設的計時器會被擋下
-            let leaving: Vec<usize> = old.iter().copied().filter(|i| !self.shown.contains(i)).collect();
+            // 也在儀表板上的模組還看得到：不停計時器、不送 Hidden
+            let leaving: Vec<usize> = old.iter().copied().filter(|i| !self.shown.contains(i) && !self.on_dash(*i)).collect();
             for i in leaving {
                 self.kill_module_timers(&self.slots[i]);
                 self.slots[i].timers = 0;
@@ -613,24 +707,146 @@ impl App {
 
     /// 重畫有變動的模組（不提交）。面板收起時什麼都不畫，等展開時再畫。
     fn draw_dirty(&mut self) -> Result<bool> {
-        if !self.visible {
-            return Ok(false);
-        }
         let mut drawn = false;
-        for &i in &self.shown {
-            let slot = &mut self.slots[i];
-            if slot.dirty {
-                self.gfx.draw_slot(&slot.visual, &self.layout, slot.module.as_mut())?;
-                slot.dirty = false;
-                drawn = true;
+        if self.visible {
+            for &i in &self.shown {
+                let slot = &mut self.slots[i];
+                if slot.dirty {
+                    self.gfx.draw_slot(&slot.visual, &self.layout, slot.module.as_mut())?;
+                    slot.dirty = false;
+                    drawn = true;
+                }
+            }
+        }
+        // 儀表板一直看得到：有變動就畫
+        if let Some(d) = &self.dash {
+            for (k, token) in d.tokens.iter().enumerate() {
+                if let Some(slot) = self.slots.iter_mut().find(|s| s.token == *token)
+                    && slot.dash_dirty
+                {
+                    self.gfx.draw_dash(k, slot.module.as_mut())?;
+                    slot.dash_dirty = false;
+                    drawn = true;
+                }
             }
         }
         Ok(drawn)
     }
 
+    // ── 副螢幕儀表板 ──────────────────────────────────────
+
+    /// 依設定開啟、更新或關閉儀表板。設定改變、螢幕改變、繪製管線重建後呼叫。
+    /// 排版依據都沒變時什麼都不做。新上儀表板的模組收到 Shown，離開的（面板上也看不到的）停計時器、收到 Hidden。
+    fn sync_dash(&mut self) -> Result<()> {
+        let want: Option<(Vec<usize>, DashKey)> = self.config.dashboard_modules().map(<[String]>::to_vec).and_then(|ids| {
+            let (monitor, area) = monitors::work_area(self.config.dashboard.monitor)?;
+            let tokens: Vec<usize> =
+                ids.iter().filter_map(|id| self.slots.iter().find(|s| s.module.id() == id)).map(|s| s.token).collect();
+            let sizes: Vec<_> =
+                tokens.iter().filter_map(|t| self.slots.iter().find(|s| s.token == *t)).map(|s| s.module.size()).collect();
+            let (mut dx, mut dy) = (96, 96);
+            unsafe {
+                let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+            }
+            Some((tokens, (sizes, area, dx, self.config.theme)))
+        });
+        if let (Some(d), Some((tokens, key))) = (&self.dash, &want)
+            && d.tokens == *tokens
+            && d.key == *key
+        {
+            // 版面沒變，但模組設定可能改了（模組在 configure 裡不能要求重繪）：全部重畫一次。設定改變才會走到這裡，很少發生
+            for t in tokens {
+                if let Some(slot) = self.slots.iter_mut().find(|s| s.token == *t) {
+                    slot.dash_dirty = true;
+                }
+            }
+            return if self.draw_dirty()? { self.gfx.commit() } else { Ok(()) };
+        }
+        let old_tokens = self.close_dash_window();
+        let Some((tokens, key)) = want else {
+            self.release_dash_modules(&old_tokens, &[]);
+            return self.flush();
+        };
+        let (w, h) = (key.1.right - key.1.left, key.1.bottom - key.1.top);
+        let plan = dashboard::plan(w, h, key.2, &key.0);
+        let hwnd = dashboard::create(key.1, self.hwnd, WM_APP_DASH_CLICK, WM_APP_DASH_WHEEL)?;
+        if let Err(e) = self.gfx.open_dash(hwnd, (w, h), key.3.background, plan.dpi, &plan.rects) {
+            dashboard::destroy(hwnd);
+            return Err(e);
+        }
+        self.dash = Some(Dash { hwnd, dpi: plan.dpi, rects: plan.rects, tokens: tokens.clone(), key });
+        self.release_dash_modules(&old_tokens, &tokens);
+        for t in &tokens {
+            if let Some(i) = self.slots.iter().position(|s| s.token == *t) {
+                self.slots[i].dash_dirty = true;
+                // 已經在儀表板或面板上看得到的不用再送
+                if !old_tokens.contains(t) && !self.on_panel(i) {
+                    self.dispatch(i, Event::Shown);
+                }
+            }
+        }
+        self.draw_dirty()?;
+        self.gfx.commit()?;
+        self.flush()
+    }
+
+    /// 拆掉儀表板視窗與合成內容（不送事件）。回傳原本在上面的模組。
+    fn close_dash_window(&mut self) -> Vec<usize> {
+        let Some(d) = self.dash.take() else {
+            return Vec::new();
+        };
+        self.gfx.close_dash();
+        let _ = self.gfx.commit();
+        dashboard::destroy(d.hwnd);
+        // 放大後的 surface 不小：關掉後把 WARP 保留的記憶體還給系統
+        self.gfx.trim();
+        d.tokens
+    }
+
+    /// 原本在儀表板上、現在不在 `now` 裡、面板上也看不到的模組：停計時器、送 Hidden。
+    fn release_dash_modules(&mut self, old: &[usize], now: &[usize]) {
+        for t in old.iter().filter(|t| !now.contains(t)) {
+            if let Some(i) = self.slots.iter().position(|s| s.token == *t)
+                && !self.on_panel(i)
+            {
+                self.kill_module_timers(&self.slots[i]);
+                self.slots[i].timers = 0;
+                self.dispatch(i, Event::Hidden);
+            }
+        }
+    }
+
+    /// 儀表板上的點擊（`lp` 是儀表板視窗內的像素座標）或滾輪（`wheel` 有值，`lp` 是螢幕座標）。
+    fn on_dash_input(&mut self, lp: LPARAM, wheel: Option<f32>) -> Result<()> {
+        let Some(d) = &self.dash else {
+            return Ok(());
+        };
+        let mut pt = POINT { x: (lp.0 & 0xFFFF) as i16 as i32, y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32 };
+        if wheel.is_some() {
+            unsafe {
+                let _ = ScreenToClient(d.hwnd, &mut pt);
+            }
+        }
+        let s = d.dpi as f32 / 96.0;
+        let (x, y) = (pt.x as f32 / s, pt.y as f32 / s);
+        let Some(k) = d.rects.iter().position(|r| r.contains(x, y)) else {
+            return Ok(());
+        };
+        let (r, token) = (d.rects[k], d.tokens[k]);
+        let Some(i) = self.slots.iter().position(|s| s.token == token) else {
+            return Ok(());
+        };
+        let event = match wheel {
+            Some(notches) => Event::Wheel { x: x - r.x, y: y - r.y, notches },
+            None => Event::Click { x: x - r.x, y: y - r.y },
+        };
+        self.dispatch(i, event);
+        self.flush()
+    }
+
     /// 處理完模組事件後呼叫：開始模組要求的即時活動、重畫有變動的模組，有變動才提交。
     fn flush(&mut self) -> Result<()> {
-        let drawn = self.draw_badge()? | self.draw_dirty()?;
+        let drawn = self.draw_caption()? | self.draw_badge()? | self.draw_dirty()?;
         let text = self.pending_activity.take();
         // 同一輪事件裡都有要求時，卡片優先（它本身就包含文字活動的資訊）
         if let Some((token, ms, placement)) = self.pending_rich.take()
@@ -647,13 +863,59 @@ impl App {
     }
 
     /// 標記有改變就重畫那一小塊（不提交）。全螢幕時視窗已隱藏，不畫，等恢復時再畫。
+    /// 歌名改變：有開 `now_playing` 才重畫背景（不提交）。全螢幕時不畫，等恢復時再畫。
+    fn draw_caption(&mut self) -> Result<bool> {
+        if !self.caption_dirty || self.fullscreen {
+            return Ok(false);
+        }
+        self.caption_dirty = false;
+        if !self.config.capsule.now_playing {
+            return Ok(false);
+        }
+        self.draw_background(self.pinned)?;
+        Ok(true)
+    }
+
+    /// 要顯示哪個模組的標記：圖示標記（隱私指示燈這類警示）優先，其次是最近設定的。都沒有就是空的。
+    /// 所以計時器結束清掉自己的標記時，還在用麥克風的紅色圖示會留著。
+    fn pick_badge(&self) -> Badge {
+        let is_icon = |b: &Badge| b.as_str().chars().next().is_some_and(|c| ('\u{E000}'..='\u{F8FF}').contains(&c));
+        self.slots
+            .iter()
+            .filter(|s| !s.badge.is_empty())
+            .max_by_key(|s| (is_icon(&s.badge), s.badge_seq))
+            .map_or_else(Badge::default, |s| s.badge)
+    }
+
     fn draw_badge(&mut self) -> Result<bool> {
         if !self.badge_dirty || self.fullscreen {
             return Ok(false);
         }
         self.badge_dirty = false;
+        let pick = self.pick_badge();
+        if pick == self.badge {
+            return Ok(false);
+        }
+        self.badge = pick;
         self.gfx.draw_badge(&self.layout, self.badge.as_str())?;
         Ok(true)
+    }
+
+    /// 面板收起（或進入全螢幕）：停掉模組的計時器、目前頁面的模組收到 Hidden。
+    /// 也在儀表板上的模組還看得到，不動它們。
+    fn hide_panel_modules(&mut self) {
+        for i in 0..self.slots.len() {
+            if !self.on_dash(i) {
+                self.kill_module_timers(&self.slots[i]);
+                self.slots[i].timers = 0;
+            }
+        }
+        for n in 0..self.shown.len() {
+            let i = self.shown[n];
+            if !self.on_dash(i) {
+                self.dispatch(i, Event::Hidden);
+            }
+        }
     }
 
     fn kill_module_timers(&self, slot: &Slot) {
@@ -681,6 +943,7 @@ impl App {
     /// 點擊：模組上交給模組；其他地方（瀏海、面板空白處）切換「固定」。
     /// 收合時點一下：立刻展開並固定；固定時再點一下：收回瀏海。
     fn on_click(&mut self, lp: LPARAM) -> Result<()> {
+        self.clear_tip();
         let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
         let (x, y) = self.layout.client_to_dip(x, y);
         // 頁面點點：只有一頁時不算（那顆就是品牌綠點，點了照舊固定／收合）
@@ -969,17 +1232,7 @@ impl App {
 
         if self.visible {
             self.visible = false;
-            for slot in &mut self.slots {
-                for id in 0..MAX_TIMERS {
-                    if slot.timers & (1 << id) != 0 {
-                        unsafe {
-                            let _ = KillTimer(Some(self.hwnd), module_timer_id(slot.token, id));
-                        }
-                    }
-                }
-                slot.timers = 0;
-            }
-            self.dispatch_shown(Event::Hidden);
+            self.hide_panel_modules();
             // 模組在 Hidden 裡要求的活動會被 start_activity 延後
             self.flush()?;
         }
@@ -996,7 +1249,7 @@ impl App {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
         }
-        if self.draw_badge()? {
+        if self.draw_caption()? | self.draw_badge()? {
             self.gfx.commit()?;
         }
         let count = std::mem::take(&mut self.deferred);
@@ -1033,6 +1286,7 @@ impl App {
     }
 
     fn collapse(&mut self) -> Result<()> {
+        self.clear_tip();
         self.set_pinned(false)?;
         // 停留型的通知：使用者已經展開看過了，收合時一起收掉
         if self.activity.as_ref().is_some_and(|a| a.sticky) {
@@ -1042,17 +1296,7 @@ impl App {
         self.animate_to(self.rest_target())?;
         if self.visible {
             self.visible = false;
-            for slot in &mut self.slots {
-                for id in 0..MAX_TIMERS {
-                    if slot.timers & (1 << id) != 0 {
-                        unsafe {
-                            let _ = KillTimer(Some(self.hwnd), module_timer_id(slot.token, id));
-                        }
-                    }
-                }
-                slot.timers = 0;
-            }
-            self.dispatch_shown(Event::Hidden);
+            self.hide_panel_modules();
             self.flush()?;
         }
         Ok(())
@@ -1143,7 +1387,60 @@ impl App {
 
     // ── 滑鼠 ──────────────────────────────────────────────
 
-    fn on_mouse_move(&mut self) {
+    /// 滑鼠底下的按鈕提示：模式點點是模式名稱、齒輪是「設定」，模組範圍內問模組。只在面板展開時有。
+    fn tip_at(&self, x: f32, y: f32) -> Option<&str> {
+        if self.target != Target::Expanded {
+            return None;
+        }
+        let pages = self.config.pages.len();
+        if pages > 1
+            && self.config.capsule.dots
+            && let Some(i) = (0..pages).find(|&i| self.layout.dot_hit(i, x, y))
+        {
+            let p = &self.config.pages[i];
+            return Some(p.label.as_deref().or(p.name.as_deref()).unwrap_or("模式"));
+        }
+        if self.layout.gear_dip().contains(x, y) {
+            return Some("設定");
+        }
+        let n = self.layout.slots.iter().position(|r| r.contains(x, y))?;
+        let r = self.layout.slots[n];
+        self.slots[self.shown[n]].module.tooltip(x - r.x, y - r.y)
+    }
+
+    fn update_tip(&mut self, lp: LPARAM) {
+        let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
+        let (x, y) = self.layout.client_to_dip(x, y);
+        // 文字沒變（大部分的滑鼠移動）就什麼都不做；變了才複製一份（tip_at 借用了 self）
+        if self.tip_at(x, y).unwrap_or("") == self.tip.current() {
+            return;
+        }
+        let text = self.tip_at(x, y).map(str::to_owned);
+        if self.tip.hover(text.as_deref()) {
+            if self.tip.pending() {
+                unsafe { SetTimer(Some(self.hwnd), TIMER_TOOLTIP, tooltip::DELAY_MS, None) };
+            } else {
+                self.kill_timer(TIMER_TOOLTIP);
+            }
+        }
+    }
+
+    fn show_tip(&mut self) {
+        let mut pt = POINT::default();
+        unsafe {
+            let _ = GetCursorPos(&mut pt);
+        }
+        let below = (22.0 * self.layout.scale) as i32;
+        self.tip.show_at(pt.x, pt.y + below);
+    }
+
+    fn clear_tip(&mut self) {
+        self.tip.clear();
+        self.kill_timer(TIMER_TOOLTIP);
+    }
+
+    fn on_mouse_move(&mut self, lp: LPARAM) {
+        self.update_tip(lp);
         if !self.tracking_mouse {
             let mut tme = TRACKMOUSEEVENT {
                 cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1160,8 +1457,24 @@ impl App {
         }
     }
 
+    /// 全域快捷鍵：收著就展開並固定，開著就收合。
+    fn on_hotkey(&mut self) -> Result<()> {
+        if self.fullscreen {
+            return Ok(());
+        }
+        if self.target == Target::Expanded {
+            self.collapse()
+        } else {
+            self.expand_pending = false;
+            self.kill_timer(TIMER_EXPAND);
+            self.set_pinned(true)?;
+            self.expand()
+        }
+    }
+
     fn on_mouse_leave(&mut self) {
         self.tracking_mouse = false;
+        self.clear_tip();
         if self.expand_pending {
             self.expand_pending = false;
             self.kill_timer(TIMER_EXPAND);
@@ -1183,6 +1496,10 @@ impl App {
             TIMER_CONFIG => self.reload_config(),
             TIMER_ACTIVITY => self.end_activity(),
             TIMER_CORNER => self.corner_out(),
+            TIMER_TOOLTIP => {
+                self.show_tip();
+                Ok(())
+            }
             TIMER_CORNER_DONE => {
                 self.corner_destroy();
                 Ok(())
@@ -1210,7 +1527,8 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         // 只在需要的分支才取得 &mut App，避免系統同步送來的訊息造成重入。
         match msg {
-            WM_MOUSEMOVE => (*app).on_mouse_move(),
+            WM_MOUSEMOVE => (*app).on_mouse_move(lp),
+            WM_HOTKEY if wp.0 as i32 == hotkey::ID => check(hwnd, (*app).on_hotkey()),
             WM_MOUSELEAVE => (*app).on_mouse_leave(),
             WM_LBUTTONUP => check(hwnd, (*app).on_click(lp)),
             WM_MOUSEWHEEL => check(hwnd, (*app).on_wheel(wp, lp)),
@@ -1222,7 +1540,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_APP_CONFIG => {
                 SetTimer(Some(hwnd), TIMER_CONFIG, CONFIG_DEBOUNCE_MS, None);
             }
-            WM_APP_RELAYOUT => check(hwnd, (*app).relayout()),
+            WM_APP_RELAYOUT => check(hwnd, (*app).relayout().and_then(|()| (*app).sync_dash())),
+            WM_APP_DASH_CLICK => check(hwnd, (*app).on_dash_input(lp, None)),
+            WM_APP_DASH_WHEEL => {
+                let notches = f32::from(((wp.0 >> 16) & 0xFFFF) as i16) / WHEEL_DELTA as f32;
+                check(hwnd, (*app).on_dash_input(lp, Some(notches)));
+            }
             WM_APP_CORNER_CLICK => check(hwnd, (*app).corner_out()),
             WM_APP_NOTIFY => {
                 for item in ipc::take_inbound() {
@@ -1277,6 +1600,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_DESTROY => {
                 tray::remove(hwnd);
+                let _ = (*app).close_dash_window();
                 if (*app).appbar {
                     fullscreen::unregister(hwnd);
                 }
@@ -1327,6 +1651,7 @@ fn main() -> Result<()> {
             return Err(Error::from_thread());
         }
         corner::register()?;
+        dashboard::register()?;
 
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP,

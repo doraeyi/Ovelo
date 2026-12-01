@@ -1,0 +1,13 @@
+[package]
+name = "ovelo-memo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ovelo 備忘錄模組"
+
+[lints]
+workspace = true
+
+[dependencies]
+ovelo-api = { path = "../api" }
+windows = { workspace = true, features = ["Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

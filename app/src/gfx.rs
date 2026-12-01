@@ -111,6 +111,8 @@ pub struct Gfx {
     rich_layers: Vec<LayerVisual>,
     /// 右下角卡片視窗的合成內容（只在顯示期間存在）。
     corner: Option<CornerGfx>,
+    /// 副螢幕儀表板的合成內容（只在 `[dashboard] enabled` 時存在）。
+    dash: Option<DashGfx>,
     /// 文字轉 UTF-16 用的共用緩衝區，長到夠大之後就不再配置。
     scratch: Vec<u16>,
 }
@@ -128,6 +130,16 @@ struct CornerGfx {
     dpi: u32,
     height_px: f32,
     layers: Vec<LayerVisual>,
+}
+
+/// 副螢幕儀表板：自己的 target、1×1 底色放大鋪滿、每個模組一個 visual + surface（以放大後的 DPI 畫）。
+struct DashGfx {
+    target: IDCompositionTarget,
+    root: IDCompositionVisual2,
+    _bg: IDCompositionSurface,
+    _bg_scale: IDCompositionScaleTransform,
+    slots: Vec<(IDCompositionSurface, Size)>,
+    dpi: u32,
 }
 
 /// 卡片上的一個零件（模組的 `activity_layers`）：自己的 visual 與 surface，進場動畫物件留著直到卡片收掉。
@@ -149,6 +161,8 @@ pub struct Backdrop<'a> {
     pub dots: &'a [u32],
     /// 膠囊中間的文字（設定檔 `[capsule] label`），空字串就不畫。
     pub label: &'a str,
+    /// `label` 是模組提供的一行字（歌名）：避開左邊的點點與右邊的標記，用小字、靠左。
+    pub caption: bool,
     pub page: usize,
 }
 
@@ -243,6 +257,7 @@ impl Gfx {
                 rich: None,
                 rich_layers: Vec::new(),
                 corner: None,
+                dash: None,
             };
             gfx.draw_border_color(theme.border)?;
             Ok(gfx)
@@ -549,7 +564,12 @@ impl Gfx {
                 let h = 22.0;
                 let chip = Rect::new(0.0, (size.h - h) / 2.0, size.w, h);
                 c.fill(chip, Color::Surface, 8.0);
-                c.text(text, chip, TextStyle::Label, Color::Text, Align::Center);
+                // Segoe Fluent Icons 的字元（私用區 U+E000–U+F8FF）：用圖示字型、紅色（隱私指示燈：麥克風／鏡頭使用中）
+                if text.chars().next().is_some_and(|ch| ('\u{E000}'..='\u{F8FF}').contains(&ch)) {
+                    c.text(text, chip, TextStyle::Icon, Color::Danger, Align::Center);
+                } else {
+                    c.text(text, chip, TextStyle::Label, Color::Text, Align::Center);
+                }
             }
         })
     }
@@ -562,7 +582,7 @@ impl Gfx {
     /// 背景只在排版、固定、切換頁面時重畫（使用者操作才發生，不在每幀的路徑上），
     /// 點點顏色由設定檔決定、數量不定，所以在這裡建一支 brush 重複 SetColor，和 draw_border_color 同樣做法。
     pub fn draw_background(&mut self, l: &Layout, b: &Backdrop) -> Result<()> {
-        let Backdrop { empty, error, pinned, dots, page, label } = *b;
+        let Backdrop { empty, error, pinned, dots, page, label, caption } = *b;
         let surface = unsafe {
             let surface = self.r.surface(l.surf_w, l.surf_h)?;
             self.content.SetContent(&surface)?;
@@ -596,7 +616,11 @@ impl Gfx {
                     }
                 }
             }
-            if !label.is_empty() {
+            if caption {
+                let left = if dots.is_empty() { 14.0 } else { l.dot_dip(dots.len() - 1).x - cap.x + crate::layout::DOT + 8.0 };
+                let r = Rect::new(cap.x + left, cap.y, (cap.w - left - 44.0).max(0.0), cap.h);
+                c.text(label, r, TextStyle::Small, Color::Text, Align::Center);
+            } else if !label.is_empty() {
                 c.text(label, cap, TextStyle::Label, Color::Text, Align::Center);
             }
             // Segoe Fluent Icons「Settings」：打開設定視窗
@@ -925,6 +949,75 @@ impl Gfx {
             unsafe {
                 let _ = c.root.RemoveAllVisuals();
                 let _ = c.target.SetRoot(None);
+            }
+        }
+    }
+
+    // ── 副螢幕儀表板 ──────────────────────────────────────
+
+    /// 對儀表板視窗建立合成內容：底色鋪滿 `w_px × h_px`，每個 `rects`（以 `dpi` 換算的 DIP）一塊 surface。
+    /// 內容要另外用 `draw_dash` 畫。不提交。
+    pub fn open_dash(&mut self, hwnd: HWND, (w_px, h_px): (i32, i32), background: u32, dpi: u32, rects: &[Rect]) -> Result<()> {
+        self.close_dash();
+        let s = dpi as f32 / 96.0;
+        unsafe {
+            let target = self.dcomp.CreateTargetForHwnd(hwnd, false)?;
+            let root = self.dcomp.CreateVisual()?;
+            let bg_visual = self.dcomp.CreateVisual()?;
+            let bg = self.r.surface(1, 1)?;
+            {
+                let mut offset = POINT::default();
+                let dc: ID2D1DeviceContext = bg.BeginDraw(None, &mut offset)?;
+                dc.SetDpi(96.0, 96.0);
+                let brush = dc.CreateSolidColorBrush(&ovelo_api::rgb(background), None)?;
+                let (x, y) = (offset.x as f32, offset.y as f32);
+                dc.FillRectangle(&D2D_RECT_F { left: x, top: y, right: x + 1.0, bottom: y + 1.0 }, &brush);
+                bg.EndDraw()?;
+            }
+            bg_visual.SetContent(&bg)?;
+            let bg_scale = self.dcomp.CreateScaleTransform()?;
+            bg_scale.SetScaleX2(w_px as f32)?;
+            bg_scale.SetScaleY2(h_px as f32)?;
+            bg_visual.SetTransform(&bg_scale)?;
+            bg_visual.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR)?;
+            bg_visual.SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD)?;
+            // AddVisual 沒有參考 visual 時：insertAbove = true 放在最底下、false 放在最上面
+            root.AddVisual(&bg_visual, true, None)?;
+            let mut slots = Vec::with_capacity(rects.len());
+            for r in rects {
+                let (x, y) = ((r.x * s).round(), (r.y * s).round());
+                let (w, h) = ((r.w * s).ceil().max(1.0) as u32, (r.h * s).ceil().max(1.0) as u32);
+                let surface = self.r.surface(w, h)?;
+                let v = self.dcomp.CreateVisual()?;
+                v.SetContent(&surface)?;
+                v.SetOffsetX2(x)?;
+                v.SetOffsetY2(y)?;
+                root.AddVisual(&v, false, None)?;
+                slots.push((surface, Size { w: w as f32 / s, h: h as f32 / s }));
+            }
+            target.SetRoot(&root)?;
+            self.dash = Some(DashGfx { target, root, _bg: bg, _bg_scale: bg_scale, slots, dpi });
+        }
+        Ok(())
+    }
+
+    /// 畫儀表板上第 `k` 個模組（不提交）。
+    pub fn draw_dash(&mut self, k: usize, module: &mut dyn Module) -> Result<()> {
+        let Some((surface, size, dpi)) = self.dash.as_ref().and_then(|d| d.slots.get(k).map(|(s, z)| (s.clone(), *z, d.dpi))) else {
+            return Ok(());
+        };
+        self.with_canvas_dpi(&surface, dpi, size, |canvas| {
+            canvas.fill(Rect::new(0.0, 0.0, size.w, size.h), Color::Background, 0.0);
+            module.draw(canvas);
+        })
+    }
+
+    /// 拿掉儀表板的合成內容並釋放 surface（不提交；之後由呼叫端銷毀視窗）。
+    pub fn close_dash(&mut self) {
+        if let Some(d) = self.dash.take() {
+            unsafe {
+                let _ = d.root.RemoveAllVisuals();
+                let _ = d.target.SetRoot(None);
             }
         }
     }

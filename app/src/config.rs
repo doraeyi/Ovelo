@@ -28,6 +28,8 @@ hover_delay_ms = 120
 leave_delay_ms = 220
 # 有程式全螢幕（看影片、玩遊戲、簡報）時完全隱藏膠囊，期間的通知延到離開全螢幕後一次告訴你。
 hide_in_fullscreen = true
+# 全域快捷鍵：按一下展開並固定面板，再按一下收合。例如 "Ctrl+Alt+O"、"Win+Shift+Space"、"Alt+`"；"" 不用快捷鍵。
+hotkey = "Ctrl+Alt+O"
 
 [capsule]
 # 收合時膠囊的樣子。也可以在設定視窗（系統匣「設定…」）的「瀏海」頁調整。
@@ -35,6 +37,15 @@ label = "Ovelo"     # 膠囊中間的文字；空字串 "" 就只留點點
 dots = true         # 有多個模式時，左邊顯示模式點點（可以點來切換）
 width = 188         # 收合時的寬度（160–300）
 top = 8             # 離螢幕上緣的距離（0–24）
+monitor = 0         # 顯示在哪個螢幕：0 = 主螢幕，1、2… = 由左到右第幾個螢幕
+now_playing = false # 收合時顯示正在播放的歌名（需要音樂模組；沒在播放時顯示上面的文字）
+
+[dashboard]
+# 副螢幕儀表板：把一個模式的模組放大鋪滿另一個螢幕（例如 Corsair Xeneon Edge 這類長條觸控螢幕），一直顯示、可以用手點。
+# 開著時那些模組會一直「看得到」，所以會照常更新（例如音樂進度條），比只用膠囊多用一些 CPU 與記憶體。
+enabled = false
+monitor = 2         # 放在哪個螢幕：1、2… = 由左到右第幾個螢幕（和 [capsule] monitor 同樣的編號）；螢幕不在時不顯示
+mode = ""           # 顯示哪個模式（[page.<名稱>] 的名稱）；"" = 第一個模式
 
 [appearance]
 # 顏色格式："#RRGGBB" 或 "#RGB"，一定要加雙引號。
@@ -62,6 +73,12 @@ enabled = ["clock", "media"]
 # color = "#60A5FA"
 # modules = ["media", "bluetooth"]
 
+# 外掛區塊（選用）：任何程式每印一行 JSON 就更新一個區塊，把 "widget-<名稱>" 放進模式就會出現。說明見 docs/plugins.md。
+# [module.widget-sysinfo]
+# title = "系統"
+# icon = "\uE7F4"
+# command = "pythonw D:\Ovelo\scripts\plugins\sysinfo.py"
+
 [module.clock]
 hour12 = false      # true：12 小時制（下午 3:05）；false：24 小時制（15:05）
 show_date = true    # 是否顯示日期與星期
@@ -88,7 +105,24 @@ show_titles = true  # 圖示下方顯示視窗標題；false 只顯示圖示。�
 rows = 4            # 面板最多顯示幾則（1–6），更多的要清掉前面的才看得到
 announce = true     # 外部程式用 send 送給 notifications 的通知，同時用即時活動顯示
 line = true         # LINE 電腦版跳出新訊息時，用即時活動提示「LINE 有新訊息」並放進清單（LINE 不提供內容，看不到誰傳了什麼）
-# 注意：Windows 不讓未打包的程式即時收到其他 App 的新通知，所以只在展開面板時讀取，不會有即時活動提示。
+# 注意：Windows 不讓未打包的程式即時收到其他 App 的新通知，所以只在展開面板時讀取（面板開著或放在副螢幕儀表板上時每 30 秒重讀一次），不會有即時活動提示。
+
+[module.memo]
+rows = 4            # 面板一次顯示幾項（2–8），更多的用滾輪捲動
+# 內容存在同一個資料夾的 memo.txt，一行一項（- [ ] 未完成、- [x] 完成），可以直接用記事本改。
+# 新增一項：ovelo-cli memo "買牛奶"
+
+[module.outlook]
+rows = 3            # 顯示今天接下來的幾個會議（1–5）
+# 只支援傳統版 Outlook，而且要開著（不會替你啟動 Outlook）；新版 Outlook 沒有可以讀取的介面。
+
+[module.timer]
+announce = true     # 時間到時用停留型即時活動提醒（展開面板看過才收起）
+# 計時中收合膠囊右側顯示結束的時刻（例如 ⏱15:30）；和隱私指示燈共用同一個位置，麥克風／鏡頭使用中的紅色圖示優先。
+
+[module.privacy]
+badge = true        # 有程式在用麥克風或鏡頭時，收合膠囊右側亮紅色的麥克風／鏡頭圖示（只要放在任何一個模式裡就會運作）
+announce = true     # 開始使用的那一刻用即時活動顯示是哪個程式
 
 [module.bluetooth]
 low_battery = 20    # 電量（%）跌到這個值以下時用即時活動提示；連線、中斷也會提示
@@ -106,7 +140,10 @@ pub struct Config {
     pub hover_delay_ms: u32,
     pub leave_delay_ms: u32,
     pub hide_in_fullscreen: bool,
+    /// 全域快捷鍵的文字（見 hotkey.rs），空字串＝不用。
+    pub hotkey: String,
     pub capsule: Capsule,
+    pub dashboard: Dashboard,
     pub theme: Theme,
     /// 所有要建立的模組（有頁面時是各頁模組的聯集，依第一次出現的順序）。
     pub enabled: Vec<String>,
@@ -127,17 +164,41 @@ pub struct Capsule {
     pub width: u32,
     /// 離螢幕上緣的距離（DIP）。
     pub top: u32,
+    /// 顯示在哪個螢幕：0 = 主螢幕，1、2… = 由左到右第幾個（見 monitors.rs）。
+    pub monitor: u32,
+    /// 收合時顯示模組提供的一行文字（音樂模組的歌名），取代 `label`。
+    pub now_playing: bool,
 }
 
 impl Default for Capsule {
     fn default() -> Self {
-        Capsule { label: "Ovelo".to_owned(), dots: true, width: 188, top: 8 }
+        Capsule { label: "Ovelo".to_owned(), dots: true, width: 188, top: 8, monitor: 0, now_playing: false }
     }
 }
+
+/// `[dashboard]`：副螢幕儀表板（見 dashboard.rs）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dashboard {
+    pub enabled: bool,
+    /// 第幾個螢幕（1、2…，同 `Capsule::monitor` 的編號；不接受 0，儀表板不放主螢幕的預設位置）。
+    pub monitor: u32,
+    /// 顯示哪個模式（`[page.<name>]`）；空字串＝第一個。
+    pub mode: String,
+}
+
+impl Default for Dashboard {
+    fn default() -> Self {
+        Dashboard { enabled: false, monitor: 2, mode: String::new() }
+    }
+}
+
+pub const DASHBOARD_MONITOR: (u32, u32) = (1, 9);
 
 /// 收合寬度與上緣距離的範圍。寬度上限比即時活動的寬度（340）小，活動時膠囊才會變寬。
 pub const CAPSULE_WIDTH: (u32, u32) = (160, 300);
 pub const CAPSULE_TOP: (u32, u32) = (0, 24);
+/// 最多選到第幾個螢幕。
+pub const CAPSULE_MONITOR: (u32, u32) = (0, 9);
 
 /// 一個頁面：膠囊上的一個點點。
 #[derive(Clone, Debug, PartialEq)]
@@ -163,7 +224,9 @@ impl Default for Config {
             hover_delay_ms: 120,
             leave_delay_ms: 220,
             hide_in_fullscreen: true,
+            hotkey: "Ctrl+Alt+O".to_owned(),
             capsule: Capsule::default(),
+            dashboard: Dashboard::default(),
             theme: Theme::default(),
             enabled: vec!["clock".to_owned(), "media".to_owned()],
             pages: vec![Page { name: None, label: None, color: None, modules: vec!["clock".to_owned(), "media".to_owned()] }],
@@ -173,6 +236,16 @@ impl Default for Config {
 }
 
 impl Config {
+    /// 儀表板要顯示的模組；沒開儀表板時為 None。
+    pub fn dashboard_modules(&self) -> Option<&[String]> {
+        if !self.dashboard.enabled {
+            return None;
+        }
+        let d = &self.dashboard.mode;
+        let page = self.pages.iter().find(|p| !d.is_empty() && p.name.as_deref() == Some(d.as_str())).or(self.pages.first())?;
+        Some(&page.modules)
+    }
+
     pub fn module_table(&self, id: &str) -> Table {
         self.modules.table(id).cloned().unwrap_or_else(|| Table::new(&format!("module.{id}")))
     }
@@ -230,6 +303,14 @@ pub(crate) fn from_table(root: &Table) -> (Config, Vec<String>) {
         Ok(None) => {}
         Err(e) => errors.push(e),
     }
+    match general.str("hotkey") {
+        Ok(Some(v)) => match crate::hotkey::parse(v) {
+            Ok(_) => cfg.hotkey = v.trim().to_owned(),
+            Err(e) => errors.push(format!("[general] hotkey：{e}")),
+        },
+        Ok(None) => {}
+        Err(e) => errors.push(e),
+    }
 
     let capsule = root.table("capsule").unwrap_or(&empty);
     match capsule.str("label") {
@@ -242,15 +323,46 @@ pub(crate) fn from_table(root: &Table) -> (Config, Vec<String>) {
         Ok(None) => {}
         Err(e) => errors.push(e),
     }
-    for (key, slot, (lo, hi)) in
-        [("width", &mut cfg.capsule.width, CAPSULE_WIDTH), ("top", &mut cfg.capsule.top, CAPSULE_TOP)]
-    {
+    match capsule.bool("now_playing") {
+        Ok(Some(v)) => cfg.capsule.now_playing = v,
+        Ok(None) => {}
+        Err(e) => errors.push(e),
+    }
+    let ranged = [
+        ("width", &mut cfg.capsule.width, CAPSULE_WIDTH),
+        ("top", &mut cfg.capsule.top, CAPSULE_TOP),
+        ("monitor", &mut cfg.capsule.monitor, CAPSULE_MONITOR),
+    ];
+    for (key, slot, (lo, hi)) in ranged {
         match capsule.int(key) {
             Ok(None) => {}
             Ok(Some(v)) if (i64::from(lo)..=i64::from(hi)).contains(&v) => *slot = v as u32,
             Ok(Some(v)) => errors.push(format!("[capsule] {key} = {v} 超出範圍，請填 {lo} 到 {hi}")),
             Err(e) => errors.push(e),
         }
+    }
+
+    let dashboard = root.table("dashboard").unwrap_or(&empty);
+    match dashboard.bool("enabled") {
+        Ok(Some(v)) => cfg.dashboard.enabled = v,
+        Ok(None) => {}
+        Err(e) => errors.push(e),
+    }
+    match dashboard.int("monitor") {
+        Ok(None) => {}
+        Ok(Some(v)) if (i64::from(DASHBOARD_MONITOR.0)..=i64::from(DASHBOARD_MONITOR.1)).contains(&v) => {
+            cfg.dashboard.monitor = v as u32;
+        }
+        Ok(Some(v)) => errors.push(format!(
+            "[dashboard] monitor = {v} 超出範圍，請填 {} 到 {}",
+            DASHBOARD_MONITOR.0, DASHBOARD_MONITOR.1
+        )),
+        Err(e) => errors.push(e),
+    }
+    match dashboard.str("mode") {
+        Ok(Some(v)) => cfg.dashboard.mode = v.trim().to_owned(),
+        Ok(None) => {}
+        Err(e) => errors.push(e),
     }
 
     let appearance = root.table("appearance").unwrap_or(&empty);
@@ -335,6 +447,9 @@ pub(crate) fn from_table(root: &Table) -> (Config, Vec<String>) {
             cfg.enabled = union;
             cfg.pages = list;
         }
+    }
+    if !cfg.dashboard.mode.is_empty() && !cfg.pages.iter().any(|p| p.name.as_deref() == Some(&cfg.dashboard.mode)) {
+        errors.push(format!("[dashboard] mode = \"{}\" 找不到這個模式，改用第一個模式", cfg.dashboard.mode));
     }
     if let Some(m) = root.table("module") {
         cfg.modules = m.clone();
@@ -460,6 +575,22 @@ mod tests {
         assert_eq!(errors.len(), 3, "{errors:?}");
         assert_eq!(cfg.hover_delay_ms, 120);
         assert_eq!(cfg.theme.accent, Theme::default().accent);
+    }
+
+    #[test]
+    fn dashboard_picks_named_mode_or_first() {
+        let src = "[dashboard]\nenabled = true\nmonitor = 3\nmode = \"fun\"\n\
+                   [page.work]\nmodules = [\"clock\"]\n[page.fun]\nmodules = [\"media\"]\n";
+        let (cfg, errors) = from_table(&parse(src).unwrap());
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(cfg.dashboard.monitor, 3);
+        assert_eq!(cfg.dashboard_modules(), Some(&["media".to_owned()][..]));
+        let (cfg, errors) = from_table(&parse(&src.replace("\"fun\"", "\"nope\"")).unwrap());
+        assert_eq!(errors.len(), 1);
+        assert_eq!(cfg.dashboard_modules(), Some(&["clock".to_owned()][..]));
+        let (cfg, errors) = from_table(&parse("[dashboard]\nmonitor = 0\n").unwrap());
+        assert_eq!(errors.len(), 1, "0 是主螢幕的預設位置，儀表板不接受");
+        assert_eq!(cfg.dashboard_modules(), None);
     }
 
     #[test]

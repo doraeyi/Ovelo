@@ -17,7 +17,7 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR, w};
 
-use crate::config::{self, CAPSULE_TOP, CAPSULE_WIDTH, Config, MAX_MODULES, MAX_PAGES};
+use crate::config::{self, CAPSULE_MONITOR, CAPSULE_TOP, CAPSULE_WIDTH, Config, DASHBOARD_MONITOR, MAX_MODULES, MAX_PAGES};
 use crate::edit;
 use crate::modules;
 
@@ -27,6 +27,9 @@ const NAV_TOP: f32 = 76.0;
 const NAV_H: f32 = 40.0;
 /// 模式頁：右邊模組清單的寬度、卡片與小膠囊的大小。
 const POOL_W: f32 = 280.0;
+/// 右邊模組清單每一格的高度與間距。
+const POOL_H: f32 = 40.0;
+const POOL_GAP: f32 = 8.0;
 const CARD_H: f32 = 84.0;
 const CARD_GAP: f32 = 10.0;
 /// 小膠囊最寬多少；卡片太窄時依上限平均分配，4 個一定放得下。
@@ -43,16 +46,80 @@ const PALETTE: [u32; 8] = [0x34D399, 0x60A5FA, 0xF472B6, 0xFBBF24, 0xA78BFA, 0xF
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
     Modes,
+    Preview,
+    Options,
     Capsule,
     About,
 }
 
-const PAGES: [(Page, &str, &str); 3] = [
-    // Segoe Fluent Icons：BulletedList、TVMonitor、Info
+const PAGES: [(Page, &str, &str); 5] = [
+    // Segoe Fluent Icons：BulletedList、View、Equalizer、TVMonitor、Info
     (Page::Modes, "模式", "\u{E8FD}"),
+    (Page::Preview, "預覽", "\u{E890}"),
+    (Page::Options, "模組選項", "\u{E9E9}"),
     (Page::Capsule, "瀏海", "\u{E7F4}"),
     (Page::About, "關於", "\u{E946}"),
 ];
+
+/// 全域快捷鍵的選項：（設定檔的值, 顯示文字）。設定檔填了別的組合時照樣顯示，切換時從第一個開始。
+const HOTKEYS: [(&str, &str); 5] = [
+    ("Ctrl+Alt+O", "Ctrl+Alt+O"),
+    ("Ctrl+Alt+Space", "Ctrl+Alt+Space"),
+    ("Win+Alt+O", "Win+Alt+O"),
+    ("Alt+`", "Alt+`"),
+    ("", "不使用"),
+];
+
+/// 一個模組選項的種類與預設值（要和 config.rs 的預設設定檔、模組自己的預設一致）。
+#[derive(Clone, Copy)]
+enum Opt {
+    Bool(bool),
+    /// 預設、最小、最大、每次加減。
+    Int(u32, u32, u32, u32),
+}
+
+/// 「模組選項」頁：各模組可以調的選項（key, 顯示名稱, 種類）。完整說明取自預設設定檔的註解，顯示在提示裡。
+/// 一個模組的選項：（模組 id, [（key, 顯示名稱, 種類）]）。
+type ModuleOptions = (&'static str, &'static [(&'static str, &'static str, Opt)]);
+
+const MODULE_OPTIONS: &[ModuleOptions] = &[
+    ("clock", &[("hour12", "12 小時制", Opt::Bool(false)), ("show_date", "顯示日期與星期", Opt::Bool(true))]),
+    ("media", &[("announce", "換歌時顯示即時活動", Opt::Bool(true)), ("show_volume", "顯示音量條", Opt::Bool(true))]),
+    (
+        "notifications",
+        &[
+            ("rows", "最多顯示幾則", Opt::Int(4, 1, 6, 1)),
+            ("announce", "外部程式的通知顯示即時活動", Opt::Bool(true)),
+            ("line", "LINE 新訊息提示", Opt::Bool(true)),
+        ],
+    ),
+    ("memo", &[("rows", "一次顯示幾項", Opt::Int(4, 2, 8, 1))]),
+    ("outlook", &[("rows", "顯示幾個會議", Opt::Int(3, 1, 5, 1))]),
+    (
+        "bluetooth",
+        &[
+            ("notify", "連線／中斷／低電量提示", Opt::Bool(true)),
+            ("low_battery", "低電量提醒（%）", Opt::Int(20, 0, 100, 5)),
+            ("card", "AirPods 用卡片顯示電量", Opt::Bool(true)),
+            ("airpods", "AirPods 左右耳與充電盒電量", Opt::Bool(true)),
+            ("auto_connect", "打開充電盒就自動連線", Opt::Bool(true)),
+            ("ear_detection", "入耳偵測（拿下自動暫停）", Opt::Bool(false)),
+            ("low_latency", "低延遲（較耗電）", Opt::Bool(false)),
+        ],
+    ),
+    (
+        "claude",
+        &[("alerts", "用量快滿時提醒", Opt::Bool(true)), ("probe", "主動查詢用量（會花少量額度）", Opt::Bool(false))],
+    ),
+    ("apps", &[("show_titles", "顯示視窗標題", Opt::Bool(true))]),
+    ("ime", &[("badge", "顯示「中」「英」標記", Opt::Bool(true))]),
+    ("timer", &[("announce", "時間到時提醒", Opt::Bool(true))]),
+    ("privacy", &[("badge", "膠囊亮麥克風／鏡頭圖示", Opt::Bool(true)), ("announce", "開始使用時顯示是哪個程式", Opt::Bool(true))]),
+];
+
+/// 預覽頁上方的模式分頁。
+const TAB_W: f32 = 140.0;
+const TAB_H: f32 = 34.0;
 
 /// 瀏海頁：主題（背景、卡片、文字、次要文字、邊框）；強調色另外選。
 const THEMES: [(&str, [u32; 5]); 4] = [
@@ -84,14 +151,19 @@ enum Control {
     /// 文字輸入框（由主程式擺 Windows 的輸入框）。
     Text,
     /// 只顯示文字說明。
-    Note(&'static str),
     Themes,
     Accent,
+    /// 「‹」「›」在幾個選項之間切換：區段、key、目前是第幾個（None = 設定檔填了清單外的值）、選項（值, 顯示文字）。
+    Choice { section: &'static str, key: &'static str, index: Option<usize>, options: &'static [(&'static str, &'static str)] },
+    /// 「‹」「›」選儀表板要顯示的模式（選項是目前的模式，所以不能用 Choice 的固定清單）。
+    DashMode { index: usize },
 }
 
 /// 瀏海頁的版面：每張卡片的範圍、標題，以及每一列的（說明, 控制項, 控制項範圍）。
 /// 一列：說明文字、控制項、控制項的範圍。
 type Row = (&'static str, Control, Rect);
+/// 排版前的一張卡片：標題與各列（說明, 控制項）。
+type Card = (&'static str, Vec<(&'static str, Control)>);
 
 struct CapsuleLayout {
     /// 每張卡片：範圍、標題、各列。
@@ -142,16 +214,23 @@ pub struct View {
     page: Page,
     selected: usize,
     drag: Option<Drag>,
+    /// 接了幾個螢幕（「顯示在哪個螢幕」的上限）。
+    monitors: u32,
+    /// 「模組選項」頁往下捲了多少（DIP）。
+    scroll: f32,
+    /// 開機自動啟動（讀自登錄檔與啟動資料夾，不在設定檔裡）。
+    autostart: bool,
 }
 
 impl View {
     pub fn load() -> Self {
-        let mut v = View { cfg: Config::default(), errors: Vec::new(), page: Page::Modes, selected: 0, drag: None };
+        let mut v = View { cfg: Config::default(), errors: Vec::new(), page: Page::Modes, selected: 0, drag: None, monitors: 1, scroll: 0.0, autostart: crate::autostart::enabled() };
         v.reload();
         v
     }
 
     fn reload(&mut self) {
+        self.monitors = crate::monitors::list().len().max(1) as u32;
         match config::load(&config::path()) {
             Ok((cfg, errors)) => {
                 self.cfg = cfg;
@@ -168,6 +247,15 @@ impl View {
 
     fn area(size: Size) -> Rect {
         Rect::new(SIDEBAR + PAD, 28.0, size.w - SIDEBAR - 2.0 * PAD, size.h - 56.0)
+    }
+
+    /// 右邊「支援的模組」清單：內建模組，再加上設定檔裡有寫 `[module.widget-*]` 的外掛區塊。
+    fn pool_ids(&self) -> Vec<&'static str> {
+        let mut ids: Vec<&'static str> = modules::INFO.iter().map(|(id, _, _)| *id).collect();
+        let mut widgets: Vec<&str> = self.cfg.modules.keys().filter(|k| ovelo_widget::logic::valid_name(k)).collect();
+        widgets.sort_unstable();
+        ids.extend(widgets.into_iter().map(modules::intern));
+        ids
     }
 
     fn label(&self, i: usize) -> String {
@@ -207,7 +295,11 @@ impl View {
         let swatches = std::array::from_fn(|k| Rect::new(area.x + k as f32 * (SWATCH + 10.0), editor_top + 66.0, SWATCH, SWATCH));
         let delete = (self.cfg.pages.len() > 1).then(|| Rect::new(area.x + 232.0, editor_top + 22.0, 120.0, 32.0));
         let px = area.x + area.w - POOL_W;
-        let pool = (0..modules::INFO.len()).map(|k| Rect::new(px, area.y + 98.0 + k as f32 * 62.0, POOL_W, 54.0)).collect();
+        // 兩欄、只放名稱（說明在提示裡）：模組加上外掛區塊也放得下
+        let pw = (POOL_W - POOL_GAP) / 2.0;
+        let pool = (0..self.pool_ids().len())
+            .map(|k| Rect::new(px + (k % 2) as f32 * (pw + POOL_GAP), area.y + 98.0 + (k / 2) as f32 * (POOL_H + POOL_GAP), pw, POOL_H))
+            .collect();
         ModesLayout { cards, chips, add, pool, name, swatches, delete, editor_top }
     }
 
@@ -223,6 +315,10 @@ impl View {
             Page::Capsule => {
                 let l = self.capsule_layout(area);
                 let r = l.sections.iter().flat_map(|(_, _, rows)| rows).find(|(_, c, _)| matches!(c, Control::Text))?.2;
+                // 捲到標題底下就藏起來（輸入框是子視窗，不受 Direct2D 的裁切影響）
+                if r.y < area.y + 60.0 {
+                    return None;
+                }
                 Some((r, self.cfg.capsule.label.clone(), EditKey::CapsuleLabel))
             }
             _ => None,
@@ -253,6 +349,8 @@ impl View {
         let area = Self::area(c.size());
         match self.page {
             Page::Modes => self.draw_modes(c, area),
+            Page::Preview => self.draw_preview_frame(c, area),
+            Page::Options => self.draw_options(c, area),
             Page::Capsule => self.draw_capsule(c, area),
             Page::About => self.draw_about(c, area),
         }
@@ -336,14 +434,16 @@ impl View {
         // 右邊：支援的模組
         let px = area.x + area.w - POOL_W;
         c.text("支援的模組", Rect::new(px, area.y + 68.0, POOL_W, 22.0), TextStyle::Label, Color::Text, Align::Leading);
-        for (k, &(id, name, desc)) in modules::INFO.iter().enumerate() {
+        for (k, id) in self.pool_ids().into_iter().enumerate() {
             let card = l.pool[k];
             c.fill(card, Color::Surface, 10.0);
-            c.text(name, Rect::new(card.x + 16.0, card.y + 8.0, card.w - 90.0, 20.0), TextStyle::Label, Color::Text, Align::Leading);
-            c.text(desc, Rect::new(card.x + 16.0, card.y + 29.0, card.w - 32.0, 18.0), TextStyle::Small, Color::TextDim, Align::Leading);
-            if self.cfg.enabled.iter().any(|e| e == id) {
-                c.text("使用中", Rect::new(card.x + card.w - 76.0, card.y + 8.0, 60.0, 20.0), TextStyle::Small, Color::Accent, Align::Trailing);
+            let used = self.cfg.enabled.iter().any(|e| e == id);
+            // 使用中：左邊一個強調色小點
+            if used {
+                c.fill(Rect::new(card.x + 10.0, card.y + card.h / 2.0 - 3.0, 6.0, 6.0), Color::Accent, 3.0);
             }
+            let color = if id.starts_with("widget-") { Color::TextDim } else { Color::Text };
+            c.text(display_name(id), Rect::new(card.x + 22.0, card.y, card.w - 30.0, card.h), TextStyle::Label, color, Align::Leading);
         }
 
         // 拖曳中的東西跟著游標
@@ -365,13 +465,16 @@ impl View {
 
     fn capsule_layout(&self, area: Rect) -> CapsuleLayout {
         let cfg = &self.cfg;
-        let col_w = (area.w - 24.0) / 2.0;
         let left = [
             (
                 "收合時顯示什麼",
                 vec![
-                    ("中間的文字（留空就只有點點）", Control::Text),
+                    ("中間的文字", Control::Text),
                     ("模式點點", Control::Toggle { section: "capsule", key: "dots", value: cfg.capsule.dots }),
+                    (
+                        "顯示正在播放的歌名（需要音樂模組）",
+                        Control::Toggle { section: "capsule", key: "now_playing", value: cfg.capsule.now_playing },
+                    ),
                 ],
             ),
             (
@@ -385,7 +488,40 @@ impl View {
                         "離螢幕上緣",
                         Control::Step { section: "capsule", key: "top", value: cfg.capsule.top, step: 2, lo: CAPSULE_TOP.0, hi: CAPSULE_TOP.1 },
                     ),
-                    ("位置", Control::Note("主螢幕上緣置中")),
+                    (
+                        "顯示在哪個螢幕",
+                        Control::Step {
+                            section: "capsule",
+                            key: "monitor",
+                            value: cfg.capsule.monitor.min(self.monitors),
+                            step: 1,
+                            lo: 0,
+                            hi: self.monitors.min(CAPSULE_MONITOR.1),
+                        },
+                    ),
+                ],
+            ),
+            (
+                "副螢幕儀表板",
+                vec![
+                    ("把一個模式放大鋪滿另一個螢幕", Control::Toggle { section: "dashboard", key: "enabled", value: cfg.dashboard.enabled }),
+                    (
+                        "放在哪個螢幕",
+                        Control::Step {
+                            section: "dashboard",
+                            key: "monitor",
+                            value: cfg.dashboard.monitor.clamp(DASHBOARD_MONITOR.0, self.monitors.max(1)),
+                            step: 1,
+                            lo: DASHBOARD_MONITOR.0,
+                            hi: self.monitors.clamp(DASHBOARD_MONITOR.0, DASHBOARD_MONITOR.1),
+                        },
+                    ),
+                    (
+                        "顯示哪個模式",
+                        Control::DashMode {
+                            index: cfg.pages.iter().position(|p| p.name.as_deref() == Some(cfg.dashboard.mode.as_str())).unwrap_or(0),
+                        },
+                    ),
                 ],
             ),
         ];
@@ -402,13 +538,28 @@ impl View {
                         Control::Step { section: "general", key: "leave_delay_ms", value: cfg.leave_delay_ms, step: 20, lo: 0, hi: 2000 },
                     ),
                     ("有程式全螢幕時隱藏", Control::Toggle { section: "general", key: "hide_in_fullscreen", value: cfg.hide_in_fullscreen }),
+                    (
+                        "全域快捷鍵",
+                        Control::Choice {
+                            section: "general",
+                            key: "hotkey",
+                            index: HOTKEYS.iter().position(|(v, _)| v.eq_ignore_ascii_case(&cfg.hotkey)),
+                            options: &HOTKEYS,
+                        },
+                    ),
                 ],
             ),
             ("顏色與主題", vec![("主題", Control::Themes), ("強調色", Control::Accent)]),
         ];
+        Self::place_cards(area, area.y + 68.0 - self.scroll, [&left[..], &right[..]])
+    }
+
+    /// 把卡片排成兩欄：`columns[0]` 在左、`[1]` 在右，從 `top` 開始往下排。
+    fn place_cards(area: Rect, top: f32, columns: [&[Card]; 2]) -> CapsuleLayout {
+        let col_w = (area.w - 24.0) / 2.0;
         let mut sections = Vec::new();
-        for (col, list) in [(0.0, &left[..]), (col_w + 24.0, &right[..])] {
-            let mut y = area.y + 68.0;
+        for (col, list) in [(0.0, columns[0]), (col_w + 24.0, columns[1])] {
+            let mut y = top;
             for (title, rows) in list {
                 let mut out = Vec::new();
                 let mut ry = y + SEC_TITLE;
@@ -418,9 +569,9 @@ impl View {
                     let x = area.x + col;
                     let r = match control {
                         Control::Step { .. } => Rect::new(x + col_w - 20.0 - 132.0, ry + 8.0, 132.0, 28.0),
+                        Control::Choice { .. } | Control::DashMode { .. } => Rect::new(x + col_w - 20.0 - 172.0, ry + 8.0, 172.0, 28.0),
                         Control::Toggle { .. } => Rect::new(x + col_w - 20.0 - 40.0, ry + 12.0, 40.0, 20.0),
                         Control::Text => Rect::new(x + col_w - 20.0 - 170.0, ry + 6.0, 170.0, 32.0),
-                        Control::Note(_) => Rect::new(x + col_w - 20.0 - 170.0, ry, 170.0, ROW),
                         Control::Themes => Rect::new(x + 20.0, ry + 30.0, col_w - 40.0, h - 30.0),
                         Control::Accent => Rect::new(x + col_w - 20.0 - 8.0 * 26.0, ry + 12.0, 8.0 * 26.0, 20.0),
                     };
@@ -442,18 +593,26 @@ impl View {
     }
 
     fn draw_capsule(&self, c: &mut Canvas, area: Rect) {
-        Self::header(c, area, "瀏海", "膠囊收合與展開時的樣子。每改一項就存檔，Ovelo 會自動套用。");
+        Self::header(c, area, "瀏海", "膠囊收合與展開時的樣子、副螢幕儀表板。每改一項就存檔，Ovelo 會自動套用；用滾輪捲動。");
         let l = self.capsule_layout(area);
+        let clip = D2D_RECT_F { left: area.x - 4.0, top: area.y + 60.0, right: area.x + area.w + 4.0, bottom: area.y + area.h };
+        unsafe {
+            c.d2d().PushAxisAlignedClip(&clip, windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+        self.draw_cards(c, &l);
+        unsafe { c.d2d().PopAxisAlignedClip() };
+    }
+
+    fn draw_cards(&self, c: &mut Canvas, l: &CapsuleLayout) {
         let t = self.cfg.theme;
         for (card, title, rows) in &l.sections {
             c.fill(*card, Color::Surface, 12.0);
             c.text(title, Rect::new(card.x + 20.0, card.y + 14.0, card.w - 40.0, 22.0), TextStyle::Label, Color::Text, Align::Leading);
             for (label, control, r) in rows {
                 let row_y = match control {
-                    Control::Step { .. } => r.y - 8.0,
+                    Control::Step { .. } | Control::Choice { .. } | Control::DashMode { .. } => r.y - 8.0,
                     Control::Toggle { .. } | Control::Accent => r.y - 12.0,
                     Control::Text => r.y - 6.0,
-                    Control::Note(_) => r.y,
                     Control::Themes => r.y - 30.0,
                 };
                 let label_h = if matches!(control, Control::Themes) { 30.0 } else { ROW };
@@ -466,8 +625,12 @@ impl View {
                         c.fill(plus, Color::Background, 6.0);
                         c.text("−", minus, TextStyle::Body, Color::Text, Align::Center);
                         c.text("＋", plus, TextStyle::Body, Color::Text, Align::Center);
-                        let unit = if key.ends_with("_ms") { " ms" } else { "" };
-                        let text = format!("{value}{unit}");
+                        let text = match key {
+                            "monitor" if value == 0 => "主螢幕".to_owned(),
+                            "monitor" => format!("螢幕 {value}"),
+                            k if k.ends_with("_ms") => format!("{value} ms"),
+                            _ => value.to_string(),
+                        };
                         c.text(&text, Rect::new(r.x + 28.0, r.y, r.w - 56.0, r.h), TextStyle::Body, Color::Text, Align::Center);
                     }
                     Control::Toggle { value, .. } => {
@@ -477,7 +640,27 @@ impl View {
                         c.fill(Rect::new(kx, r.y + 3.0, knob, knob), if value { Color::Background } else { Color::TextDim }, knob / 2.0);
                     }
                     Control::Text => c.fill(*r, Color::Background, 6.0),
-                    Control::Note(text) => c.text(text, *r, TextStyle::Small, Color::TextDim, Align::Trailing),
+                    Control::Choice { index, options, key, .. } => {
+                        let prev = Rect::new(r.x, r.y, 28.0, 28.0);
+                        let next = Rect::new(r.x + r.w - 28.0, r.y, 28.0, 28.0);
+                        c.fill(prev, Color::Background, 6.0);
+                        c.fill(next, Color::Background, 6.0);
+                        c.text("‹", prev, TextStyle::Body, Color::Text, Align::Center);
+                        c.text("›", next, TextStyle::Body, Color::Text, Align::Center);
+                        let custom = if key == "hotkey" { self.cfg.hotkey.as_str() } else { "" };
+                        let text = index.map_or(custom, |i| options[i].1);
+                        c.text(text, Rect::new(r.x + 28.0, r.y, r.w - 56.0, r.h), TextStyle::Body, Color::Text, Align::Center);
+                    }
+                    Control::DashMode { index } => {
+                        let prev = Rect::new(r.x, r.y, 28.0, 28.0);
+                        let next = Rect::new(r.x + r.w - 28.0, r.y, 28.0, 28.0);
+                        c.fill(prev, Color::Background, 6.0);
+                        c.fill(next, Color::Background, 6.0);
+                        c.text("‹", prev, TextStyle::Body, Color::Text, Align::Center);
+                        c.text("›", next, TextStyle::Body, Color::Text, Align::Center);
+                        let name = if index < self.cfg.pages.len() { self.label(index) } else { String::new() };
+                        c.text(&name, Rect::new(r.x + 28.0, r.y, r.w - 56.0, r.h), TextStyle::Body, Color::Text, Align::Center);
+                    }
                     Control::Themes => {
                         for (k, b) in Self::theme_rects(*r).iter().enumerate() {
                             let (name, colors) = THEMES[k];
@@ -506,6 +689,10 @@ impl View {
 
     fn click_capsule(&mut self, x: f32, y: f32, area: Rect) -> bool {
         let l = self.capsule_layout(area);
+        self.click_cards(x, y, &l)
+    }
+
+    fn click_cards(&mut self, x: f32, y: f32, l: &CapsuleLayout) -> bool {
         let hit = l.sections.iter().flat_map(|(_, _, rows)| rows).find(|(_, _, r)| r.contains(x, y)).map(|(_, c, r)| (*c, *r));
         let Some((control, r)) = hit else { return false };
         match control {
@@ -530,9 +717,117 @@ impl View {
                 let Some(color) = PALETTE.get(k) else { return false };
                 self.set_values(&[("appearance", "accent", edit::quote(&format!("#{color:06X}")))]);
             }
-            Control::Text | Control::Note(_) => return false,
+            Control::Text => return false,
+            Control::DashMode { index } => {
+                let n = self.cfg.pages.len();
+                if n < 2 {
+                    return false;
+                }
+                let next = if x < r.x + r.w / 2.0 { (index + n - 1) % n } else { (index + 1) % n };
+                let name = self.cfg.pages[next].name.clone().unwrap_or_default();
+                self.set_values(&[("dashboard", "mode", edit::quote(&name))]);
+            }
+            Control::Choice { section, key, index, options } => {
+                let n = options.len();
+                let next = match index {
+                    None => 0,
+                    Some(i) if x < r.x + r.w / 2.0 => (i + n - 1) % n,
+                    Some(i) => (i + 1) % n,
+                };
+                self.set_values(&[(section, key, edit::quote(options[next].0))]);
+            }
         }
         true
+    }
+
+    // ── 模組選項頁 ────────────────────────────────────────
+
+    /// 「模組選項」頁的卡片：每個有選項的模組一張，輪流放進比較短的那一欄。`scroll` 往上移。
+    fn options_layout(&self, area: Rect) -> CapsuleLayout {
+        let mut cols: [Vec<Card>; 2] = [Vec::new(), Vec::new()];
+        let mut heights = [0.0f32; 2];
+        for (id, opts) in MODULE_OPTIONS {
+            let Some((_, name, _)) = modules::INFO.iter().find(|(i, _, _)| i == id) else { continue };
+            let table = self.cfg.module_table(id);
+            let section = SECTIONS.iter().find(|s| s[7..] == **id).copied().unwrap_or("module");
+            let rows: Vec<(&'static str, Control)> = opts
+                .iter()
+                .map(|&(key, label, opt)| {
+                    let control = match opt {
+                        Opt::Bool(d) => Control::Toggle { section, key, value: table.bool(key).ok().flatten().unwrap_or(d) },
+                        Opt::Int(d, lo, hi, step) => {
+                            let v = table.int(key).ok().flatten().map_or(d, |v| v.clamp(i64::from(lo), i64::from(hi)) as u32);
+                            Control::Step { section, key, value: v, step, lo, hi }
+                        }
+                    };
+                    (label, control)
+                })
+                .collect();
+            let k = if heights[0] <= heights[1] { 0 } else { 1 };
+            heights[k] += SEC_TITLE + ROW * rows.len() as f32 + 24.0;
+            cols[k].push((name, rows));
+        }
+        Self::place_cards(area, area.y + 68.0 - self.scroll, [&cols[0][..], &cols[1][..]])
+    }
+
+    fn draw_options(&self, c: &mut Canvas, area: Rect) {
+        Self::header(c, area, "模組選項", "各模組的細節設定。每改一項就存檔，Ovelo 會自動套用。滑鼠停在選項上可以看完整說明；用滾輪捲動。");
+        let l = self.options_layout(area);
+        let clip = D2D_RECT_F { left: area.x - 4.0, top: area.y + 60.0, right: area.x + area.w + 4.0, bottom: area.y + area.h };
+        unsafe {
+            c.d2d().PushAxisAlignedClip(&clip, windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+        self.draw_cards(c, &l);
+        unsafe { c.d2d().PopAxisAlignedClip() };
+    }
+
+    /// 滾輪：「模組選項」與「瀏海」頁會捲。回傳是否要重畫。
+    pub fn wheel(&mut self, notches: f32, size: Size) -> bool {
+        if !matches!(self.page, Page::Options | Page::Capsule) {
+            return false;
+        }
+        let area = Self::area(size);
+        let old = self.scroll;
+        self.scroll = 0.0;
+        let l = if self.page == Page::Options { self.options_layout(area) } else { self.capsule_layout(area) };
+        let bottom = l.sections.iter().map(|(r, _, _)| r.y + r.h).fold(0.0, f32::max);
+        let max = (bottom - (area.y + area.h) + 16.0).max(0.0);
+        self.scroll = (old - notches * 60.0).clamp(0.0, max);
+        self.scroll != old
+    }
+
+    fn tab_rects(&self, area: Rect) -> Vec<Rect> {
+        (0..self.cfg.pages.len()).map(|i| Rect::new(area.x + i as f32 * (TAB_W + 8.0), area.y + 64.0, TAB_W, TAB_H)).collect()
+    }
+
+    /// 預覽頁的標題與模式分頁；面板本身由主程式用 `preview.rs` 畫在 [`View::preview_area`]。
+    fn draw_preview_frame(&self, c: &mut Canvas, area: Rect) {
+        Self::header(c, area, "預覽", "展開面板的真實樣子（模組的實際內容）。點上面的模式切換；要改內容請到「模式」頁。");
+        for (i, r) in self.tab_rects(area).into_iter().enumerate() {
+            let selected = i == self.selected;
+            c.fill(r, if selected { Color::Surface } else { Color::Background }, 8.0);
+            if selected {
+                stroke_rgb(c, r, self.cfg.theme.accent, 8.0, 1.0);
+            }
+            fill_rgb(c, Rect::new(r.x + 14.0, r.y + (r.h - 10.0) / 2.0, 10.0, 10.0), self.color(i), 5.0);
+            let label = self.label(i);
+            let color = if selected { Color::Text } else { Color::TextDim };
+            c.text(&label, Rect::new(r.x + 32.0, r.y, r.w - 40.0, r.h), TextStyle::Body, color, Align::Leading);
+        }
+    }
+
+    /// 預覽頁時，要畫哪個模式、畫在哪裡。
+    pub fn preview_area(&self, size: Size) -> Option<(usize, Rect)> {
+        if self.page != Page::Preview || self.cfg.pages.is_empty() {
+            return None;
+        }
+        let area = Self::area(size);
+        let top = area.y + 64.0 + TAB_H + 24.0;
+        Some((self.selected, Rect::new(area.x, top, area.w, area.y + area.h - top - 24.0)))
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.cfg
     }
 
     fn draw_about(&self, c: &mut Canvas, area: Rect) {
@@ -545,6 +840,16 @@ impl View {
         let b = Self::open_button(area);
         c.fill(b, Color::Surface, 8.0);
         c.text("用記事本開啟設定檔", b, TextStyle::Body, Color::Text, Align::Center);
+        let r = Self::autostart_rect(area);
+        c.text("開機時自動啟動 Ovelo", Rect::new(area.x, r.y - 12.0, 240.0, 44.0), TextStyle::Body, Color::Text, Align::Leading);
+        c.fill(r, if self.autostart { Color::Accent } else { Color::Surface }, r.h / 2.0);
+        let knob = r.h - 6.0;
+        let kx = if self.autostart { r.x + r.w - 3.0 - knob } else { r.x + 3.0 };
+        c.fill(Rect::new(kx, r.y + 3.0, knob, knob), if self.autostart { Color::Background } else { Color::TextDim }, knob / 2.0);
+    }
+
+    fn autostart_rect(area: Rect) -> Rect {
+        Rect::new(area.x + 250.0, area.y + 68.0 + 64.0 + 58.0, 40.0, 20.0)
     }
 
     fn open_button(area: Rect) -> Rect {
@@ -552,6 +857,88 @@ impl View {
     }
 
     // ── 滑鼠 ──────────────────────────────────────────────
+
+    /// 滑鼠停在 `(x, y)` 時的按鈕提示（CLAUDE.md 第 7 節：所有按鈕都要有 tooltip）。拖曳中不顯示。
+    pub fn tooltip(&self, x: f32, y: f32, size: Size) -> Option<String> {
+        if self.drag.as_ref().is_some_and(|d| d.moved) {
+            return None;
+        }
+        let area = Self::area(size);
+        match self.page {
+            Page::Modes => {
+                let l = self.modes_layout(area);
+                if let Some(k) = l.pool.iter().position(|r| r.contains(x, y)) {
+                    let id = self.pool_ids()[k];
+                    let used = if self.cfg.enabled.iter().any(|e| e == id) { "（使用中）" } else { "" };
+                    return Some(match modules::INFO.iter().find(|(i, _, _)| *i == id) {
+                        Some((_, name, desc)) => format!("{name}{used}：{desc}\n拖進左邊的模式"),
+                        None => format!("外掛區塊 {id}{used}（設定檔的 [module.{id}]，見 docs/plugins.md）\n拖進左邊的模式"),
+                    });
+                }
+                for (page, row) in l.chips.iter().enumerate() {
+                    if let Some(k) = row.iter().position(|r| r.contains(x, y)) {
+                        let id = &self.cfg.pages[page].modules[k];
+                        let desc = modules::INFO.iter().find(|(i, _, _)| i == id).map_or("", |m| m.2);
+                        return Some(format!("{desc}
+拖動可以排序、換模式；拖出卡片就移除"));
+                    }
+                }
+                if l.add.is_some_and(|r| r.contains(x, y)) {
+                    return Some(format!("新增一個模式（最多 {MAX_PAGES} 個）"));
+                }
+                if l.delete.is_some_and(|r| r.contains(x, y)) {
+                    return Some("刪除選取的模式（裡面的模組不會被刪掉）".into());
+                }
+                if l.swatches.iter().any(|r| r.contains(x, y)) {
+                    return Some("模式點點的顏色".into());
+                }
+                l.cards.iter().any(|r| r.contains(x, y)).then(|| "點一下選取，在下面改名稱與顏色".into())
+            }
+            Page::Capsule => self.card_tip(&self.capsule_layout(area), x, y),
+            Page::Options => {
+                if y < area.y + 60.0 {
+                    return None;
+                }
+                let l = self.options_layout(area);
+                // 停在選項那一列（說明文字或控制項）上：顯示預設設定檔裡的完整說明
+                for (card, _, rows) in &l.sections {
+                    for (_, control, r) in rows {
+                        let (Control::Toggle { section, key, .. } | Control::Step { section, key, .. }) = control else { continue };
+                        let row = Rect::new(card.x, r.y + r.h / 2.0 - ROW / 2.0, card.w, ROW);
+                        if row.contains(x, y) {
+                            return option_comment(section, key);
+                        }
+                    }
+                }
+                None
+            }
+            Page::About => {
+                if Self::autostart_rect(area).contains(x, y) {
+                    return Some(if self.autostart { "點一下取消開機自動啟動" } else { "點一下設定開機自動啟動" }.into());
+                }
+                Self::open_button(area).contains(x, y).then(|| "用記事本開啟 config.toml".into())
+            }
+            Page::Preview => self.tab_rects(area).iter().any(|r| r.contains(x, y)).then(|| "切換要預覽的模式".into()),
+        }
+    }
+
+    fn card_tip(&self, l: &CapsuleLayout, x: f32, y: f32) -> Option<String> {
+        let (_, control, r) = l.sections.iter().flat_map(|(_, _, rows)| rows).find(|(_, _, r)| r.contains(x, y))?;
+        match control {
+            Control::Step { .. } if x < r.x + 28.0 => Some("減少".into()),
+            Control::Step { .. } if x > r.x + r.w - 28.0 => Some("增加".into()),
+            Control::Toggle { value, .. } => Some(if *value { "點一下關閉" } else { "點一下開啟" }.into()),
+            Control::Themes => {
+                let k = Self::theme_rects(*r).iter().position(|b| b.contains(x, y))?;
+                Some(format!("套用「{}」主題", THEMES[k].0))
+            }
+            Control::Accent => PALETTE.get(((x - r.x) / 26.0).floor() as usize).map(|c| format!("強調色 #{c:06X}")),
+            Control::Choice { .. } | Control::DashMode { .. } if x < r.x + 28.0 => Some("上一個".into()),
+            Control::Choice { .. } | Control::DashMode { .. } if x > r.x + r.w - 28.0 => Some("下一個".into()),
+            Control::DashMode { .. } => Some("儀表板顯示這個模式的模組（在「模式」頁編輯）".into()),
+            _ => None,
+        }
+    }
 
     /// 按下：在模組（右邊清單或卡片裡的小膠囊）上就準備拖曳。回傳是否開始追蹤（主程式要 SetCapture）。
     pub fn mouse_down(&mut self, x: f32, y: f32, size: Size) -> bool {
@@ -563,7 +950,7 @@ impl View {
             .pool
             .iter()
             .position(|r| r.contains(x, y))
-            .map(|k| Item::Pool(modules::INFO[k].0))
+            .map(|k| Item::Pool(self.pool_ids()[k]))
             .or_else(|| {
                 l.chips.iter().enumerate().find_map(|(page, row)| {
                     row.iter().position(|r| r.contains(x, y)).map(|index| Item::Chip { page, index })
@@ -606,6 +993,9 @@ impl View {
             if i >= 0.0 && (i as usize) < PAGES.len() {
                 let page = PAGES[i as usize].0;
                 if page != self.page {
+                    if self.page != page {
+                        self.scroll = 0.0;
+                    }
                     self.page = page;
                     return true;
                 }
@@ -615,6 +1005,14 @@ impl View {
         let area = Self::area(size);
         match self.page {
             Page::About => {
+                if Self::autostart_rect(area).contains(x, y) {
+                    match crate::autostart::set(!self.autostart) {
+                        Ok(()) => self.errors.clear(),
+                        Err(e) => self.errors = vec![e],
+                    }
+                    self.autostart = crate::autostart::enabled();
+                    return true;
+                }
                 if Self::open_button(area).contains(x, y) {
                     let path = HSTRING::from(config::path().as_os_str());
                     unsafe {
@@ -624,7 +1022,21 @@ impl View {
                 false
             }
             Page::Capsule => self.click_capsule(x, y, area),
+            Page::Options => {
+                if y < area.y + 60.0 {
+                    return false;
+                }
+                let l = self.options_layout(area);
+                self.click_cards(x, y, &l)
+            }
             Page::Modes => self.click_modes(x, y, area),
+            Page::Preview => match self.tab_rects(area).iter().position(|r| r.contains(x, y)) {
+                Some(i) if i != self.selected => {
+                    self.selected = i;
+                    true
+                }
+                _ => false,
+            },
         }
     }
 
@@ -770,8 +1182,11 @@ impl View {
     }
 }
 
-/// 模組的顯示名稱（設定檔裡打錯、不認得的 id 原樣顯示）。
+/// 模組的顯示名稱（外掛區塊顯示 `widget-` 後面的名稱；設定檔裡打錯、不認得的 id 原樣顯示）。
 fn display_name(id: &str) -> &str {
+    if let Some(name) = id.strip_prefix("widget-") {
+        return name;
+    }
     modules::INFO.iter().find(|(i, _, _)| *i == id).map_or(id, |(_, name, _)| name)
 }
 
@@ -797,6 +1212,71 @@ fn stroke_rgb(c: &mut Canvas, r: Rect, rgb: u32, radius: f32, width: f32) {
     unsafe {
         if let Ok(brush) = c.d2d().CreateSolidColorBrush(&ovelo_api::rgb(rgb), None) {
             c.d2d().DrawRoundedRectangle(&rr, &brush, width, None);
+        }
+    }
+}
+
+/// 模組選項寫回的區段名稱（要 &'static str 才放得進 Control）。
+const SECTIONS: &[&str] = &[
+    "module.clock",
+    "module.media",
+    "module.notifications",
+    "module.memo",
+    "module.outlook",
+    "module.bluetooth",
+    "module.claude",
+    "module.apps",
+    "module.ime",
+    "module.privacy",
+    "module.timer",
+];
+
+/// 預設設定檔裡 `[section]` 底下那個 key 的說明：同一行 `# 說明`，沒有的話用上面緊接著的註解行。
+fn option_comment(section: &str, key: &str) -> Option<String> {
+    let text = config::DEFAULT_CONFIG;
+    let start = text.find(&format!("[{section}]"))?;
+    let lines: Vec<&str> = text[start..].lines().collect();
+    let at = lines.iter().position(|l| !l.trim_start().starts_with('#') && l.split('=').next().is_some_and(|k| k.trim() == key))?;
+    if let Some((_, c)) = lines[at].split_once('#') {
+        return Some(c.trim().to_owned());
+    }
+    let above: Vec<&str> =
+        lines[..at].iter().rev().take_while(|l| l.trim_start().starts_with('#')).map(|l| l.trim_start_matches('#').trim()).collect();
+    (!above.is_empty()).then(|| above.into_iter().rev().collect::<Vec<_>>().join("
+"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 「模組選項」頁的預設值、範圍、說明都要和預設設定檔一致，否則畫面上看到的跟實際不同。
+    #[test]
+    fn module_options_match_default_config() {
+        let root = ovelo_api::config::parse(config::DEFAULT_CONFIG).unwrap();
+        let (cfg, errors) = config::from_table(&root);
+        assert!(errors.is_empty(), "{errors:?}");
+        for (id, opts) in MODULE_OPTIONS {
+            assert!(SECTIONS.contains(&format!("module.{id}").as_str()), "SECTIONS 少了 module.{id}");
+            assert!(modules::INFO.iter().any(|(i, _, _)| i == id), "{id} 不是模組");
+            let table = cfg.module_table(id);
+            for (key, _, opt) in *opts {
+                assert!(option_comment(&format!("module.{id}"), key).is_some(), "預設設定檔沒有 [module.{id}] {key} 的說明");
+                match *opt {
+                    Opt::Bool(d) => assert_eq!(table.bool(key).unwrap(), Some(d), "[module.{id}] {key}"),
+                    Opt::Int(d, lo, hi, _) => {
+                        assert_eq!(table.int(key).unwrap(), Some(i64::from(d)), "[module.{id}] {key}");
+                        assert!(lo <= d && d <= hi);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hotkey_choices_are_valid() {
+        for (v, _) in HOTKEYS {
+            assert!(crate::hotkey::parse(v).is_ok(), "{v}");
         }
     }
 }

@@ -1,0 +1,22 @@
+[package]
+name = "ovelo-outlook"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ovelo Outlook 會議模組（傳統版 Outlook）"
+
+[lints]
+workspace = true
+
+[dependencies]
+ovelo-api = { path = "../api" }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_SystemInformation",
+    "Win32_System_Variant",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

@@ -30,11 +30,11 @@ Ovelo 是 Windows 10/11 上的頂端動態膠囊（類似動態島）。名字�
    - 前景視窗／全螢幕：`SetWinEventHook`、AppBar 的 `ABN_FULLSCREENAPP` 通知（待原型驗證）
    - 媒體：`GlobalSystemMediaTransportControlsSessionManager` 的事件
    - 設定檔變更：`ReadDirectoryChangesW`
-   - 唯一例外：只在**畫面看得到**時才跑的計時器，例如展開時的音樂進度條。收合或隱藏時必須停掉。
+   - 唯一例外：只在**畫面看得到**時才跑的計時器，例如展開時的音樂進度條。收合或隱藏時必須停掉。放在副螢幕儀表板上的模組一直算看得到。
 2. **沒變就不畫。** 用 dirty flag，狀態沒變不重繪。
 3. **動畫交給 GPU 合成器。** 用 DirectComposition 的屬性動畫（`IDCompositionAnimation`），由 DWM 執行，不在我們的執行緒逐幀計算。彈簧曲線事先算成數段三次曲線。
 4. **繪製路徑零配置。** 畫面更新時不准 `Vec::new`、`String::format`、建立新的 brush 或 text format；這些全部在初始化時建好、重複使用。
-5. **核心不准被外掛拖慢。** 外掛一律在獨立行程執行，透過 named pipe 傳 JSON；核心對每個外掛限制更新頻率。
+5. **核心不准被外掛拖慢。** 外掛一律在獨立行程執行，用 JSON 溝通：Ovelo 啟動的外掛走它的標準輸入輸出（匿名 pipe，每行一個 JSON），其他程式走本機 API 的 named pipe。主執行緒從不等外掛；核心只保留合併後的最新狀態、限制提醒頻率。外掛放進 Job object，Ovelo 結束時一起結束（見 `docs/plugins.md`）。
 6. **能用系統的就不要自己帶。** 圖片解碼用 WIC，文字用 DirectWrite，不引入圖片或字型相關的 crate。
 
 ## 3. 技術架構
@@ -46,6 +46,7 @@ Ovelo 是 Windows 10/11 上的頂端動態膠囊（類似動態島）。名字�
 - **視窗**：
   - 主視窗是一個 `WS_POPUP` 視窗，擴充樣式 `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP`。
   - 另有一個右下角卡片視窗（`show_rich_activity` 搭配 `Placement::BottomRight`），樣式相同，只在顯示卡片時建立、收回後就銷毀，閒置時不存在。
+  - 另有一個副螢幕儀表板視窗（`[dashboard]`，`app/src/dashboard.rs`）：只在開啟時存在，鋪滿指定螢幕的工作區域，**不置頂**（`HWND_BOTTOM`），其餘樣式同上；模組用放大後的 DPI 畫，不改模組的 DIP 排版。
   - 視窗大小固定為「展開後的最大尺寸」，膠囊形狀用 DirectComposition 的 clip 動畫做，**不在動畫中改視窗大小**。
   - 點擊穿透：用 `SetWindowRgn` 設定可點擊範圍，只在動畫開始（展開）和結束（收合）時各改一次（已驗證）。
   - 必須支援 Per-Monitor DPI Awareness V2。
@@ -54,7 +55,7 @@ Ovelo 是 Windows 10/11 上的頂端動態膠囊（類似動態島）。名字�
   - **D3D11 裝置預設用 WARP（CPU），不要改回 GPU 硬體裝置。** 動畫由 DWM 自己的 GPU 執行，跟我們的繪製裝置無關；硬體裝置會載入顯示卡驅動，實測閒置記憶體多 8 MB、閒置 CPU 從 0 變成每分鐘 78 ms。`OVELO_RENDERER=hardware` 只供比較用。
   - 未來若有大面積、高頻率的繪製，要先實測再決定是否「需要時才建立硬體裝置」。
   - 理由與數據見 `docs/decisions.md`。
-- **本機 API**：named pipe `\\.\pipe\ovelo`。`ovelo.exe notify "..."` 這類 CLI 指令透過 pipe 傳給執行中的 Ovelo。不開 TCP 埠。
+- **本機 API**：named pipe `\\.\pipe\ovelo-<工作階段編號>`，請求用 TOML。`ovelo-cli notify "..."`、`ovelo-cli widget ...` 這類指令透過 pipe 傳給執行中的 Ovelo（見 `docs/local-api.md`）。不開 TCP 埠。
 - **設定**：`%APPDATA%\Ovelo\config.toml`，啟動時讀一次，之後靠檔案變更事件重新載入。
 - **設定視窗**：獨立的程式 `ovelo-settings.exe`（參考 PowerToys 的做法），從系統匣「設定…」或面板的齒輪開啟，**只在打開時執行，關掉就整個結束**，Ovelo 本體不常駐它的任何資源。
   - 一樣用 Rust + Direct2D 自己畫（不用 GUI 框架），可以載入各模組、用模組自己的 `draw` 畫出真實的面板預覽。因為不常駐，可以用 GPU 繪製。
@@ -69,8 +70,9 @@ Ovelo/
 ├─ app/                # ovelo.exe 主程式：視窗、繪製、動畫、模組調度、設定檔；另有 ovelo-cli、ovelo-settings 兩個執行檔
 ├─ crates/
 │  ├─ api/             # 模組介面（Module、Context、Canvas、設定檔解析），所有模組只依賴它
+│  ├─ widget/          # 外掛區塊：外部程式用 JSON 提供內容（widget-<名稱>）
 │  └─ <模組>/          # 各功能模組（clock、音樂、RustDesk、Claude bridge…），每個模組一個 crate
-├─ scripts/            # 量測、打包腳本
+├─ scripts/            # 量測、打包腳本；plugins/ 是外掛範例
 └─ docs/               # roadmap、perf-log、設計決策、模組開發指南
 ```
 

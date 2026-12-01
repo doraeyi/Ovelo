@@ -3,7 +3,7 @@
 use ovelo_api::Module;
 
 /// 所有可用的模組 id（設定檔 `[modules] enabled` 能填的值）。
-pub const AVAILABLE: &[&str] = &["clock", "media", "claude", "ime", "apps", "bluetooth", "notifications"];
+pub const AVAILABLE: &[&str] = &["clock", "media", "claude", "ime", "apps", "bluetooth", "notifications", "memo", "outlook", "privacy", "timer"];
 
 /// 設定頁上顯示的名稱與一句說明，順序就是設定頁的順序。新增模組時也要加在這裡（測試會檢查）。
 #[allow(dead_code)] // ovelo 本體用不到；設定程式（ovelo-settings）與測試用
@@ -11,13 +11,32 @@ pub const INFO: &[(&str, &str, &str)] = &[
     ("clock", "時鐘", "時間與日期"),
     ("media", "音樂", "正在播放的歌曲、播放控制與音量"),
     ("notifications", "通知", "Windows 各程式的通知，可清除"),
+    ("memo", "備忘錄", "待辦清單，點一下打勾；用記事本或 ovelo-cli memo 新增"),
+    ("outlook", "Outlook 會議", "今天接下來的會議與倒數（傳統版 Outlook，需要開著）"),
+    ("timer", "計時器", "番茄鐘：5／15／25／45 分鐘倒數，時間到提醒；膠囊右側顯示結束時刻"),
+    ("privacy", "隱私指示燈", "有程式在用麥克風或鏡頭時，膠囊亮紅色圖示並說是誰；點麥克風那列可以靜音"),
     ("bluetooth", "藍牙", "藍牙裝置連線與電量，AirPods 左右耳與充電盒"),
     ("claude", "Claude 用量", "Claude Code 的 5 小時與每週用量"),
     ("apps", "程式切換", "開著的視窗，點一下切過去"),
     ("ime", "中英指示", "收合膠囊右側顯示輸入法中／英"),
 ];
 
+/// 外掛區塊（`widget-<名稱>`）的 id 要是 `&'static str`：每個名稱只保留一份（設定重載不會一直累積）。
+pub fn intern(id: &str) -> &'static str {
+    static NAMES: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(n) = names.iter().find(|n| **n == id) {
+        return n;
+    }
+    let n: &'static str = Box::leak(id.to_owned().into_boxed_str());
+    names.push(n);
+    n
+}
+
 pub fn create(id: &str) -> Option<Box<dyn Module>> {
+    if ovelo_widget::logic::valid_name(id) {
+        return Some(Box::new(ovelo_widget::Widget::new(intern(id))));
+    }
     match id {
         "clock" => Some(Box::new(ovelo_clock::Clock::new())),
         "media" => Some(Box::new(ovelo_media::Media::new())),
@@ -26,6 +45,10 @@ pub fn create(id: &str) -> Option<Box<dyn Module>> {
         "apps" => Some(Box::new(ovelo_apps::Apps::new())),
         "bluetooth" => Some(Box::new(ovelo_bluetooth::Bluetooth::new())),
         "notifications" => Some(Box::new(ovelo_notifications::Notifications::new())),
+        "memo" => Some(Box::new(ovelo_memo::Memo::new())),
+        "outlook" => Some(Box::new(ovelo_outlook::Outlook::new())),
+        "privacy" => Some(Box::new(ovelo_privacy::Privacy::new())),
+        "timer" => Some(Box::new(ovelo_timer::Timer::new())),
         _ => None,
     }
 }
@@ -42,5 +65,15 @@ mod tests {
             assert!(INFO.iter().any(|(i, _, _)| i == id), "{id} 沒有寫在 INFO（設定頁的名稱與說明）");
         }
         assert_eq!(INFO.len(), AVAILABLE.len());
+    }
+
+    #[test]
+    fn widgets_are_created_from_their_name_and_interned() {
+        let a = create("widget-weather").expect("widget-<名稱> 要建得出來");
+        let b = create("widget-weather").unwrap();
+        assert_eq!(a.id(), "widget-weather");
+        assert!(std::ptr::eq(a.id(), b.id()), "同名只保留一份字串");
+        assert!(create("widget-").is_none());
+        assert!(create("widget-Bad").is_none());
     }
 }

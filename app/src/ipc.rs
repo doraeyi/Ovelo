@@ -112,7 +112,7 @@ pub fn parse_request(src: &str) -> Result<Request, String> {
 }
 
 /// 把字串寫成 TOML 的雙引號字串。
-fn toml_string(s: &str) -> String {
+pub fn toml_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for c in s.chars() {

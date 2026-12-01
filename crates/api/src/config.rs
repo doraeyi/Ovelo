@@ -61,6 +61,14 @@ impl Table {
         self.entries.is_empty()
     }
 
+    /// 設定（或新增）一個值。例如設定視窗的預覽關掉外掛的 `command`，不真的啟動外掛。
+    pub fn set(&mut self, key: &str, value: Value) {
+        match self.entries.iter_mut().find(|(k, _)| k == key) {
+            Some((_, v)) => *v = value,
+            None => self.entries.push((key.to_owned(), value)),
+        }
+    }
+
     /// 子區段；不存在時回傳 None。
     pub fn table(&self, key: &str) -> Option<&Table> {
         match self.get(key) {

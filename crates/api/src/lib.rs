@@ -58,9 +58,15 @@ pub trait Context {
     fn show_activity(&mut self, text: &str, color: Color, duration_ms: u32);
     /// 收合膠囊右側的小標記（例如輸入法的「中」「英」），面板收起時也看得到。
     /// 最多 [`BADGE_MAX`] 位元組（UTF-8，超過會在字元邊界截斷），空字串＝不顯示。
+    /// 第一個字是 Segoe Fluent Icons 的圖示字元（U+E000–U+F8FF）時，用圖示字型、警示色畫。
     /// 值跟目前一樣時什麼都不做；不同時核心只重畫標記那一小塊，全螢幕期間只記住、恢復時畫一次。
-    /// 整個膠囊只有一個標記，多個模組都設定時以最後一次為準。
+    /// 整個膠囊只有一個標記位置：每個模組各自記住自己的，核心顯示圖示標記優先、其次最近設定的那個；
+    /// 模組清掉自己的標記（設成空字串）時，會改顯示其他模組的。
     fn set_badge(&mut self, text: &str);
+    /// 收合膠囊中間的一行文字（例如正在播放的歌名），使用者在設定開啟 `[capsule] now_playing` 時取代膠囊文字。
+    /// 空字串＝不顯示（回到膠囊文字）。值跟目前一樣時什麼都不做；不同時核心重畫膠囊背景一次，
+    /// 所以只在內容真的改變時呼叫（例如換歌），不要逐秒更新。全螢幕期間只記住，恢復時畫一次。
+    fn set_caption(&mut self, _text: &str) {}
     /// 大型即時活動（卡片）：膠囊往下展開成 [`RICH_ACTIVITY`] 大小，內容由 [`Module::draw_activity`] 畫，
     /// `duration_ms` 後自動收回（最少 500 ms）。例如 AirPods 連線時顯示左右耳與充電盒電量。
     /// - 只在顯示的當下畫一次；資料變了（例如電量更新）就再呼叫一次，核心會重畫並重新計時。
@@ -167,6 +173,12 @@ pub trait Module {
     /// `data` 是整則請求（含 `cmd`、`module` 欄位），只讀自己認得的欄位、忽略其他。
     /// 面板收起時也會呼叫；需要畫面更新時呼叫 `cx.request_redraw()`，展開時才會真的畫。
     fn receive(&mut self, _data: &Table, _cx: &mut dyn Context) {}
+
+    /// 滑鼠停在模組內 `(x, y)`（DIP）時要顯示的提示文字；按鈕都要有（CLAUDE.md 第 7 節）。
+    /// 核心只在面板展開、滑鼠移動時呼叫，停留約半秒才顯示，所以這裡只做判斷、不要做重的事。預設沒有提示。
+    fn tooltip(&self, _x: f32, _y: f32) -> Option<&str> {
+        None
+    }
 
     /// 畫出模組內容。Canvas 已經填好背景色，座標原點是模組左上角（DIP）。
     fn draw(&mut self, canvas: &mut Canvas);

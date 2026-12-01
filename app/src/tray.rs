@@ -4,12 +4,15 @@
 //! 檔案總管重新啟動時圖示會消失，主視窗收到 `TaskbarCreated` 時呼叫 [`add`] 重新加入。
 
 use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
     ShellExecuteW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, IDI_APPLICATION, LoadIconW, MF_SEPARATOR, MF_STRING,
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, HICON, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR,
+    LoadIconW, LoadImageW, MF_SEPARATOR, MF_STRING,
     SW_SHOWNORMAL, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
 };
 use windows::core::{HSTRING, PCWSTR, w};
@@ -36,8 +39,7 @@ pub fn add(hwnd: HWND, msg: u32) {
     let mut d = data(hwnd);
     d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     d.uCallbackMessage = msg;
-    // 還沒有自己的圖示資源，先用系統的應用程式圖示（待補 .ico）
-    d.hIcon = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
+    d.hIcon = icon(16);
     let tip: Vec<u16> = "Ovelo".encode_utf16().collect();
     d.szTip[..tip.len()].copy_from_slice(&tip);
     unsafe {
@@ -46,6 +48,19 @@ pub fn add(hwnd: HWND, msg: u32) {
             d.Anonymous.uVersion = NOTIFYICON_VERSION_4;
             let _ = Shell_NotifyIconW(NIM_SETVERSION, &d);
         }
+    }
+}
+
+/// 執行檔裡的 Ovelo 圖示（資源編號 1，見 app/build.rs），`size` 是 DIP 大小，依系統 DPI 挑最接近的那張。
+/// 沒有資源（找不到 rc.exe 編出來的版本）時用系統的應用程式圖示。
+pub fn icon(size: i32) -> HICON {
+    unsafe {
+        let px = size * GetDpiForSystem() as i32 / 96;
+        let module = GetModuleHandleW(None).unwrap_or_default();
+        LoadImageW(Some(module.into()), PCWSTR(1 as _), IMAGE_ICON, px, px, LR_DEFAULTCOLOR)
+            .map(|h| HICON(h.0))
+            .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+            .unwrap_or_default()
     }
 }
 

@@ -26,6 +26,10 @@ use ipc::{ClientError, DEFAULT_DURATION_MS, Notice, Request};
 const USAGE: &str = "用法：
   ovelo-cli notify <文字> [--danger] [--ms <毫秒> | --sticky]   讓膠囊顯示一則通知
   ovelo-cli ping                                    確認 Ovelo 是否在執行
+  ovelo-cli memo <文字>                             在備忘錄新增一項（下次展開面板就看得到）
+  ovelo-cli timer <分鐘> | stop                     計時器開始倒數（1–600 分鐘）或停止；計時器模組要放在某個模式裡
+  ovelo-cli widget <名稱> [--text t] [--sub t] [--title t] [--value 0~1] [--badge t] [--notify t] [--danger]
+                                                    更新外掛區塊 widget-<名稱> 的內容（見 docs/plugins.md）
   ovelo-cli hook                                    Claude Code hooks 用（從 stdin 讀事件）
   ovelo-cli statusline                              Claude Code status line 用（從 stdin 讀資料）
 
@@ -61,6 +65,51 @@ fn parse_args(args: &[String]) -> Result<Request, String> {
             }
             let text = text.ok_or("notify 需要通知文字")?;
             Ok(Request::Notify(Notice { text, danger, duration_ms }))
+        }
+        Some("timer") => {
+            let arg = args.get(1).ok_or("timer 後面要接分鐘數或 stop，例如 ovelo-cli timer 25")?;
+            let body = if arg == "stop" {
+                "stop = true".to_owned()
+            } else {
+                let m: u32 = arg.parse().map_err(|_| format!("「{arg}」不是分鐘數"))?;
+                if !(1..=600).contains(&m) {
+                    return Err("分鐘數請填 1 到 600".into());
+                }
+                format!("minutes = {m}")
+            };
+            let data = ovelo_api::config::parse(&body).map_err(|e| e.to_string())?;
+            Ok(Request::Send { module: "timer".into(), data })
+        }
+        Some("widget") => {
+            let name = args.get(1).filter(|n| !n.starts_with("--")).ok_or("widget 後面要接名稱，例如 ovelo-cli widget weather --text 23°C")?;
+            let module = format!("widget-{name}");
+            if !ovelo_widget::logic::valid_name(&module) {
+                return Err(format!("外掛名稱「{name}」只能用小寫英文、數字和 -"));
+            }
+            let mut body = String::new();
+            let mut rest = args[2..].iter();
+            while let Some(a) = rest.next() {
+                let key = match a.as_str() {
+                    "--danger" => {
+                        body.push_str("danger = true\n");
+                        continue;
+                    }
+                    "--text" | "--sub" | "--title" | "--badge" | "--notify" | "--value" => &a[2..],
+                    s => return Err(format!("不認得的選項 {s}")),
+                };
+                let v = rest.next().ok_or(format!("{a} 後面要接值"))?;
+                if key == "value" {
+                    let n: f64 = v.parse().map_err(|_| format!("--value 的值「{v}」不是數字"))?;
+                    body.push_str(&format!("value = {n:?}\n"));
+                } else {
+                    body.push_str(&format!("{key} = {}\n", ipc::toml_string(v)));
+                }
+            }
+            if body.is_empty() {
+                return Err("widget 至少要給一個選項，例如 --text".into());
+            }
+            let data = ovelo_api::config::parse(&body).map_err(|e| e.to_string())?;
+            Ok(Request::Send { module, data })
         }
         Some("-h" | "--help" | "help") | None => Err(String::new()),
         Some(other) => Err(format!("不認得的指令「{other}」")),
@@ -140,11 +189,46 @@ fn run_statusline() -> ! {
     std::process::exit(0);
 }
 
+/// 在備忘錄（memo.txt）最後加一項。直接寫檔，不經過 Ovelo：沒在執行也能記，備忘錄模組展開時會重讀。
+fn run_memo(args: &[String]) -> ! {
+    let text = args.join(" ");
+    if text.trim().is_empty() {
+        eprintln!("memo 需要文字，例如：ovelo-cli memo \"買牛奶\"");
+        std::process::exit(1);
+    }
+    let path = ovelo_memo::path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let line = ovelo_memo::append_line(&existing, &text);
+    let result = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+    match result {
+        Ok(()) => {
+            // Ovelo 開著的話請備忘錄模組重讀（面板開著或在儀表板上時馬上看到）；沒開或失敗都不影響結果
+            if let Ok(data) = ovelo_api::config::parse("reload = true") {
+                let _ = ipc::send(&Request::Send { module: "memo".into(), data });
+            }
+            println!("ok 已加入備忘錄：{}", text.trim());
+            std::process::exit(0);
+        }
+        Err(e) => {
+            eprintln!("寫入 {} 失敗：{e}", path.display());
+            std::process::exit(1);
+        }
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("hook") => run_hook(),
         Some("statusline") => run_statusline(),
+        Some("memo") => run_memo(&args[1..]),
         _ => {}
     }
     let req = match parse_args(&args) {
@@ -193,6 +277,22 @@ mod tests {
             Ok(Request::Notify(Notice { text: "完成".into(), danger: false, duration_ms: DEFAULT_DURATION_MS }))
         );
         assert_eq!(parse_args(&args(&["ping"])), Ok(Request::Ping));
+        let Ok(Request::Send { module, data }) = parse_args(&args(&["timer", "25"])) else { panic!() };
+        assert_eq!((module.as_str(), data.int("minutes")), ("timer", Ok(Some(25))));
+        assert!(matches!(parse_args(&args(&["timer", "stop"])), Ok(Request::Send { .. })));
+        assert!(parse_args(&args(&["timer", "0"])).unwrap_err().contains("1 到 600"));
+        assert!(parse_args(&args(&["timer", "abc"])).unwrap_err().contains("不是"));
+        let Ok(Request::Send { module, data }) =
+            parse_args(&args(&["widget", "cpu", "--text", "37%", "--value", "0.37", "--danger"]))
+        else {
+            panic!()
+        };
+        assert_eq!(module, "widget-cpu");
+        assert_eq!(data.str("text"), Ok(Some("37%")));
+        assert_eq!(data.float("value"), Ok(Some(0.37)));
+        assert_eq!(data.bool("danger"), Ok(Some(true)));
+        assert!(parse_args(&args(&["widget", "Bad", "--text", "x"])).is_err());
+        assert!(parse_args(&args(&["widget", "cpu"])).is_err());
     }
 
     #[test]

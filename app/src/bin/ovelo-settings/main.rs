@@ -13,11 +13,27 @@
 #[allow(dead_code)]
 #[path = "../../config.rs"]
 mod config;
+#[allow(dead_code)] // config.rs 用它驗證快捷鍵
+#[path = "../../hotkey.rs"]
+mod hotkey;
 #[allow(dead_code)]
 #[path = "../../modules.rs"]
 mod modules;
+#[allow(dead_code)] // 只用 list
+#[path = "../../monitors.rs"]
+mod monitors;
 
+#[allow(dead_code)] // current 只有本體用
+#[path = "../../tooltip.rs"]
+mod tooltip;
+
+#[allow(dead_code)] // 只用到 Layout::compute 與幾個位置
+#[path = "../../layout.rs"]
+mod layout;
+
+mod autostart;
 mod edit;
+mod preview;
 mod view;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -34,7 +50,9 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect,
     PAINTSTRUCT, SetBkColor, SetTextColor,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_RETURN,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
@@ -46,6 +64,10 @@ use windows::core::{Interface, Result, w};
 use ovelo_api::{Canvas, Resources, Size};
 
 const CLASS: windows::core::PCWSTR = w!("OveloSettings");
+/// 按鈕提示的停留計時器。
+const TIMER_TIP: usize = 1;
+/// winuser.h；windows crate 的 WM_MOUSELEAVE 要另外開 feature，這裡直接定義。
+const WM_MOUSELEAVE: u32 = 0x02A3;
 /// 視窗預設大小（DIP）。
 const WIDTH: f32 = 1000.0;
 const HEIGHT: f32 = 680.0;
@@ -67,6 +89,11 @@ struct App {
     edit_bg: HBRUSH,
     /// 目前繪圖資源用的主題。
     theme: ovelo_api::Theme,
+    tip: tooltip::Tooltip,
+    /// 預覽頁的模組；第一次打開預覽頁才建立。
+    preview: preview::Preview,
+    /// 已經要求 WM_MOUSELEAVE（滑鼠離開視窗時收起提示）。
+    tracking: bool,
 }
 
 impl App {
@@ -120,6 +147,10 @@ impl App {
             rt.BeginDraw();
             let mut canvas = Canvas::new(dc, res, 0.0, 0.0, size, &mut self.scratch);
             self.view.draw(&mut canvas);
+            if let Some((page, area)) = self.view.preview_area(size) {
+                self.preview.ensure(self.view.config());
+                self.preview.draw(&mut canvas, self.view.config(), page, area);
+            }
             if rt.EndDraw(None, None).is_err() {
                 // 裝置遺失（顯示卡驅動重置等）：下次重建
                 self.target = None;
@@ -213,6 +244,7 @@ impl App {
     }
 
     fn mouse_down(&mut self, lp: LPARAM) {
+        self.hide_tip();
         // 點到輸入框以外的地方：讓輸入框失去焦點，名稱就會存下
         unsafe {
             let _ = SetFocus(Some(self.hwnd));
@@ -227,6 +259,41 @@ impl App {
         let (x, y) = self.point(lp);
         if self.view.mouse_move(x, y) {
             self.redraw();
+        }
+        if !self.tracking {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            self.tracking = unsafe { TrackMouseEvent(&mut tme) }.is_ok();
+        }
+        let text = self.view.tooltip(x, y, self.size_dip());
+        if self.tip.hover(text.as_deref()) {
+            unsafe {
+                if self.tip.pending() {
+                    SetTimer(Some(self.hwnd), TIMER_TIP, tooltip::DELAY_MS, None);
+                } else {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_TIP);
+                }
+            }
+        }
+    }
+
+    fn hide_tip(&mut self) {
+        self.tip.clear();
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_TIP);
+        }
+    }
+
+    fn show_tip(&mut self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), TIMER_TIP);
+            let mut pt = windows::Win32::Foundation::POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            self.tip.show_at(pt.x, pt.y + (22.0 * self.scale()) as i32);
         }
     }
 
@@ -268,7 +335,32 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_LBUTTONDOWN => (*app).mouse_down(lp),
             WM_MOUSEMOVE => (*app).mouse_move(lp),
+            WM_MOUSELEAVE => {
+                (*app).tracking = false;
+                (*app).hide_tip();
+            }
+            WM_TIMER if wp.0 == TIMER_TIP => (*app).show_tip(),
+            WM_TIMER if wp.0 >= preview::TIMER_BASE => {
+                if (*app).preview.timer(wp.0) {
+                    (*app).redraw();
+                }
+            }
+            preview::WM_APP_WAKE => {
+                if (*app).preview.wake(wp.0) {
+                    (*app).redraw();
+                }
+            }
             WM_LBUTTONUP => (*app).mouse_up(lp),
+            WM_MOUSEWHEEL => {
+                let notches = ((wp.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
+                let size = (*app).size_dip();
+                if (*app).view.wheel(notches, size) {
+                    (*app).hide_tip();
+                    // 瀏海頁的輸入框跟著捲動
+                    (*app).place_edit();
+                    (*app).redraw();
+                }
+            }
             // 輸入框失去焦點（EN_KILLFOCUS）：存下名稱
             WM_COMMAND if (wp.0 >> 16) & 0xFFFF == 0x0200 && HWND(lp.0 as _) == (*app).edit => (*app).commit_name(),
             // 輸入框配色：和卡片一樣的深色
@@ -314,7 +406,9 @@ fn main() -> Result<()> {
             lpfnWndProc: Some(wndproc),
             hInstance: instance.into(),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
-            hIcon: LoadIconW(None, IDI_APPLICATION)?,
+            // 執行檔裡的 Ovelo 圖示（app/build.rs 編進去的資源 1），沒有就用系統預設
+            hIcon: LoadIconW(Some(instance.into()), windows::core::PCWSTR(1 as _))
+                .or_else(|_| LoadIconW(None, IDI_APPLICATION))?,
             lpszClassName: CLASS,
             ..Default::default()
         };
@@ -393,6 +487,9 @@ fn main() -> Result<()> {
             font,
             edit_bg: HBRUSH::default(),
             theme: ovelo_api::Theme::default(),
+            tip: tooltip::Tooltip::new(hwnd),
+            preview: preview::Preview::new(hwnd),
+            tracking: false,
         }));
         (*app).theme = (*app).view.theme();
         (*app).edit_bg = CreateSolidBrush(colorref((*app).view.theme().surface));

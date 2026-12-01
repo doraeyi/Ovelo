@@ -153,6 +153,15 @@ impl Media {
                 cx.show_activity(&self.activity, Color::Accent, 3000);
             }
             self.seen_first_track = true;
+            if t.present != self.present || changed {
+                // 收合膠囊顯示歌名（使用者開了 [capsule] now_playing 才會出現）
+                if t.present && !t.title.is_empty() {
+                    logic::announce_text(&t.title, &t.artist, &mut self.activity);
+                    cx.set_caption(&self.activity);
+                } else {
+                    cx.set_caption("");
+                }
+            }
             self.present = t.present;
             self.title = t.title;
             self.artist = t.artist;
@@ -205,6 +214,22 @@ impl Media {
         } else {
             cx.kill_timer(PROGRESS);
         }
+    }
+
+    fn tip(&self, x: f32, y: f32) -> Option<&str> {
+        if self.show_volume && self.volume.available {
+            if VOL_ICON_HIT.contains(x, y) {
+                return Some(if self.volume.muted { "取消靜音" } else { "靜音" });
+            }
+            if VOL_BAR_HIT.contains(x, y) {
+                return Some("點一下設定音量");
+            }
+        }
+        if !self.present {
+            return None;
+        }
+        let tips = [(self.can_prev, "上一首"), (self.can_toggle, "播放／暫停"), (self.can_next, "下一首")];
+        tips.into_iter().enumerate().find(|&(i, (enabled, _))| enabled && button_rect(i).contains(x, y)).map(|(_, (_, t))| t)
     }
 
     fn click(&mut self, x: f32, y: f32, cx: &mut dyn Context) {
@@ -293,6 +318,10 @@ impl Module for Media {
             Event::Wheel { .. } => {}
             Event::Timer(_) => {}
         }
+    }
+
+    fn tooltip(&self, x: f32, y: f32) -> Option<&str> {
+        self.tip(x, y)
     }
 
     fn draw(&mut self, c: &mut Canvas) {

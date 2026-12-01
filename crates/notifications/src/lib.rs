@@ -30,6 +30,10 @@ use logic::{CLEAR_ALL_W, CLOSE_W, HEADER_H, Hit, ICON, PAD, ROW_H, Stamp, W, for
 use worker::{Cmd, Out};
 
 const DEFAULT_ROWS: usize = 4;
+/// 一直看得到時（面板固定開著、或放在副螢幕儀表板上）多久重讀一次清單。
+/// Windows 不讓未打包的程式即時收到新通知，只能重讀；面板收起時核心會停掉這個計時器，閒置時不喚醒。
+const REFRESH: u8 = 0;
+const REFRESH_MS: u32 = 30_000;
 const MAX_ROWS: i64 = 6;
 /// Ovelo 自己的通知最多留幾則。
 const MAX_OWN: usize = 50;
@@ -405,6 +409,12 @@ impl Module for Notifications {
                 self.relayout();
                 cx.request_redraw();
                 self.refresh(cx);
+                cx.set_timer(REFRESH, REFRESH_MS);
+            }
+            Event::Timer(REFRESH) => {
+                self.relayout();
+                self.refresh(cx);
+                cx.set_timer(REFRESH, REFRESH_MS);
             }
             Event::Wake => {
                 self.take_line(cx);
@@ -429,6 +439,15 @@ impl Module for Notifications {
             cx.show_activity(title, Color::Accent, 3000);
         }
         cx.request_redraw();
+    }
+
+    fn tooltip(&self, x: f32, y: f32) -> Option<&str> {
+        let shown = self.items.len().saturating_sub(self.scroll).min(self.rows);
+        match hit(x, y, shown)? {
+            Hit::ClearAll => Some("全部清除"),
+            Hit::Dismiss(_) => Some("清除這則通知"),
+            Hit::Open(_) => Some("開啟這個程式"),
+        }
     }
 
     fn draw(&mut self, c: &mut Canvas) {
