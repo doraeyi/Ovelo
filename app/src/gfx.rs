@@ -52,30 +52,99 @@ struct Renderer {
     factory: IDCompositionSurfaceFactory,
 }
 
-impl Renderer {
-    fn new(dcomp: &IDCompositionDesktopDevice, theme: &Theme) -> Result<Self> {
+/// 建立繪圖用的 D3D11 裝置。
+///
+/// 預設用 WARP（CPU 繪製）：內容很少變動，動畫由 DWM 自己的 GPU 執行，
+/// 不需要載入顯示卡驅動。OVELO_RENDERER=hardware 可強制改用 GPU（效能比較用）。
+/// 理由與實測數據見 docs/decisions.md。
+fn renderer_device() -> Result<ID3D11Device> {
+    let hardware = std::env::var_os("OVELO_RENDERER").is_some_and(|v| v == "hardware");
+    if hardware {
+        create_d3d_device(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| create_d3d_device(D3D_DRIVER_TYPE_WARP))
+    } else {
+        create_d3d_device(D3D_DRIVER_TYPE_WARP)
+    }
+}
+
+/// 繪圖裝置裡和合成裝置無關的部分：D3D11、Direct2D、文字樣式與 brush。
+struct Device {
+    d3d: ID3D11Device,
+    d2d: ID2D1Device,
+    dc: ID2D1DeviceContext,
+    res: Resources,
+}
+
+impl Device {
+    fn new(theme: &Theme) -> Result<Self> {
+        Self::build(|| Some(*theme)).and_then(|d| d.ok_or_else(windows::core::Error::empty))
+    }
+
+    /// `theme` 在建好 D3D／D2D／DirectWrite 之後才呼叫（背景建立時，這段期間主執行緒在讀設定檔）。
+    /// 回傳 None 代表拿不到主題（主執行緒已放棄），直接收工。
+    fn build(theme: impl FnOnce() -> Option<Theme>) -> Result<Option<Self>> {
         unsafe {
-            // 預設用 WARP（CPU 繪製）：內容很少變動，動畫由 DWM 自己的 GPU 執行，
-            // 不需要載入顯示卡驅動。OVELO_RENDERER=hardware 可強制改用 GPU（效能比較用）。
-            // 理由與實測數據見 docs/decisions.md。
-            let hardware = std::env::var_os("OVELO_RENDERER").is_some_and(|v| v == "hardware");
-            let d3d = if hardware {
-                create_d3d_device(D3D_DRIVER_TYPE_HARDWARE).or_else(|_| create_d3d_device(D3D_DRIVER_TYPE_WARP))?
-            } else {
-                create_d3d_device(D3D_DRIVER_TYPE_WARP)?
-            };
+            let d3d = renderer_device()?;
             trace::mark("建立 D3D11 裝置");
             let dxgi: IDXGIDevice = d3d.cast()?;
             let d2d_factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let d2d = d2d_factory.CreateDevice(&dxgi)?;
             let dc = d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
-            let factory = dcomp.CreateSurfaceFactory(&d2d)?;
             trace::mark("建立 Direct2D 裝置");
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            let res = Resources::new(&dc, &dwrite, theme)?;
+            let Some(theme) = theme() else { return Ok(None) };
+            let res = Resources::new(&dc, &dwrite, &theme)?;
             trace::mark("建立文字樣式與 brush");
-            Ok(Renderer { d3d, d2d, dc, res, factory })
+            Ok(Some(Device { d3d, d2d, dc, res }))
         }
+    }
+}
+
+/// 把 [`Device`] 從背景執行緒交給主執行緒。
+struct Handoff(Device);
+// SAFETY: 這是所有權移交，不是共用：背景執行緒建好後就不再碰這些物件，主執行緒 join 之後才開始用。
+// D3D11 裝置本身可跨執行緒；Direct2D（單執行緒 factory）與 DirectWrite 物件沒有執行緒綁定，
+// 只要求同一時間只有一個執行緒使用，移交後只在主執行緒使用。
+unsafe impl Send for Handoff {}
+
+/// 啟動時在背景執行緒先建立繪圖裝置（D3D11 WARP、Direct2D、文字樣式，合計約 35 ms），
+/// 和讀取設定檔、建立視窗（本機約 60 ms 外部延遲）同時進行。實測見 docs/decisions.md。
+/// 主題顏色要等設定檔讀完才知道，用 [`DevicePrefetch::set_theme`] 傳過去，背景建 brush 前才等它。
+pub struct DevicePrefetch {
+    thread: std::thread::JoinHandle<Option<Handoff>>,
+    theme: std::sync::mpsc::SyncSender<Theme>,
+}
+
+impl DevicePrefetch {
+    pub fn spawn() -> Option<Self> {
+        let (theme, rx) = std::sync::mpsc::sync_channel::<Theme>(1);
+        std::thread::Builder::new()
+            .name("ovelo-device".into())
+            .spawn(move || Device::build(|| rx.recv().ok()).ok().flatten().map(Handoff))
+            .ok()
+            .map(|thread| DevicePrefetch { thread, theme })
+    }
+
+    pub fn set_theme(&self, theme: Theme) {
+        let _ = self.theme.try_send(theme);
+    }
+
+    /// 等背景建好並取回；背景失敗就回傳 None，由呼叫端在主執行緒再建一次。
+    fn take(self) -> Option<Device> {
+        // 萬一還沒傳主題（不應該發生），關掉通道讓背景收工，不會卡住
+        drop(self.theme);
+        self.thread.join().ok().flatten().map(|h| h.0)
+    }
+}
+
+impl Renderer {
+    fn new(dcomp: &IDCompositionDesktopDevice, theme: &Theme, prefetched: Option<DevicePrefetch>) -> Result<Self> {
+        let Device { d3d, d2d, dc, res } = match prefetched.and_then(DevicePrefetch::take) {
+            Some(d) => d,
+            None => Device::new(theme)?,
+        };
+        trace::mark("取得繪圖裝置");
+        let factory = unsafe { dcomp.CreateSurfaceFactory(&d2d)? };
+        Ok(Renderer { d3d, d2d, dc, res, factory })
     }
 
     fn surface(&self, w: u32, h: u32) -> Result<IDCompositionSurface> {
@@ -191,11 +260,12 @@ fn create_d3d_device(driver: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
 }
 
 impl Gfx {
-    pub fn new(hwnd: HWND, theme: &Theme) -> Result<Self> {
+    /// `prefetched`：啟動時在背景先建好的 D3D11 裝置（見 [`DevicePrefetch`]），沒有就當場建立。
+    pub fn new(hwnd: HWND, theme: &Theme, prefetched: Option<DevicePrefetch>) -> Result<Self> {
         unsafe {
             // 合成裝置不綁定繪圖裝置，surface 改由 Renderer 的 surface factory 建立
             let dcomp: IDCompositionDesktopDevice = DCompositionCreateDevice2(None)?;
-            let r = Renderer::new(&dcomp, theme)?;
+            let r = Renderer::new(&dcomp, theme, prefetched)?;
             let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
             let root = dcomp.CreateVisual()?;
             let clip_outer = dcomp.CreateRectangleClip()?;
@@ -271,7 +341,7 @@ impl Gfx {
 
     /// 只重建繪圖層。之後要呼叫端重新排版（重建背景、模組、活動的 surface）。
     pub fn recreate_renderer(&mut self, theme: &Theme) -> Result<()> {
-        let old = std::mem::replace(&mut self.r, Renderer::new(&self.dcomp, theme)?);
+        let old = std::mem::replace(&mut self.r, Renderer::new(&self.dcomp, theme, None)?);
         // 舊 surface 綁在舊裝置上，全部換掉
         self.background = None;
         self.activity.surface = None;

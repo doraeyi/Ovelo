@@ -292,9 +292,9 @@ struct App {
 }
 
 impl App {
-    fn new(hwnd: HWND, config: Config, errors: Vec<String>) -> Result<Self> {
+    fn new(hwnd: HWND, config: Config, errors: Vec<String>, device: Option<gfx::DevicePrefetch>) -> Result<Self> {
         let spring_close = Spring::new(0.35, 1.0);
-        let gfx = Gfx::new(hwnd, &config.theme)?;
+        let gfx = Gfx::new(hwnd, &config.theme, device)?;
         let mut app = App {
             hwnd,
             gfx,
@@ -538,7 +538,7 @@ impl App {
         if result.is_err() {
             result = (|| {
                 self.gfx.release_target();
-                let old = std::mem::replace(&mut self.gfx, Gfx::new(self.hwnd, &theme)?);
+                let old = std::mem::replace(&mut self.gfx, Gfx::new(self.hwnd, &theme, None)?);
                 for slot in &mut self.slots {
                     slot.visual = self.gfx.add_slot()?;
                 }
@@ -1619,6 +1619,8 @@ fn main() -> Result<()> {
         return Ok(());
     };
     trace::mark("建立本機 API 管道");
+    // 繪圖裝置在背景建立，和下面的讀設定檔、建立視窗同時進行（見 gfx::DevicePrefetch）
+    let device = gfx::DevicePrefetch::spawn();
     unsafe {
         // 失敗代表 manifest 已經設定過 DPI 模式，可以忽略。
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -1636,6 +1638,9 @@ fn main() -> Result<()> {
             Err(e) => (Config::default(), vec![e]),
         };
         trace::mark("讀取設定檔");
+        if let Some(d) = &device {
+            d.set_theme(cfg.theme);
+        }
 
         let instance = GetModuleHandleW(None)?;
         let class_name = w!("OveloCapsule");
@@ -1670,7 +1675,7 @@ fn main() -> Result<()> {
         trace::mark("建立視窗");
 
         WM_TASKBAR_CREATED.store(RegisterWindowMessageW(w!("TaskbarCreated")), Ordering::Relaxed);
-        let app = Box::into_raw(Box::new(App::new(hwnd, cfg, errors)?));
+        let app = Box::into_raw(Box::new(App::new(hwnd, cfg, errors, device)?));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);
         (*app).relayout()?;
         trace::mark("排版、提交合成");
