@@ -18,3 +18,7 @@ Windows 10/11 的頂端動態膠囊。極輕量、事件驅動、為重度使用
 - Claude Code 整合（完成提醒、用量）：[docs/claude-code.md](docs/claude-code.md)
 - 打包下載檔：`./scripts/package.ps1`（產出 `dist\Ovelo-v<版本>.zip`）
 - 發行版本：`git tag v0.2.0; git push origin v0.2.0`，GitHub Actions 會自動編譯、打包並建立 Release（`.github/workflows/release.yml`）
+
+## 授權
+
+[MIT](LICENSE)

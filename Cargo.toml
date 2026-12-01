@@ -5,7 +5,7 @@ members = ["app", "crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license = "UNLICENSED"
+license = "MIT"
 
 # match 裡寫了不存在的常數時，Rust 會把它當成「匹配所有值」的變數。
 # 這兩條讓這種錯誤直接編譯失敗，而不只是警告。

@@ -72,6 +72,8 @@ $stage = Join-Path $OutDir $name
 if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
 foreach ($exe in $exes) { Copy-Item (Join-Path $release $exe) $stage }
+# MIT 授權要求散布時附上授權聲明
+Copy-Item (Join-Path $root 'LICENSE') (Join-Path $stage 'LICENSE.txt')
 
 $readme = @"
 Ovelo v$Version
