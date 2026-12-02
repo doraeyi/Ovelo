@@ -739,3 +739,35 @@ CLAUDE.md 第 3 節已加入「設定視窗」一段（使用者同意）。
 
 **驗證**：單元測試（時間解析、下一個鬧鐘、跨午夜、設定全有或全無、到期時間在未來、設定視窗 ± 循環）；clippy 零警告。
 實測（scratchpad 的獨立設定檔、debug 版）：鬧鐘設在一分鐘後，膠囊收合狀態準時跳出「⏰ 鬧鐘 14:42」，面板上的下一個鬧鐘隨即換成 23:50；倒數 −／＋ 調整時長、開始、計時中 −1 分鐘都正確；設定視窗「分＋」與「新增」把 `times` 寫成 `["14:45", "23:50", "07:00"]`，行尾註解保留。
+
+## 2026-12-02　評估設定視窗改用 Native Shell（nsh）：先不採用
+
+**做了什麼**：用 nsh v0.8.0（Longbridge 的 Rust UI 框架，Apache-2.0，<https://nsh.dev>）的 Rust 版（`nsh init --template rust`，不帶 QuickJS）做設定視窗原型。原型放在 repo 外的暫存資料夾，沒有改到 Ovelo 的程式碼。原型內容：三個開關、一個輸入框，加上一個自訂元件 `ovelo-module`，用 Ovelo 時鐘模組自己的 `draw` 畫預覽。平台功能全關（`nsh-platform-windows` 的 `default-features = false`），release 用 `opt-level = "s"`、fat LTO、`panic = "abort"`、strip。
+
+**能做到的**：
+- nsh 的自訂元件（`NativeComponent::draw`）拿到的是 `ID2D1DeviceContext`，nsh 也用 `windows` 0.62.2，和我們同一版。所以 `Resources::new`、`Canvas::new` 和模組的 `draw` 都不用改就能畫進 nsh 視窗。
+- 模組的計時器可以這樣接：背景執行緒睡到時間 → 呼叫 `ComponentContext::redraw()`（可以跨執行緒） → 下一次 `draw` 時把 `Event::Timer` 送給模組。
+- 控制項：開關（`nsh_base::switch`）、輸入框（`nsh_core::element::input`）都有無障礙角色，也支援輸入法組字（IMM32）。
+
+**為什麼先不採用**：
+
+| | nsh 原型 | 目前的 ovelo-settings |
+|---|---|---|
+| 執行檔 | 7.2 MB | 1.8 MB |
+| 開窗時間（第二次之後） | 0.7–0.9 秒 | 0.2–0.5 秒 |
+| 開啟後的記憶體（Private WS） | 約 15 MB | 約 14 MB（含使用者設定的所有模組） |
+| 依賴 crate 數量 | 529 個（間接帶進 tokio） | 很少 |
+| 第一次 release 編譯 | 約 9 分鐘 | 很快 |
+
+- 發行用的 zip 會從約 1 MB 變成約 4 MB，而且依賴政策要改，才能接受 GUI 框架和間接帶進的 tokio。
+- v0.8.0 才剛發布，官方說要到 0.9.0 才凍結 API。
+- 換來的好處：寫介面比較快、原生的輸入法與無障礙支援。這些目前還不足以抵掉上面的代價。
+- 膠囊本體（ovelo.exe）不考慮改用 nsh：它需要 DirectComposition 屬性動畫、`WS_EX_NOREDIRECTIONBITMAP`、`SetWindowRgn` 點擊穿透，還要在全螢幕時完全不繪製，框架做不到。
+
+**什麼時候再評估**：nsh 0.9.0 凍結 API 之後，或者設定視窗要加大量新頁面、自己畫的輸入框問題太多的時候。到時可以照上面的做法重做原型。
+
+**驗證**：
+- 用 `nsh test` 在 headless 環境跑 3 項測試，全部通過：開關切換與無障礙的 checked 狀態、輸入框清空後輸入英文和中文、輸入法組字時值不變且確定後才寫入。nsh 在 Windows 上不能模擬組字，真正的注音／倉頡輸入沒有實測。
+- 實際執行 release 版，用 `PrintWindow` 在跨分鐘前後各截一次圖：時鐘從 16:04 自動變成 16:05，等待的 11 秒內 CPU 用量是 0 ms。
+- 開窗時間和記憶體各量 3 次。
+- 注意：專案放在很深的暫存路徑時，`nsh test` 產生的檔案路徑會超過 260 字元，link.exe 會出現 LNK1104 錯誤。把 `CARGO_TARGET_DIR` 設到短一點的路徑就能解決。
