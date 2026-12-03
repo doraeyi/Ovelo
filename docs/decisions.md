@@ -771,3 +771,43 @@ CLAUDE.md 第 3 節已加入「設定視窗」一段（使用者同意）。
 - 實際執行 release 版，用 `PrintWindow` 在跨分鐘前後各截一次圖：時鐘從 16:04 自動變成 16:05，等待的 11 秒內 CPU 用量是 0 ms。
 - 開窗時間和記憶體各量 3 次。
 - 注意：專案放在很深的暫存路徑時，`nsh test` 產生的檔案路徑會超過 260 字元，link.exe 會出現 LNK1104 錯誤。把 `CARGO_TARGET_DIR` 設到短一點的路徑就能解決。
+
+## 2026-12-02　歌詞模組的影片背景：擷取播放器視窗，只在擷取期間用 GPU 裝置
+
+**做了什麼**：使用者希望面板上歌詞後面能看到正在播放的影片畫面（例如 Chrome 裡的 YouTube MV）。Ovelo 不用 webview，所以改成用 Windows.Graphics.Capture 擷取播放器的視窗：
+- 核心只加了一個最小的介面 `Context::backdrop()`：每個模組區塊多一個空的底層 visual（在模組自己的 surface 下面、核心卡片上面），位置與圓角裁切由核心設定，只在面板上看得到時交給模組。沒有內容時不佔記憶體。擷取的程式全部在 `crates/lyrics/src/capture.rs`，核心不知道有擷取這件事。
+- 擷取的每一格由系統執行緒池回呼，在 GPU 上複製到 composition swap chain 再 Present，不經 CPU、不碰主執行緒；Windows 11 24H2 以上用 `MinUpdateInterval` 限制每秒 30 格。
+- 找視窗：用 SMTC 的 `SourceAppUserModelId` 對應行程的執行檔名（Chrome、MSEdge、Spotify.exe…），同一個行程有好幾個視窗時優先挑標題含曲名的。最小化或找不到就改用封面縮圖（WIC 解碼、裁成卡片比例）。
+- 歌詞上面疊一層 50% 的面板底色遮罩，讓字看得清楚。
+- 預設關閉（`[module.lyrics] video = false`），設定視窗「模組選項」有開關。
+
+**為什麼違背「繪圖裝置用 WARP」的預設**：Windows.Graphics.Capture 的畫面是 GPU 上的貼圖，用 WARP 等於每格都在 CPU 上複製整個視窗，違反效能第一的原則。所以**只在擷取期間**另外建一個 D3D11 硬體裝置，停止擷取時跟 frame pool、swap chain 一起釋放；核心的繪圖裝置仍然是 WARP，不受影響。
+
+**什麼時候擷取**：設定開啟、面板看得到（展開或固定）、正在播放、找得到沒最小化的視窗，四個條件都成立才擷取。收合、全螢幕（核心送 `Hidden`）、暫停、換頁時立刻停止並釋放。
+
+**驗證**（release 版、`video = true`、歌詞在第二個模式）：
+
+| 狀態 | Private WS | CPU |
+|---|---|---|
+| 啟動後收合、從沒展開 | 15.3 MB | 0–15.6 ms / 30 秒 |
+| 用快捷鍵固定展開 | 17.9 MB | 0 ms / 20 秒 |
+| 收合後 | 18.0 MB | 0 ms / 30 秒 |
+| 再展開、再收合 | 18.7–18.8 MB | 0 ms / 30 秒 |
+
+- 收合時 CPU 仍為 0，執行緒數回到原本的數量，沒有留下擷取的執行緒。展開後多出的約 3 MB 是面板各模組的 surface 與字型快取，沒開影片背景時也一樣。
+- **待實測**：自動量測時，快捷鍵展開的是第一個模式（歌詞在第二個模式），而且當下沒有影片在播放，所以這次沒有真的擷取到畫面。「擷取中」的記憶體、CPU 與 GPU 用量，以及停止後是否回到上表的數字，要在使用者實際播放 YouTube 時補量，再更新這一節。
+
+### 實測後的問題（2026-12-03）
+
+- 擷取的是整個 Chrome 視窗，影片只占其中一塊，周圍是網頁；字幕常被裁掉。
+- Chrome 視窗被其他視窗完全擋住時，Chrome 自己停止更新畫面（擷取到的是黑的）；最小化時 Windows 不畫視窗，擷取不到。使用者要的是「做別的事時也能看到」，這條路做不到。
+- 底層 visual 原本只有模組大小；卡片等高後，改成鋪滿整張卡片（`Gfx::place_backdrop`）。影片縮放放在子 visual 上，因為 visual 的 transform 也會套到它的 clip。
+
+## 2026-12-03　WebView2 試做：不放在歌詞模組，改成獨立的影片播放模組
+
+使用者想要的不是「歌詞背景」，而是工作時能在膠囊裡直接看直播、追劇、看 MV。為此在歌詞模組裡試做了 WebView2（composition hosting 畫進卡片底層 visual），結論：
+
+- **跟 Chrome 同步這條路走不通**：SMTC 沒有網址；用曲名搜尋 YouTube 常找錯（重新上傳的字幕版），劇集常不在 YouTube；讀網址列只拿得到目前顯示的分頁；用 Chrome 擴充功能（native messaging → `ovelo-cli` → 本機 API `send`）能拿到正在出聲音的分頁網址，但播放器框架常檢查來源頁、卡片太小時網站切成手機版，每個網站都要個別處理，還要多播一份影片。
+- **決定**：歌詞模組只留 LRCLIB 歌詞與「擷取播放器視窗」背景，WebView2、擴充功能、native host 全部拿掉，`Backdrop` 不再帶 `hwnd`。
+- 改成另開「影片播放模組」：Ovelo 自己就是播放器（只播一份、有聲音、卡片可操作），影片來源由使用者送進來（擴充功能「在 Ovelo 播放」、`ovelo-cli play <網址>`）。這需要改 CLAUDE.md「禁止 webview」與核心介面（輸入轉送、大卡片），在那個 session 與主 session 討論。
+- 試做程式（`webview.rs`、擴充功能、native host diff）保存在 side-session 筆記資料夾的 `video-prototype/`，不進 repo。

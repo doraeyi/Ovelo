@@ -178,6 +178,7 @@ struct ModuleCx<'a> {
     badge_dirty: &'a mut bool,
     caption: &'a mut String,
     caption_dirty: &'a mut bool,
+    backdrop: Option<ovelo_api::Backdrop>,
 }
 
 impl Context for ModuleCx<'_> {
@@ -222,6 +223,10 @@ impl Context for ModuleCx<'_> {
             *self.slot_seq = *self.seq;
             *self.badge_dirty = true;
         }
+    }
+
+    fn backdrop(&self) -> Option<ovelo_api::Backdrop> {
+        self.backdrop.clone()
     }
 
     fn set_caption(&mut self, text: &str) {
@@ -489,6 +494,8 @@ impl App {
             match self.shown.iter().position(|&s| s == i) {
                 Some(n) => {
                     self.gfx.place_slot(&mut slot.visual, &self.layout, self.layout.slots[n])?;
+                    // 底層 visual 鋪滿整張等高卡片（模組本身在卡片裡垂直置中，可能比較矮）
+                    self.gfx.place_backdrop(&mut slot.visual, &self.layout, self.layout.cards[n])?;
                     slot.dirty = true;
                 }
                 None => self.gfx.park_slot(&mut slot.visual)?,
@@ -572,7 +579,10 @@ impl App {
     }
 
     fn dispatch(&mut self, index: usize, event: Event) {
-        let visible = self.on_panel(index) || self.on_dash(index);
+        let on_panel = self.on_panel(index);
+        let visible = on_panel || self.on_dash(index);
+        // 只有面板上看得到時才給底層 visual（儀表板是另一棵樹）
+        let backdrop = if on_panel { self.gfx.backdrop(&self.slots[index].visual) } else { None };
         let slot = &mut self.slots[index];
         let mut cx = ModuleCx {
             hwnd: self.hwnd,
@@ -589,6 +599,7 @@ impl App {
             badge_dirty: &mut self.badge_dirty,
             caption: &mut self.caption,
             caption_dirty: &mut self.caption_dirty,
+            backdrop,
         };
         slot.module.event(event, &mut cx);
     }
@@ -615,6 +626,7 @@ impl App {
             badge_dirty: &mut self.badge_dirty,
             caption: &mut self.caption,
             caption_dirty: &mut self.caption_dirty,
+            backdrop: None,
         };
         slot.module.receive(data, &mut cx);
         self.flush()

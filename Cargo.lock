@@ -13,6 +13,7 @@ dependencies = [
  "ovelo-claude",
  "ovelo-clock",
  "ovelo-ime",
+ "ovelo-lyrics",
  "ovelo-media",
  "ovelo-memo",
  "ovelo-notifications",
@@ -79,6 +80,15 @@ version = "0.1.3"
 dependencies = [
  "ovelo-api",
  "windows",
+]
+
+[[package]]
+name = "ovelo-lyrics"
+version = "0.1.3"
+dependencies = [
+ "ovelo-api",
+ "windows",
+ "windows-numerics",
 ]
 
 [[package]]

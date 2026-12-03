@@ -1,0 +1,125 @@
+//! 用 WinHTTP 對 lrclib.net 送一個 GET（系統內建，不引入 HTTP crate）。只在背景執行緒呼叫，會阻塞到有結果或逾時。
+
+use windows::Win32::Networking::WinHttp::{
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_QUERY_FLAG_NUMBER,
+    WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    WinHttpSetTimeouts,
+};
+use windows::core::{HSTRING, PCWSTR, w};
+
+const HOST: &str = "lrclib.net";
+/// 回應最多讀這麼多（歌詞通常 < 20 KB），避免異常回應吃掉記憶體。
+const MAX_BODY: usize = 512 * 1024;
+
+pub enum Reply {
+    Ok(String),
+    NotFound,
+    /// 網路錯誤、逾時、伺服器錯誤：不快取，下次再試。
+    Failed,
+}
+
+/// 關閉時自動釋放的 WinHTTP handle。
+struct Handle(*mut core::ffi::c_void);
+
+impl Drop for Handle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+}
+
+pub fn get(path: &str) -> Reply {
+    unsafe { get_inner(path) }.unwrap_or(Reply::Failed)
+}
+
+unsafe fn get_inner(path: &str) -> Option<Reply> {
+    unsafe {
+        // LRCLIB 希望用戶端帶上能辨識的 User-Agent
+        let session = Handle(WinHttpOpen(
+            w!("Ovelo (https://github.com/doraeyi/Ovelo)"),
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            0,
+        ));
+        if session.0.is_null() {
+            return None;
+        }
+        // 解析、連線、送出、接收各 10 秒
+        WinHttpSetTimeouts(session.0, 10_000, 10_000, 10_000, 10_000).ok()?;
+        let connect = Handle(WinHttpConnect(session.0, &HSTRING::from(HOST), 443, 0));
+        if connect.0.is_null() {
+            return None;
+        }
+        let request = Handle(WinHttpOpenRequest(
+            connect.0,
+            w!("GET"),
+            &HSTRING::from(path),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            std::ptr::null(),
+            WINHTTP_OPEN_REQUEST_FLAGS(WINHTTP_FLAG_SECURE.0),
+        ));
+        if request.0.is_null() {
+            return None;
+        }
+        WinHttpSendRequest(request.0, None, None, 0, 0, 0).ok()?;
+        WinHttpReceiveResponse(request.0, std::ptr::null_mut()).ok()?;
+
+        let mut status: u32 = 0;
+        let mut len = size_of::<u32>() as u32;
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some(&mut status as *mut u32 as *mut _),
+            &mut len,
+            std::ptr::null_mut(),
+        )
+        .ok()?;
+        match status {
+            200 => {}
+            404 => return Some(Reply::NotFound),
+            _ => return None,
+        }
+
+        let mut body = Vec::with_capacity(16 * 1024);
+        loop {
+            let mut avail = 0u32;
+            WinHttpQueryDataAvailable(request.0, &mut avail).ok()?;
+            if avail == 0 {
+                break;
+            }
+            if body.len() + avail as usize > MAX_BODY {
+                return None;
+            }
+            let start = body.len();
+            body.resize(start + avail as usize, 0);
+            let mut read = 0u32;
+            WinHttpReadData(request.0, body[start..].as_mut_ptr().cast(), avail, &mut read).ok()?;
+            body.truncate(start + read as usize);
+            if read == 0 {
+                break;
+            }
+        }
+        String::from_utf8(body).ok().map(Reply::Ok)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// 實際連到 lrclib.net（需要網路），預設不跑：`cargo test -p ovelo-lyrics -- --ignored`
+    #[test]
+    #[ignore]
+    fn fetches_from_lrclib() {
+        let path = crate::logic::query_path("Coldplay", "Yellow", "", 266_000);
+        match super::get(&path) {
+            super::Reply::Ok(body) => assert!(matches!(crate::logic::parse_response(&body), crate::logic::Found::Synced(_))),
+            _ => panic!("抓不到"),
+        }
+    }
+}
