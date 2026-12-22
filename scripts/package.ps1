@@ -64,6 +64,9 @@ if (-not $NoBuild) {
 }
 foreach ($exe in $exes) {
     if (-not (Test-Path (Join-Path $release $exe))) { throw "找不到 $release\$exe，請先編譯（或拿掉 -NoBuild）" }
+    # 沒裝過 Visual C++ 可轉散發套件的電腦沒有這個 DLL，ovelo.exe 會打不開（見 .cargo/config.toml）
+    $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Join-Path $release $exe)))
+    if ($text -match 'vcruntime140') { throw "$exe 需要 vcruntime140.dll。請確認 .cargo\config.toml 的 crt-static 有生效（環境變數 RUSTFLAGS 會蓋掉它），再重新編譯" }
 }
 
 # ── 組出資料夾 ──

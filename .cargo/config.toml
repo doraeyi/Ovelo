@@ -1,0 +1,4 @@
+# 把 C 執行階段（vcruntime140.dll、UCRT）連結進執行檔：沒裝過 Visual C++ 可轉散發套件的電腦，解壓縮就能執行。
+# 大小與記憶體的實測見 docs/decisions.md。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
