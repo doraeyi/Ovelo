@@ -187,7 +187,6 @@ fn push_inbound(item: Inbound, notify_main: &impl Fn()) {
     notify_main();
 }
 
-/// 已建立、還沒開始服務的管道。
 /// 目前有放進模式的模組 id。背景執行緒回應請求時用：模組沒啟用時，資料送到了也沒有作用，要讓對方知道。
 static ENABLED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
@@ -207,6 +206,7 @@ fn send_reply(enabled: &[String], module: &str) -> String {
     }
 }
 
+/// 已建立、還沒開始服務的管道。
 pub struct Server(isize);
 
 /// 建立管道。已經有 Ovelo 在執行時回傳 None（呼叫端應直接結束）。
