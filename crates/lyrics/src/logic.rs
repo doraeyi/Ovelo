@@ -103,6 +103,43 @@ pub fn timeline_ms(start: i64, end: i64, position: i64, updated: i64, now: i64, 
     ((pos / TICKS_PER_MS as f64) as u64, (dur / TICKS_PER_MS) as u64)
 }
 
+/// 一個字大約多寬（以字級為 1）。只用來決定要不要折行，不必精確；寧可高估，折行總比截掉好。
+fn em(c: char) -> f32 {
+    match c {
+        ' ' | 'i' | 'j' | 'l' | 'I' | 'f' | 't' | 'r' | '.' | ',' | '\'' | '’' | '!' | '(' | ')' => 0.36,
+        'm' | 'w' | 'M' | 'W' => 0.92,
+        'A'..='Z' => 0.7,
+        _ if (c as u32) < 0x2E80 => 0.58,
+        _ => 1.0,
+    }
+}
+
+/// 一行放不下（超過 `max_em` 個字級寬）時，回傳在哪個位元組折成兩行；放得下時回傳 None。
+/// 折在最接近中間的空白，或中日韓文字的前面；都沒有就不折。
+pub fn wrap_at(text: &str, max_em: f32) -> Option<usize> {
+    let total: f32 = text.chars().map(em).sum();
+    if total <= max_em {
+        return None;
+    }
+    let (mut x, mut prev) = (0.0, ' ');
+    let mut best: Option<(f32, usize)> = None;
+    for (i, c) in text.char_indices() {
+        // 標點不放在行首
+        let cjk = is_cjk(c) && !matches!(c, '\u{3000}'..='\u{303F}');
+        if i > 0 && !matches!(prev, '「' | '『' | '（' | '(') && (c == ' ' || prev == '\u{3000}' || cjk) {
+            let off = (x - total / 2.0).abs();
+            // 有空白時優先折在空白：中文歌詞的空白就是換氣的地方
+            let off = if c == ' ' || prev == ' ' || prev == '\u{3000}' { off - max_em * 0.2 } else { off };
+            if best.is_none_or(|(b, _)| off < b) {
+                best = Some((off, i));
+            }
+        }
+        x += em(c);
+        prev = c;
+    }
+    best.map(|(_, i)| i)
+}
+
 /// 在 `w × h` 的圖片中央裁出 `tw : th` 比例的最大矩形，回傳 (x, y, 寬, 高)。圖片是空的時回傳 None。
 pub fn center_crop(w: u32, h: u32, tw: u32, th: u32) -> Option<(u32, u32, u32, u32)> {
     if w == 0 || h == 0 || tw == 0 || th == 0 {
@@ -372,6 +409,20 @@ mod tests {
         assert_eq!(center_crop(1280, 720, 640, 168), Some((0, 192, 1280, 336)));
         assert_eq!(center_crop(1000, 100, 640, 168), Some((310, 0, 380, 100)));
         assert_eq!(center_crop(0, 10, 640, 168), None);
+    }
+
+    #[test]
+    fn wraps_long_lines_near_the_middle() {
+        let cut = |s: &'static str| wrap_at(s, 18.0).map(|i| (s[..i].trim(), s[i..].trim()));
+        assert_eq!(cut("短短一句"), None);
+        assert_eq!(cut("Is this the real life?"), None);
+        assert_eq!(cut("I see a little silhouetto of a man, Scaramouche"), Some(("I see a little silhouetto", "of a man, Scaramouche")));
+        assert_eq!(cut("你是我的眼帶我領略四季的變換 你是我的眼帶我穿越擁擠的人潮"), Some(("你是我的眼帶我領略四季的變換", "你是我的眼帶我穿越擁擠的人潮")));
+        let (a, b) = cut("沒有空白也沒有標點的一長串中文歌詞要從中間折開來").unwrap();
+        assert!(a.chars().count().abs_diff(b.chars().count()) <= 1);
+        let (_, b) = cut("這一句前半部分剛好十一字，標點不可以跑到第二行的開頭喔").unwrap();
+        assert!(!b.starts_with('，'));
+        assert_eq!(cut("Aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), None, "沒有地方可以折");
     }
 
     #[test]
