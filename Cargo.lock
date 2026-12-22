@@ -20,6 +20,7 @@ dependencies = [
  "ovelo-notifications",
  "ovelo-outlook",
  "ovelo-privacy",
+ "ovelo-resume",
  "ovelo-shelf",
  "ovelo-timer",
  "ovelo-widget",
@@ -137,6 +138,14 @@ dependencies = [
 
 [[package]]
 name = "ovelo-privacy"
+version = "0.1.3"
+dependencies = [
+ "ovelo-api",
+ "windows",
+]
+
+[[package]]
+name = "ovelo-resume"
 version = "0.1.3"
 dependencies = [
  "ovelo-api",

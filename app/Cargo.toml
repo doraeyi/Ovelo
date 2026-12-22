@@ -29,6 +29,7 @@ ovelo-timer = { path = "../crates/timer" }
 ovelo-alarm = { path = "../crates/alarm" }
 ovelo-clipboard = { path = "../crates/clipboard" }
 ovelo-shelf = { path = "../crates/shelf" }
+ovelo-resume = { path = "../crates/resume" }
 # 實作 COM 介面（IDropTarget、IDropSource）用的 #[implement] 巨集展開後會參考 windows_core；windows 本來就依賴它，執行檔不會變大
 windows-core = { version = "0.62", default-features = false }
 windows-numerics = { version = "0.3", default-features = false }
