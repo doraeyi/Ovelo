@@ -11,16 +11,18 @@
 //! 4. 行程執行檔是 `LINE.exe`
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, channel};
 
 use ovelo_api::Waker;
-use windows::Win32::Foundation::{CloseHandle, HWND};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EVENT_OBJECT_SHOW, GetClassNameW, GetMessageW, GetWindowTextW, GetWindowThreadProcessId, MSG,
+    EVENT_OBJECT_SHOW, GetClassNameW, GetMessageW, GetWindowTextW, GetWindowThreadProcessId, MSG, PM_NOREMOVE,
+    PeekMessageW, PostThreadMessageW, WM_QUIT,
 };
 use windows::core::PWSTR;
 
@@ -31,7 +33,8 @@ const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
 
 /// 偵測到幾次 LINE 彈出視窗（只增不減）。主執行緒記住上次看到的值，比對就知道有沒有新的。
 static COUNT: AtomicU32 = AtomicU32::new(0);
-static WAKER: OnceLock<Waker> = OnceLock::new();
+/// 目前的通知列模組。使用者把模組拿掉再加回來時是新的模組，要換成新的。
+static WAKER: Mutex<Option<Waker>> = Mutex::new(None);
 /// 最後一次看到的 LINE.exe 完整路徑，點通知時用它把 LINE 叫到前景。
 static EXE: Mutex<String> = Mutex::new(String::new());
 
@@ -43,20 +46,43 @@ pub fn exe_path() -> String {
     EXE.lock().map(|s| s.clone()).unwrap_or_default()
 }
 
-/// 啟動監看執行緒。整個行程只會啟動一次。
-pub fn start(waker: Waker) {
-    if WAKER.set(waker).is_err() {
-        return;
+/// 監看中：丟掉就停止（模組被移除、或設定關掉 LINE 提示），執行緒結束、不再被新視窗叫醒。
+pub struct Watch {
+    /// 監看執行緒準備好收訊息後送來自己的編號。
+    ready: Receiver<u32>,
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        // 執行緒一開始就會送出編號，幾乎不會等；建立失敗時送出端已經丟掉，立刻回傳錯誤
+        if let Ok(thread) = self.ready.recv() {
+            unsafe {
+                let _ = PostThreadMessageW(thread, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+        }
     }
-    let _ = std::thread::Builder::new().name("ovelo-line".into()).stack_size(64 * 1024).spawn(|| unsafe {
+}
+
+/// 啟動監看執行緒，之後通知 `waker`。同時只會有一個通知列模組。
+pub fn start(waker: Waker) -> Watch {
+    if let Ok(mut w) = WAKER.lock() {
+        *w = Some(waker);
+    }
+    let (tx, ready) = channel();
+    let _ = std::thread::Builder::new().name("ovelo-line".into()).stack_size(64 * 1024).spawn(move || unsafe {
+        let mut msg = MSG::default();
+        // 先建立訊息佇列，之後送來的 WM_QUIT 才收得到
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+        let _ = tx.send(GetCurrentThreadId());
         let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
         let hook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(on_show), 0, 0, flags);
         if hook.is_invalid() {
             return;
         }
-        let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {}
+        let _ = UnhookWinEvent(hook);
     });
+    Watch { ready }
 }
 
 unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _: u32, hwnd: HWND, id_object: i32, _: i32, _: u32, _: u32) {
@@ -80,7 +106,9 @@ unsafe extern "system" fn on_show(_: HWINEVENTHOOK, _: u32, hwnd: HWND, id_objec
         *exe = path;
     }
     COUNT.fetch_add(1, Ordering::AcqRel);
-    if let Some(w) = WAKER.get() {
+    if let Ok(w) = WAKER.lock()
+        && let Some(w) = *w
+    {
         w.wake();
     }
 }
