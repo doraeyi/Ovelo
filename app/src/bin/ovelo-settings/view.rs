@@ -771,14 +771,14 @@ impl View {
             }
             Control::Text => return false,
             Control::Alarm { slot, mut times, mut count } => {
-                let Some(k) = alarm_hit(x - r.x) else { return false };
                 if slot >= count {
-                    if !(3..7).contains(&k) {
+                    if !alarm_add_hit(x - r.x) {
                         return false;
                     }
                     times[count] = 7 * 60;
                     count += 1;
                 } else {
+                    let Some(k) = alarm_hit(x - r.x) else { return false };
                     let Some(m) = alarm_step(times[slot], k) else {
                         if k != 6 {
                             return false;
@@ -1022,8 +1022,10 @@ impl View {
                             if !r.contains(x, y) {
                                 continue;
                             }
+                            if slot >= count {
+                                return alarm_add_hit(x - r.x).then(|| "新增一個鬧鐘（每天 07:00，再調整時間）".into());
+                            }
                             let tip = match alarm_hit(x - r.x)? {
-                                _ if slot >= count => "新增一個鬧鐘（每天 07:00，再調整時間）",
                                 0 => "早一小時",
                                 2 => "晚一小時",
                                 3 => "早 5 分鐘",
@@ -1381,6 +1383,11 @@ fn alarm_hit(dx: f32) -> Option<usize> {
     (0..7).find(|&k| (alarm_cell(k)..alarm_cell(k) + 28.0).contains(&dx))
 }
 
+/// 「＋ 新增」是一整塊按鈕，蓋住「− 分 ＋」和「刪除」的位置，中間的空隙也要點得到。
+fn alarm_add_hit(dx: f32) -> bool {
+    (alarm_cell(3)..ALARM_W).contains(&dx)
+}
+
 /// 鬧鐘控制項第 `k` 格按下後的新時間（一天中的第幾分鐘）；不是 ± 格就回傳 None。
 /// 小時循環（23 → 0），分鐘以 5 分鐘為一格循環、不進位到小時。
 fn alarm_step(m: u16, k: usize) -> Option<u16> {
@@ -1446,6 +1453,9 @@ mod tests {
         assert_eq!(alarm_cell(6) + 28.0, ALARM_W);
         assert_eq!(alarm_hit(3.0 * 28.0 + ALARM_GAP / 2.0), None, "小時和分鐘中間的空隙");
         assert_eq!((alarm_hit(-1.0), alarm_hit(ALARM_W)), (None, None));
+        // 「＋ 新增」整塊都點得到，包含刪除鈕左邊的空隙
+        assert!(alarm_add_hit(alarm_cell(3)) && alarm_add_hit(alarm_cell(6) - ALARM_GAP / 2.0) && alarm_add_hit(ALARM_W - 1.0));
+        assert!(!alarm_add_hit(alarm_cell(3) - 1.0) && !alarm_add_hit(ALARM_W));
         assert_eq!(alarm_step(7 * 60 + 30, 0), Some(6 * 60 + 30));
         assert_eq!(alarm_step(30, 0), Some(23 * 60 + 30), "0 點往前是 23 點");
         assert_eq!(alarm_step(23 * 60, 2), Some(0));
