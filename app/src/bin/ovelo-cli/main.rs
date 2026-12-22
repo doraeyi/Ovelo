@@ -87,23 +87,31 @@ fn parse_args(args: &[String]) -> Result<Request, String> {
                 return Err(format!("外掛名稱「{name}」只能用小寫英文、數字和 -"));
             }
             let mut body = String::new();
+            let mut danger = None;
             let mut rest = args[2..].iter();
             while let Some(a) = rest.next() {
                 let key = match a.as_str() {
                     "--danger" => {
-                        body.push_str("danger = true\n");
+                        danger = Some(true);
                         continue;
                     }
                     "--text" | "--sub" | "--title" | "--badge" | "--notify" | "--value" => &a[2..],
                     s => return Err(format!("不認得的選項 {s}")),
                 };
                 let v = rest.next().ok_or(format!("{a} 後面要接值"))?;
+                if key == "text" {
+                    // 新的主要內容沒說是警示就回到一般顏色：上次「失敗」的紅色不會留到這次「通過」
+                    danger = danger.or(Some(false));
+                }
                 if key == "value" {
                     let n: f64 = v.parse().map_err(|_| format!("--value 的值「{v}」不是數字"))?;
                     body.push_str(&format!("value = {n:?}\n"));
                 } else {
                     body.push_str(&format!("{key} = {}\n", ipc::toml_string(v)));
                 }
+            }
+            if let Some(d) = danger {
+                body.push_str(&format!("danger = {d}\n"));
             }
             if body.is_empty() {
                 return Err("widget 至少要給一個選項，例如 --text".into());
@@ -291,6 +299,19 @@ mod tests {
         assert_eq!(data.str("text"), Ok(Some("37%")));
         assert_eq!(data.float("value"), Ok(Some(0.37)));
         assert_eq!(data.bool("danger"), Ok(Some(true)));
+        // 新的內容沒加 --danger 就回到一般顏色；只更新進度或說明時顏色不變
+        for (options, danger) in [
+            (&["--text", "通過"][..], Some(false)),
+            (&["--danger", "--text", "失敗"], Some(true)),
+            (&["--text", "失敗", "--danger"], Some(true)),
+            (&["--value", "0.5", "--sub", "一半"], None),
+            (&["--danger"], Some(true)),
+        ] {
+            let Ok(Request::Send { data, .. }) = parse_args(&args(&[&["widget", "cpu"], options].concat())) else {
+                panic!("{options:?}")
+            };
+            assert_eq!(data.bool("danger").unwrap(), danger, "{options:?}");
+        }
         assert!(parse_args(&args(&["widget", "Bad", "--text", "x"])).is_err());
         assert!(parse_args(&args(&["widget", "cpu"])).is_err());
     }
