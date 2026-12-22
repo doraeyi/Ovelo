@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::RemoteDesktop::{NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification};
 use windows::Win32::System::SystemInformation::GetTickCount64;
-use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
@@ -201,12 +201,17 @@ fn foreground() -> Front {
         if ex & WS_EX_APPWINDOW.0 == 0 && ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0 {
             return Front::Other;
         }
+        // 自己的對話方塊不算；而且讀自己行程的標題要等主執行緒回應，主執行緒又可能在等這裡的鎖
+        let pid = pid(hwnd);
+        if pid == GetCurrentProcessId() {
+            return Front::Other;
+        }
         let mut cloaked = 0u32;
         let ok = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut cloaked).cast(), size_of::<u32>() as u32);
         if (ok.is_ok() && cloaked != 0) || GetWindowTextLengthW(hwnd) == 0 {
             return Front::Other;
         }
-        Front::Work(Win { hwnd: hwnd.0 as isize, pid: pid(hwnd) })
+        Front::Work(Win { hwnd: hwnd.0 as isize, pid })
     }
 }
 
