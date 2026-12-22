@@ -232,6 +232,17 @@ fn read_source() -> Result<String, String> {
     }
 }
 
+/// 存檔：先寫到旁邊再換過去。直接覆寫會先把檔案清空，這時當機就整份不見；
+/// 本體剛好在那一瞬間讀到的話，也會以為設定全部是預設值。
+fn save_source(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    // 設定檔可能是連結（例如放在同步資料夾）：換掉連結指到的檔案，不是連結本身
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
 /// 可不可以在 `now` 上面寫入。`seen` 是畫面顯示的那一份：不一樣就代表使用者在別的地方改過，
 /// 照畫面寫回去會蓋掉他改的；語法有錯時畫面上的內容不是檔案裡的，也不能寫。
 fn may_write(now: &str, seen: &str) -> Result<(), String> {
@@ -1322,7 +1333,7 @@ impl View {
         for (section, key, text) in values {
             src = edit::set_raw(&src, section, key, text);
         }
-        if let Err(e) = std::fs::write(config::path(), src) {
+        if let Err(e) = save_source(&config::path(), &src) {
             self.errors = vec![format!("存不了設定檔：{e}")];
             return;
         }
@@ -1346,7 +1357,7 @@ impl View {
             ];
             src = edit::add_section(&src, &format!("page.p{}", i + 1), &entries);
         }
-        if let Err(e) = std::fs::write(config::path(), src) {
+        if let Err(e) = save_source(&config::path(), &src) {
             self.errors = vec![format!("存不了設定檔：{e}")];
             return;
         }
@@ -1462,6 +1473,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn saving_replaces_the_file_in_one_step() {
+        let dir = std::env::temp_dir().join(format!("ovelo-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.toml");
+        save_source(&p, "a = 1\n").unwrap(); // 還沒有檔案
+        save_source(&p, "a = 2\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "a = 2\n");
+        {
+            // 換不過去（別的程式不讓人取代）：舊的內容完整留著，也不留下暫存檔
+            use std::os::windows::fs::OpenOptionsExt as _;
+            let _held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&p).unwrap();
+            assert!(save_source(&p, "a = 3\n").is_err());
+        }
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "a = 2\n");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
