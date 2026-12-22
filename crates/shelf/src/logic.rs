@@ -37,11 +37,37 @@ pub struct Item {
     pub id: u32,
     pub path: PathBuf,
     pub name: String,
-    /// 所在資料夾。
+    /// 所在資料夾（畫面用，太長時只留最後幾層，見 [`short_dir`]）。
     pub dir: String,
     /// 完整路徑（提示用）。
     pub full: String,
     pub status: Status,
+}
+
+/// 資料夾那一行大約放得下的寬度（英數字算 1，中文算 2）。
+const DIR_UNITS: usize = 32;
+
+fn units(s: &str) -> usize {
+    s.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
+}
+
+/// 太長的路徑只留最後幾層。開頭通常都是 `C:\Users\…`，看不出檔案在哪；完整路徑在提示裡。
+fn short_dir(dir: &str) -> String {
+    if units(dir) <= DIR_UNITS {
+        return dir.to_owned();
+    }
+    // 至少留最後一層；「…\」佔 3
+    let mut start = dir.trim_end_matches('\\').rfind('\\').map_or(0, |i| i + 1);
+    if start == 0 {
+        return dir.to_owned();
+    }
+    while let Some(i) = dir[..start - 1].rfind('\\') {
+        if units(&dir[i + 1..]) + 3 > DIR_UNITS {
+            break;
+        }
+        start = i + 1;
+    }
+    format!("…\\{}", &dir[start..])
 }
 
 /// 置物架的清單，新的在前面。只有路徑：這裡的任何操作都不會動到檔案。
@@ -89,7 +115,7 @@ impl List {
                     self.next = self.next.wrapping_add(1);
                     // 磁碟根目錄沒有檔名，用整個路徑
                     let name = path.file_name().map_or_else(|| full.clone(), |n| n.to_string_lossy().into_owned());
-                    let dir = path.parent().map(|d| d.display().to_string()).unwrap_or_default();
+                    let dir = path.parent().map(|d| short_dir(&d.display().to_string())).unwrap_or_default();
                     Item { id: self.next, name, dir, full, path, status: Status::Checking }
                 }
             };
@@ -197,6 +223,18 @@ pub fn hit(x: f32, y: f32, shown: usize) -> Option<Hit> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_folders_keep_the_last_levels() {
+        assert_eq!(short_dir(r"D:\工作\報告"), r"D:\工作\報告");
+        assert_eq!(short_dir(r"C:\Users\someone\Documents\2026\客戶資料"), r"…\Documents\2026\客戶資料");
+        assert_eq!(short_dir(r"\\server\share\department\projects\q4"), r"…\share\department\projects\q4");
+        // 只有一層就很長：不會變成空的，畫面自己截尾
+        let long = "很長的資料夾名稱".repeat(4);
+        assert_eq!(short_dir(&format!(r"C:\{long}")), format!(r"…\{long}"));
+        assert_eq!(short_dir(&long), long);
+        assert_eq!(short_dir(""), "");
+    }
 
     fn paths(list: &[&str]) -> Vec<PathBuf> {
         list.iter().map(PathBuf::from).collect()
