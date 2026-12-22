@@ -210,6 +210,10 @@ impl App {
         if self.view.commit_text(key, &text) {
             self.edit_key = None; // 重新讀取後的內容
             self.after_change();
+        } else {
+            // 沒有改（例如模式名稱不可以是空的）：輸入框放回實際的名稱，不要留著沒存的內容
+            self.edit_key = None;
+            self.place_edit();
         }
     }
 
