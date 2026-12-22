@@ -416,8 +416,8 @@ mod tests {
         let cut = |s: &'static str| wrap_at(s, 18.0).map(|i| (s[..i].trim(), s[i..].trim()));
         assert_eq!(cut("短短一句"), None);
         assert_eq!(cut("Is this the real life?"), None);
-        assert_eq!(cut("I see a little silhouetto of a man, Scaramouche"), Some(("I see a little silhouetto", "of a man, Scaramouche")));
-        assert_eq!(cut("你是我的眼帶我領略四季的變換 你是我的眼帶我穿越擁擠的人潮"), Some(("你是我的眼帶我領略四季的變換", "你是我的眼帶我穿越擁擠的人潮")));
+        assert_eq!(cut("The window I left open is still waiting, take me back"), Some(("The window I left open is", "still waiting, take me back")));
+        assert_eq!(cut("自己編的第一段測試文字放在這裡 自己編的第二段測試文字也在這裡"), Some(("自己編的第一段測試文字放在這裡", "自己編的第二段測試文字也在這裡")));
         let (a, b) = cut("沒有空白也沒有標點的一長串中文歌詞要從中間折開來").unwrap();
         assert!(a.chars().count().abs_diff(b.chars().count()) <= 1);
         let (_, b) = cut("這一句前半部分剛好十一字，標點不可以跑到第二行的開頭喔").unwrap();
