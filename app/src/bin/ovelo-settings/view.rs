@@ -1443,17 +1443,6 @@ mod tests {
     }
 
     #[test]
-    fn theme_names_stay_readable() {
-        let light = (0x1A1A1E, 0xF4F4F6);
-        for (name, colors) in THEMES {
-            assert_eq!(readable_on(colors[0], light.0, light.1), Color::Background, "淺色配色：{name}");
-            for (_, own) in THEMES {
-                assert_eq!(readable_on(colors[0], own[2], own[0]), Color::Text, "深色配色：{name}");
-            }
-        }
-    }
-
-    #[test]
     fn alarm_steps_wrap() {
         assert_eq!(alarm_step(7 * 60 + 30, 0), Some(6 * 60 + 30));
         assert_eq!(alarm_step(30, 0), Some(23 * 60 + 30), "0 點往前是 23 點");
@@ -1463,6 +1452,17 @@ mod tests {
         assert_eq!(alarm_step(7 * 60 + 7, 3), Some(7 * 60 + 5), "不是 5 的倍數時先對齊");
         assert_eq!(alarm_step(7 * 60 + 7, 5), Some(7 * 60 + 10));
         assert_eq!(alarm_step(7 * 60, 1), None);
+    }
+
+    #[test]
+    fn theme_names_stay_readable() {
+        let light = (0x1A1A1E, 0xF4F4F6);
+        for (name, colors) in THEMES {
+            assert_eq!(readable_on(colors[0], light.0, light.1), Color::Background, "淺色配色：{name}");
+            for (_, own) in THEMES {
+                assert_eq!(readable_on(colors[0], own[2], own[0]), Color::Text, "深色配色：{name}");
+            }
+        }
     }
 
     #[test]
