@@ -4,6 +4,8 @@
 mod config;
 mod corner;
 mod dashboard;
+mod drag;
+mod dragdrop;
 mod fullscreen;
 mod gfx;
 mod hotkey;
@@ -25,6 +27,7 @@ use windows::Win32::Graphics::Gdi::{
     CreateRectRgnIndirect, ScreenToClient, SetWindowRgn,
 };
 use windows::Win32::System::Com::CoIncrementMTAUsage;
+use windows::Win32::System::DataExchange::{AddClipboardFormatListener, RemoveClipboardFormatListener};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
@@ -84,6 +87,8 @@ const WM_APP_TRAY: u32 = WM_APP + 8;
 const WM_APP_DASH_CLICK: u32 = WM_APP + 9;
 /// 儀表板視窗收到滾輪（wParam、lParam 同 WM_MOUSEWHEEL）。
 const WM_APP_DASH_WHEEL: u32 = WM_APP + 10;
+/// 檔案拖進來（wParam 是 dragdrop::ENTER／LEAVE／DROP）。用 SendMessage 送，回傳非 0 代表接受。
+const WM_APP_DRAG: u32 = WM_APP + 20;
 /// 檔案總管重新啟動時系統廣播的訊息 id（執行時才知道），收到要重新註冊 AppBar。
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 /// 全螢幕期間累積的通知，離開後的摘要顯示多久。
@@ -231,6 +236,10 @@ impl Context for ModuleCx<'_> {
             *self.caption_dirty = true;
         }
     }
+
+    fn take_dropped_files(&mut self) -> Vec<std::path::PathBuf> {
+        dragdrop::take_dropped()
+    }
 }
 
 struct App {
@@ -289,6 +298,10 @@ struct App {
     page: usize,
     /// 目前頁面上的模組在 `slots` 裡的索引，依面板上的順序。和 `layout.slots` 一一對應。
     shown: Vec<usize>,
+    /// 是否已註冊剪貼簿監聽（有模組要 `Event::ClipboardChanged` 時才註冊）。
+    clipboard: bool,
+    /// 檔案拖進、拖出的狀態（見 drag.rs）。
+    drag: drag::State,
 }
 
 impl App {
@@ -331,6 +344,8 @@ impl App {
             dash: None,
             page: 0,
             shown: Vec::new(),
+            clipboard: false,
+            drag: drag::State::default(),
         };
         app.apply_config(config, errors, false)?;
         trace::mark("建立模組");
@@ -411,6 +426,7 @@ impl App {
             }
             self.flush()?;
             self.sync_dash()?;
+            self.sync_inputs();
         }
         Ok(())
     }
@@ -420,7 +436,31 @@ impl App {
     fn start_modules(&mut self) -> Result<()> {
         self.dispatch_all(Event::Hidden);
         self.flush()?;
+        self.sync_inputs();
         self.sync_dash()
+    }
+
+    /// 只在有模組需要時才向系統註冊（剪貼簿監聽、檔案拖放），不需要了就取消。啟動後與模組清單改變時呼叫。
+    fn sync_inputs(&mut self) {
+        let want = self.slots.iter().any(|s| s.module.watches_clipboard());
+        if want != self.clipboard {
+            let done = unsafe {
+                if want { AddClipboardFormatListener(self.hwnd) } else { RemoveClipboardFormatListener(self.hwnd) }
+            };
+            if done.is_ok() {
+                self.clipboard = want;
+            }
+        }
+        self.sync_drop_target();
+    }
+
+    fn on_clipboard(&mut self) -> Result<()> {
+        for i in 0..self.slots.len() {
+            if self.slots[i].module.watches_clipboard() {
+                self.dispatch(i, Event::ClipboardChanged);
+            }
+        }
+        self.flush()
     }
 
     fn reload_config(&mut self) -> Result<()> {
@@ -1217,6 +1257,7 @@ impl App {
         }
         self.expand_pending = false;
         self.tracking_mouse = false;
+        self.cancel_drag();
         // 停留型的活動（例如「Claude 需要你回應」）使用者還沒看到，不能因為進入全螢幕就消失：算進延後的通知裡。
         // 一般活動時間到本來就會消失，直接收掉。
         if let Some(a) = self.activity.take().filter(|a| a.sticky) {
@@ -1480,6 +1521,10 @@ impl App {
     fn on_mouse_leave(&mut self) {
         self.tracking_mouse = false;
         self.clear_tip();
+        // 拖曳檔案期間不收合；結束時 settle_mouse 會再判斷一次
+        if self.drag.active() {
+            return;
+        }
         if self.expand_pending {
             self.expand_pending = false;
             self.kill_timer(TIMER_EXPAND);
@@ -1494,6 +1539,7 @@ impl App {
         match id {
             TIMER_EXPAND => {
                 self.expand_pending = false;
+                self.show_drop_page()?;
                 self.expand()
             }
             TIMER_COLLAPSE => self.collapse(),
@@ -1532,16 +1578,28 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         // 只在需要的分支才取得 &mut App，避免系統同步送來的訊息造成重入。
         match msg {
-            WM_MOUSEMOVE => (*app).on_mouse_move(lp),
+            WM_MOUSEMOVE => {
+                (*app).on_mouse_move(lp);
+                let files = (*app).drag_start(wp, lp);
+                if !files.is_empty() {
+                    // 拖曳期間 OLE 自己跑訊息迴圈，會重新進到這個 wndproc：這裡不能留著 &mut App
+                    dragdrop::drag_out(&files);
+                    (*app).on_drag_out_done();
+                }
+            }
+            WM_LBUTTONDOWN => (*app).on_press(lp),
+            WM_APP_DRAG => return LRESULT(isize::from((*app).on_drag(wp.0))),
             WM_HOTKEY if wp.0 as i32 == hotkey::ID => check(hwnd, (*app).on_hotkey()),
             WM_MOUSELEAVE => (*app).on_mouse_leave(),
-            WM_LBUTTONUP => check(hwnd, (*app).on_click(lp)),
+            WM_LBUTTONUP if (*app).on_release() => check(hwnd, (*app).on_click(lp)),
+            WM_LBUTTONUP => {}
             WM_MOUSEWHEEL => check(hwnd, (*app).on_wheel(wp, lp)),
             WM_TIMER => check(hwnd, (*app).on_timer(wp.0)),
             WM_APP_WAKE => {
                 (*app).dispatch_token(wp.0, Event::Wake);
                 check(hwnd, (*app).flush());
             }
+            WM_CLIPBOARDUPDATE => check(hwnd, (*app).on_clipboard()),
             WM_APP_CONFIG => {
                 SetTimer(Some(hwnd), TIMER_CONFIG, CONFIG_DEBOUNCE_MS, None);
             }
@@ -1604,6 +1662,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let _ = PostMessageW(Some(hwnd), WM_APP_RECOVER, WPARAM(0), LPARAM(0));
             }
             WM_DESTROY => {
+                (*app).close_drop_target();
                 tray::remove(hwnd);
                 let _ = (*app).close_dash_window();
                 if (*app).appbar {

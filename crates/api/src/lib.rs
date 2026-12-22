@@ -16,6 +16,8 @@ pub mod json;
 pub use canvas::{Align, Canvas, Color, Image, RING_SEGMENTS, Rect, Resources, Size, TextStyle, Theme, rgb};
 pub use config::{Table, Value};
 
+use std::path::PathBuf;
+
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -38,6 +40,13 @@ pub enum Event {
     /// 滑鼠在模組範圍內滾動滾輪（只在面板展開時）。座標為模組內的 DIP。
     /// `notches`：滾了幾格，往上（遠離使用者）為正，觸控板可能有小數。
     Wheel { x: f32, y: f32, notches: f32 },
+    /// 系統剪貼簿的內容變了（只送給 [`Module::watches_clipboard`] 回傳 true 的模組，收合時也會送）。
+    /// 內容要自己在背景執行緒讀：剪貼簿可能被其他程式占用，不可以在這裡等。
+    ClipboardChanged,
+    /// 使用者正拖著檔案停在膠囊或面板上（true）／離開或放下（false）。只送給 [`Module::accepts_files`] 的模組。
+    FilesHover(bool),
+    /// 檔案放下了，用 [`Context::take_dropped_files`] 取得路徑。面板還沒展開時也可能收到。
+    FilesDropped,
 }
 
 /// 模組透過它向核心提出要求。
@@ -76,6 +85,10 @@ pub trait Context {
     /// `placement`：在膠囊往下展開（`Capsule`，上面三點），或螢幕右下角另開的卡片（`BottomRight`）。
     /// 右下角卡片面板展開中也顯示、不被新的即時活動取代、點一下就收回；全螢幕期間同樣丟棄。
     fn show_rich_activity(&mut self, duration_ms: u32, placement: Placement);
+    /// 剛放下的檔案路徑（取走後就清空），在 [`Event::FilesDropped`] 裡呼叫。
+    fn take_dropped_files(&mut self) -> Vec<PathBuf> {
+        Vec::new()
+    }
 }
 
 /// 大型即時活動的大小（DIP）。核心保證視窗放得下；模組在 [`Module::draw_activity`] 裡以這個大小排版。
@@ -178,6 +191,25 @@ pub trait Module {
     /// 核心只在面板展開、滑鼠移動時呼叫，停留約半秒才顯示，所以這裡只做判斷、不要做重的事。預設沒有提示。
     fn tooltip(&self, _x: f32, _y: f32) -> Option<&str> {
         None
+    }
+
+    /// 要收到 [`Event::ClipboardChanged`] 時回傳 true。只要有一個模組要，核心才註冊剪貼簿監聽；
+    /// 沒有就完全不註冊。只在模組清單改變時問一次。
+    fn watches_clipboard(&self) -> bool {
+        false
+    }
+
+    /// 要接收拖進來的檔案時回傳 true。只要有一個模組要，核心才初始化 OLE 並註冊拖放；沒有就完全不碰。
+    /// 有多個時交給第一個。拖著檔案停在膠囊上會自動展開到有這個模組的模式，拖曳期間面板不收合。
+    fn accepts_files(&self) -> bool {
+        false
+    }
+
+    /// 使用者從模組內 `(x, y)`（按下的位置，DIP）開始拖曳時，要拖出去的檔案。空的代表這裡不能拖。
+    /// 核心用 OLE 拖曳交給目的程式，只提供「複製」與「建立連結」，不提供「搬移」，原檔不會被移走。
+    /// 只對 [`Module::accepts_files`] 的模組、在膠囊面板上有效（副螢幕儀表板上不能拖）。
+    fn drag_files(&self, _x: f32, _y: f32) -> Vec<PathBuf> {
+        Vec::new()
     }
 
     /// 面板上同一列的卡片等高（取最高的模組），比較矮的模組預設在卡片裡垂直置中。

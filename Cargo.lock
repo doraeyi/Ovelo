@@ -11,6 +11,7 @@ dependencies = [
  "ovelo-apps",
  "ovelo-bluetooth",
  "ovelo-claude",
+ "ovelo-clipboard",
  "ovelo-clock",
  "ovelo-ime",
  "ovelo-media",
@@ -18,10 +19,12 @@ dependencies = [
  "ovelo-notifications",
  "ovelo-outlook",
  "ovelo-privacy",
+ "ovelo-shelf",
  "ovelo-timer",
  "ovelo-widget",
  "windows",
  "windows-collections",
+ "windows-core",
  "windows-numerics",
 ]
 
@@ -63,6 +66,14 @@ name = "ovelo-claude"
 version = "0.1.3"
 dependencies = [
  "ovelo-api",
+]
+
+[[package]]
+name = "ovelo-clipboard"
+version = "0.1.3"
+dependencies = [
+ "ovelo-api",
+ "windows",
 ]
 
 [[package]]
@@ -116,6 +127,14 @@ dependencies = [
 
 [[package]]
 name = "ovelo-privacy"
+version = "0.1.3"
+dependencies = [
+ "ovelo-api",
+ "windows",
+]
+
+[[package]]
+name = "ovelo-shelf"
 version = "0.1.3"
 dependencies = [
  "ovelo-api",

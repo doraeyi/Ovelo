@@ -1,0 +1,29 @@
+[package]
+name = "ovelo-clipboard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ovelo 剪貼簿歷史模組"
+
+[lints]
+workspace = true
+
+[dependencies]
+ovelo-api = { path = "../api" }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    # 只有開了 persist 才會用到（DPAPI）
+    "Win32_Security_Cryptography",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+# examples/clipprobe.rs：在隔離的 window station 測試，不碰使用者的剪貼簿
+windows = { workspace = true, features = [
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_Threading",
+] }

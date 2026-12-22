@@ -3,7 +3,7 @@
 use ovelo_api::Module;
 
 /// 所有可用的模組 id（設定檔 `[modules] enabled` 能填的值）。
-pub const AVAILABLE: &[&str] = &["clock", "media", "claude", "ime", "apps", "bluetooth", "notifications", "memo", "outlook", "privacy", "timer", "alarm"];
+pub const AVAILABLE: &[&str] = &["clock", "media", "claude", "ime", "apps", "bluetooth", "notifications", "memo", "outlook", "privacy", "timer", "alarm", "clipboard", "shelf"];
 
 /// 設定頁上顯示的名稱與一句說明，順序就是設定頁的順序。新增模組時也要加在這裡（測試會檢查）。
 #[allow(dead_code)] // ovelo 本體用不到；設定程式（ovelo-settings）與測試用
@@ -12,6 +12,8 @@ pub const INFO: &[(&str, &str, &str)] = &[
     ("media", "音樂", "正在播放的歌曲、播放控制與音量"),
     ("notifications", "通知", "Windows 各程式的通知，可清除"),
     ("memo", "備忘錄", "待辦清單，點一下打勾；用記事本或 ovelo-cli memo 新增"),
+    ("clipboard", "剪貼簿", "最近複製的文字，點一下再複製；可以釘選、刪除。只放在記憶體，密碼管理員的內容不記錄"),
+    ("shelf", "置物架", "把檔案拖到膠囊上暫存，之後再拖出去；只記住位置，不搬移也不刪除原檔"),
     ("outlook", "Outlook 會議", "今天接下來的會議與倒數（傳統版 Outlook，需要開著）"),
     ("timer", "計時器", "倒數計時：5／15／25 分鐘或自訂（± 分鐘），可暫停；時間到提醒；膠囊右側顯示結束時刻"),
     ("alarm", "鬧鐘", "每天固定時間提醒並響鈴，收合時也會響；時間在模組選項設定"),
@@ -51,6 +53,8 @@ pub fn create(id: &str) -> Option<Box<dyn Module>> {
         "privacy" => Some(Box::new(ovelo_privacy::Privacy::new())),
         "timer" => Some(Box::new(ovelo_timer::Timer::new())),
         "alarm" => Some(Box::new(ovelo_alarm::Alarm::new())),
+        "clipboard" => Some(Box::new(ovelo_clipboard::Clipboard::new())),
+        "shelf" => Some(Box::new(ovelo_shelf::Shelf::new())),
         _ => None,
     }
 }

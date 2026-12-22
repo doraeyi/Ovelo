@@ -32,6 +32,13 @@ Ovelo 的每個功能（時鐘、音樂、Claude 用量、RustDesk…）都是�
 | `Wake` | 你的背景執行緒呼叫了 `Waker::wake()` | 從 channel 取結果、重繪 |
 | `Click { x, y }` | 在模組範圍內按左鍵 | 座標是模組內的 DIP |
 | `Wheel { x, y, notches }` | 面板展開時，滑鼠在模組上滾動滾輪 | `notches` 往上為正，觸控板會有小數，自己累積到整格再捲。範例見 `crates/notifications` |
+| `ClipboardChanged` | 系統剪貼簿變了，收合時也會送 | 只送給 `watches_clipboard()` 回傳 `true` 的模組；到背景執行緒讀內容。範例見 `crates/clipboard` |
+| `FilesHover(bool)`、`FilesDropped` | 使用者拖著檔案停在膠囊上／離開、放下 | 只送給 `accepts_files()` 回傳 `true` 的模組；放下時用 `cx.take_dropped_files()` 取路徑。範例見 `crates/shelf` |
+
+`match event` 最後請留一條 `_ => {}`：之後新增事件時，不用的模組不必跟著改。
+
+**檔案拖放**：`accepts_files()` 為 `true` 時核心才註冊 OLE 拖放；拖到收合的膠囊會自動展開到有這個模組的模式，拖曳期間面板不收合。
+實作 `drag_files(x, y)` 回傳路徑，使用者就能從那個位置把檔案拖到其他程式（只提供複製與連結，不提供搬移）。
 
 **副螢幕儀表板**（`[dashboard]`）上的模組一直算看得到：開啟儀表板時收到 `Shown`，之後收合面板不會收到 `Hidden`、計時器也不會被停掉，
 `request_redraw()` 後儀表板那一份會馬上重畫（面板那一份等展開才畫）。所以 `Shown` 可能連續收到兩次（儀表板與面板），要能重複處理；

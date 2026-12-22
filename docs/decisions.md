@@ -771,3 +771,37 @@ CLAUDE.md 第 3 節已加入「設定視窗」一段（使用者同意）。
 - 實際執行 release 版，用 `PrintWindow` 在跨分鐘前後各截一次圖：時鐘從 16:04 自動變成 16:05，等待的 11 秒內 CPU 用量是 0 ms。
 - 開窗時間和記憶體各量 3 次。
 - 注意：專案放在很深的暫存路徑時，`nsh test` 產生的檔案路徑會超過 260 字元，link.exe 會出現 LNK1104 錯誤。把 `CARGO_TARGET_DIR` 設到短一點的路徑就能解決。
+
+## 2026-12-22　剪貼簿歷史模組（`crates/clipboard`）
+
+**做了什麼**：核心在有模組要（`Module::watches_clipboard`）時才 `AddClipboardFormatListener`，收到 `WM_CLIPBOARDUPDATE` 就送 `Event::ClipboardChanged`；讀、寫、加密、存檔都在模組的一條背景執行緒（平常停在 `recv()`）。第一版只記文字：最近 30 則，另外最多釘選 10 則（釘選的不會被擠掉，所以要有自己的上限），單則最多 64 KB。內容最多約 40 × 64 KB = 2.5 MB。
+
+**太長的整則不記錄，不截斷**：截斷後再貼上會少一段而使用者不知道，比沒記錄更糟。
+
+**敏感內容**：打開剪貼簿後先看格式，再決定要不要碰內容。有 `ExcludeClipboardContentFromMonitorProcessing`、`Clipboard Viewer Ignore`，或 `CanIncludeInClipboardHistory` 為 0（或讀不到值）就略過。裝內容的型別不實作 `Debug`，避免不小心印進 log。
+
+**自己寫回的不重複記錄**：寫回時多放一個自己的格式 `Ovelo Clipboard History`，看到就略過。比「記住序號」可靠，沒有先後順序的問題。
+
+**打開剪貼簿一定要帶視窗**：`OpenClipboard(NULL)` 遇到對方也是用 NULL 打開時會「成功」，接著 `CloseClipboard` 把對方的關掉（實測）。讀取改用一個 message-only 視窗。寫入用另一個暫時的視窗、做完就銷毀：`EmptyClipboard` 後它會變成擁有者，別人清空剪貼簿時會同步送訊息給擁有者，而這條執行緒平常不處理訊息，留著會卡住對方。
+
+**存到磁碟**：`persist` 預設關。開啟時用 DPAPI（`CryptProtectData`，綁 Windows 帳號）加密寫到 `%APPDATA%\Ovelo\clipboard.dat`，先寫暫存檔再換名；關閉時（含啟動時發現是關的）刪除檔案。同一個帳號執行的其他程式仍然解得開，防的是別的帳號和拿走硬碟的人。
+
+**驗證**：
+- 單元測試：去重、30 則上限、釘選上限、清除保留釘選、大小上限、敏感格式判斷、存檔格式、DPAPI 來回。
+- `cargo run -p ovelo-clipboard --example clipprobe`：在另一個 window station（有自己的剪貼簿）測試，不碰使用者的剪貼簿。一般文字記錄、四種標記的判斷、寫回後不重複記錄都正確；剪貼簿被占用時試 8 次、424 ms 後放棄，對方的不受影響；改 8 次收到 8 次通知。
+- 還沒做：在執行中的 Ovelo 上操作、閒置記憶體與 CPU 量測。
+
+## 2026-12-22　檔案置物架（`crates/shelf`）與檔案拖放
+
+**分工**：OLE 介面在 `app/src/dragdrop.rs`，流程在 `app/src/drag.rs`，模組只看到 `accepts_files`、`drag_files`、`Event::FilesHover`／`FilesDropped`、`Context::take_dropped_files`。沒有模組要檔案時不 `OleInitialize`、不 `RegisterDragDrop`。
+
+- **不會移走原檔**：拖進來只回報「連結」或「複製」，從不回報搬移（回報搬移時來源會刪掉原檔）；只允許搬移的來源不接受。拖出去只提供複製與連結。模組裡沒有任何刪除、搬移檔案的程式碼。
+- **拖出的資料**用 `SHCreateDataObject` 建空的資料物件再放 `CF_HDROP`，只有路徑字串：不必自己實作 `IDataObject`，也不用 Shell 解析路徑（網路路徑會卡住主執行緒）。
+- **重入**：主執行緒初始化 OLE 後，`DoDragDrop` 會自己跑訊息迴圈並重新進到 `wndproc`，所以呼叫時不能持有 `&mut App`。拖進來的通知一律用 `SendMessage` 經過 `wndproc`，並且等對來源的 COM 呼叫做完才送。
+- **展開**：拖到膠囊上停留 `hover_delay_ms` 才展開（路過不打擾），沒有置物架的模式會先切過去。還沒展開就放下也會收，用即時活動告知。拖曳期間收不到滑鼠進出訊息，結束後 `settle_mouse` 依游標位置補上。
+- **原檔狀態**：放下時與面板展開時在背景檢查，本機的先回報，網路的逐一回報。整份檢查沒做完前不重複開，卡住的網路路徑不會累積執行緒。只有錯誤碼 2、3 顯示「原檔不存在」，其他（沒有權限、網路離線）顯示「目前無法存取」。
+- **新的依賴**：`app` 直接依賴 `windows-core`（`#[implement]` 展開後需要；`windows` 本來就依賴它）。
+
+**限制**：清單只在記憶體，結束就清空；只收真正的檔案（`CF_HDROP`），Outlook 附件、瀏覽器圖片這類虛擬檔案不收；拖曳時不顯示來源的縮圖；副螢幕儀表板上不能拖進拖出；以系統管理員執行的程式因為 Windows 的權限隔離，不能和 Ovelo 互相拖放。
+
+**驗證**：單元測試在和膠囊相同樣式的隱藏視窗上實際註冊，直接呼叫 `IDropTarget` 走完進入、放下、離開，檢查效果與路徑。曾想在看不見的桌面上跑真正的 `DoDragDrop`，但它在非作用中的桌面拿不到游標（`GetCursorPos` 被拒絕）會一直空轉，所以**用滑鼠拖曳的整個過程待使用者實測**。

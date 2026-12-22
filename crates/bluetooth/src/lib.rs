@@ -564,7 +564,7 @@ impl Module for Bluetooth {
             Event::Wake => self.update(cx),
             Event::Click { x, y } => self.click(x, y, cx),
             Event::Wheel { .. } => {}
-            Event::Timer(_) => {}
+            _ => {}
         }
     }
 

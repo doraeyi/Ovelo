@@ -55,6 +55,8 @@ Ovelo 在螢幕上方放一顆小膠囊，平常只顯示時間，有事情時�
 | 通知列 | 像手機的通知中心，列出 Outlook、Teams、LINE、瀏覽器等程式的通知 |
 | Outlook 會議 | 今天接下來的會議與倒數（傳統版 Outlook） |
 | 備忘錄 | 簡單的待辦清單，存成純文字檔，用記事本也能改 |
+| 剪貼簿歷史 | 最近複製的 30 則文字，點一下再複製，可以釘選；密碼管理員的內容不記錄，預設只放在記憶體 |
+| 檔案置物架 | 把檔案拖到膠囊上暫存，之後拖到其他程式或點一下開啟；只記住位置，不動原檔 |
 | 倒數計時器 | 自訂時長、±1 分鐘、時間到提示音 |
 | 鬧鐘 | 多組鬧鐘，膠囊收合時也會響 |
 | 藍牙裝置 | 已配對裝置的連線狀態與電量，AirPods 左右耳與充電盒電量 |
@@ -113,7 +115,9 @@ ovelo-cli widget build --text "通過" --sub "3 分 12 秒"
 
 ## 隱私
 
-Ovelo 本身不連網、不蒐集任何資料，所有資料（設定、備忘錄）都留在你的電腦上。唯一的例外是 Claude 用量模組的「主動探測」選項（預設關閉）：開啟後會在背景執行你電腦上的 `claude` 指令來讀取用量。
+Ovelo 本身不連網、不蒐集任何資料，所有資料（設定、備忘錄、剪貼簿歷史）都留在你的電腦上。唯一的例外是 Claude 用量模組的「主動探測」選項（預設關閉）：開啟後會在背景執行你電腦上的 `claude` 指令來讀取用量。
+
+剪貼簿歷史模組只有放進模式時才會監聽剪貼簿。密碼管理員等程式標示「不要記錄」的內容一律略過；歷史預設只放在記憶體，結束 Ovelo 就消失。在模組選項開啟「加密存到磁碟」後，才會用 Windows DPAPI 加密存在 `%APPDATA%\Ovelo\clipboard.dat`，關掉選項就刪除。
 
 ## 從原始碼編譯
 
@@ -155,7 +159,7 @@ cargo build --release       # 產出 target\release\ovelo.exe、ovelo-cli.exe、
 - **Stays out of the way** – hides automatically in full-screen apps, games and presentations, and summarizes notifications afterwards.
 - **Native** – Rust, Win32, Direct2D and DirectComposition. No Electron, no webview, no GUI framework.
 
-**Modules**: clock · music / media controls for Spotify, YouTube Music and any SMTC player · Claude Code usage and completion alerts · notification center (Outlook, Teams, LINE, browsers) · Outlook meetings · to-do memo · countdown timer · alarms · Bluetooth battery levels including AirPods (left, right and case) · window switcher · input-method (IME) indicator · microphone / camera privacy indicator · custom widgets from your own scripts · second-screen dashboard.
+**Modules**: clock · music / media controls for Spotify, YouTube Music and any SMTC player · Claude Code usage and completion alerts · notification center (Outlook, Teams, LINE, browsers) · Outlook meetings · to-do memo · clipboard history (text, pinning, skips password-manager content) · file shelf (drag files onto the capsule, drag them out later) · countdown timer · alarms · Bluetooth battery levels including AirPods (left, right and case) · window switcher · input-method (IME) indicator · microphone / camera privacy indicator · custom widgets from your own scripts · second-screen dashboard.
 
 **Install**: download `Ovelo-v<version>.zip` from [Releases](https://github.com/doraeyi/Ovelo/releases/latest), unzip it to a permanent folder (keep the three `.exe` files together) and run `ovelo.exe`. The binaries are not code-signed yet, so on first launch choose *More info → Run anyway* in the SmartScreen dialog.
 

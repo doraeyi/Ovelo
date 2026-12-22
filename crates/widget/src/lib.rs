@@ -274,7 +274,7 @@ impl Module for Widget {
             Event::Wheel { notches, .. } => {
                 self.send_event(format!("{{\"event\":\"wheel\",\"notches\":{notches:.2}}}\n"));
             }
-            Event::Timer(_) => {}
+            _ => {}
         }
     }
 
