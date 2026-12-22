@@ -86,7 +86,7 @@ show_date = true    # 是否顯示日期與星期
 
 [module.media]
 announce = true     # 換歌時用即時活動顯示「♪ 曲名 – 歌手」
-show_volume = true  # 在音樂卡片底部顯示系統音量條：點音量條設定音量、點喇叭切換靜音
+show_volume = true  # 在音樂卡片底部顯示系統音量條：點音量條或在上面滾滾輪調整音量、點喇叭切換靜音
 
 [module.lyrics]
 # 歌詞模組預設沒有啟用：把 "lyrics" 加進上面的模組清單（或在設定視窗拖進模式）才會出現。
