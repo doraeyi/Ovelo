@@ -401,6 +401,8 @@ impl App {
             }
         }
 
+        ipc::set_enabled(self.slots.iter().map(|s| s.module.id()));
+
         // 全域快捷鍵：文字變了才重新註冊
         if self.hotkey.as_deref() != Some(cfg.hotkey.as_str()) {
             let key = hotkey::parse(&cfg.hotkey).ok().flatten();

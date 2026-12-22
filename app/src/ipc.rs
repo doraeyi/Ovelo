@@ -188,6 +188,25 @@ fn push_inbound(item: Inbound, notify_main: &impl Fn()) {
 }
 
 /// 已建立、還沒開始服務的管道。
+/// 目前有放進模式的模組 id。背景執行緒回應請求時用：模組沒啟用時，資料送到了也沒有作用，要讓對方知道。
+static ENABLED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// 套用設定後由主執行緒更新。
+pub fn set_enabled<'a>(ids: impl Iterator<Item = &'a str>) {
+    if let Ok(mut list) = ENABLED.lock() {
+        *list = ids.map(str::to_owned).collect();
+    }
+}
+
+/// `send` 的回應。模組沒啟用時仍然是 `ok`（hooks、排程腳本常常不管有沒有啟用都送），但說明沒有作用。
+fn send_reply(enabled: &[String], module: &str) -> String {
+    if enabled.iter().any(|m| m == module) {
+        "ok".into()
+    } else {
+        format!("ok 但「{module}」沒有放進任何模式，這次沒有作用。請在設定視窗的「模式」頁把它拖進去")
+    }
+}
+
 pub struct Server(isize);
 
 /// 建立管道。已經有 Ovelo 在執行時回傳 None（呼叫端應直接結束）。
@@ -232,8 +251,9 @@ pub fn serve(server: Server, notify_main: impl Fn() + Send + 'static) {
                             "ok".into()
                         }
                         Ok(Request::Send { module, data }) => {
+                            let reply = ENABLED.lock().map_or_else(|_| "ok".into(), |list| send_reply(&list, &module));
                             push_inbound(Inbound::Send { module, data }, &notify_main);
-                            "ok".into()
+                            reply
                         }
                         Err(e) => format!("error: {e}"),
                     },
@@ -309,6 +329,16 @@ mod tests {
 
     fn notice(text: &str, danger: bool, ms: u32) -> Request {
         Request::Notify(Notice { text: text.into(), danger, duration_ms: ms })
+    }
+
+    #[test]
+    fn send_reply_says_when_module_is_off() {
+        let on = ["timer".to_owned(), "widget-build".to_owned()];
+        assert_eq!(send_reply(&on, "timer"), "ok");
+        assert_eq!(send_reply(&on, "widget-build"), "ok");
+        // 仍然是 ok 開頭（ovelo-cli 用它判斷成功），但說得出是哪個模組
+        let off = send_reply(&on, "widget-buil");
+        assert!(off.starts_with("ok ") && off.contains("widget-buil"), "{off}");
     }
 
     #[test]

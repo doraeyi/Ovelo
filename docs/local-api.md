@@ -16,6 +16,7 @@ ovelo-cli ping
 |---|---|
 | `--danger` | 紅點（警告），預設是強調色 |
 | `--ms <n>` | 顯示多久，500 到 30000 毫秒，預設 3000 |
+| `--sticky` | 一直停留，直到你把滑鼠移到膠囊上展開面板看過為止 |
 
 **結束代碼**：`0` 成功、`1` 參數或請求錯誤（錯誤訊息印在 stderr）、`2` Ovelo 沒有在執行。
 
@@ -38,7 +39,7 @@ ovelo-cli ping
 cmd = "notify"
 text = "Claude 任務完成"
 color = "accent"        # 或 "danger"，可省略
-duration_ms = 3000      # 500 到 30000，可省略
+duration_ms = 3000      # 500 到 30000，或 0（停留到展開面板看過為止），可省略
 ```
 
 ```toml
@@ -53,9 +54,9 @@ five_hour_pct = 23.5
 five_hour_resets_at = 1738425600
 ```
 
-`send` 的欄位值只能是字串、整數、小數、true/false。模組沒有啟用時，資料會被直接忽略（仍回 `ok`）。
+`send` 的欄位值只能是字串、整數、小數、true/false。模組沒有放進任何模式時，資料會被忽略；回應仍是 `ok` 開頭，後面說明沒有作用。
 
-- **回應**：成功是 `ok`（`ping` 會回 `ok Ovelo <版本>`）；失敗是 `error: <繁體中文原因>`。
+- **回應**：成功是 `ok` 開頭，後面可能有說明（例如 `ping` 會回 `ok Ovelo <版本>`）；失敗是 `error: <繁體中文原因>`。
 - 同時有多個客戶端時，後來的會收到 `ERROR_PIPE_BUSY`，用 `WaitNamedPipeW` 等待後重試即可（`ovelo-cli` 已處理）。
 
 ## 單一執行個體
