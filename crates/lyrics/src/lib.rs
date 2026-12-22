@@ -262,7 +262,7 @@ impl Module for LyricsModule {
             if self.bg == Bg::Art {
                 c.fill(full, Color::Surface, 14.0);
                 if let Some(art) = self.art.as_mut() {
-                    c.image(art, full, 14.0);
+                    c.image_cover(art, full, 14.0);
                 }
             }
             return;
@@ -273,12 +273,15 @@ impl Module for LyricsModule {
             Bg::Art => {
                 c.fill(full, Color::Surface, 14.0);
                 if let Some(art) = self.art.as_mut() {
-                    c.image(art, full, 14.0);
+                    c.image_cover(art, full, 14.0);
                 }
                 dim(c, band);
             }
             Bg::None => c.fill(full, Color::Surface, 14.0),
         }
+        // 之後的文字都以中間這一段為準
+        c.shift(0.0, band.y);
+        let h = band.h;
         let (cur, next) = match self.view {
             View::Message(m) => {
                 c.text(m, Rect::new(16.0, 0.0, w - 32.0, h), TextStyle::Body, Color::TextDim, Align::Center);
@@ -291,9 +294,9 @@ impl Module for LyricsModule {
             ),
         };
         if self.show_next {
-            c.text(cur, Rect::new(16.0, top + 14.0, w - 32.0, 28.0), TextStyle::Title, Color::Text, Align::Center);
+            c.text(cur, Rect::new(16.0, 14.0, w - 32.0, 28.0), TextStyle::Title, Color::Text, Align::Center);
             if let Some(n) = next {
-                c.text(n, Rect::new(16.0, top + 46.0, w - 32.0, 22.0), TextStyle::Body, Color::TextDim, Align::Center);
+                c.text(n, Rect::new(16.0, 46.0, w - 32.0, 22.0), TextStyle::Body, Color::TextDim, Align::Center);
             }
         } else {
             c.text(cur, Rect::new(16.0, 0.0, w - 32.0, h), TextStyle::Title, Color::Text, Align::Center);

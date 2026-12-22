@@ -447,7 +447,7 @@ fn fetch(queries: &[logic::Query], dur_ms: u64, artists: &[String]) -> Option<Fo
 
 // ── 封面（影片背景找不到視窗時的退路）──────────────────
 
-/// 封面解碼後的大小（像素）：和音樂卡片並排時的卡片（320 × 128 DIP）的兩倍。卡片比例不同時由 `Canvas::image` 裁切。
+/// 封面解碼後的大小（像素）：和音樂卡片並排時的卡片（320 × 128 DIP）的兩倍。卡片比例不同時由 `Canvas::image_cover` 裁切。
 pub const ART_W: u32 = 640;
 pub const ART_H: u32 = 256;
 

@@ -280,11 +280,28 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// 畫點陣圖，等比例縮放填滿 `r`（比例不同時置中、裁掉多出來的部分）；`radius` > 0 時裁成圓角。
+    /// 之後畫的東西都位移 (`dx`, `dy`)，直到這次 `draw` 結束。`size` 不變。
+    pub fn shift(&mut self, dx: f32, dy: f32) {
+        self.origin_x += dx;
+        self.origin_y += dy;
+    }
+
+    /// 畫點陣圖，縮放填滿 `r`；`radius` > 0 時裁成圓角。
     ///
     /// 第一次畫（或繪圖裝置重建後第一次畫）時才把像素上傳成 D2D 點陣圖並快取在 `img` 裡，
     /// 之後每次只是設定 brush 的變換再填色，不建立任何物件。上傳失敗時什麼都不畫。
     pub fn image(&mut self, img: &mut Image, r: Rect, radius: f32) {
+        let scale = (r.w / img.width as f32, r.h / img.height as f32);
+        self.draw_image(img, r, radius, scale, (0.0, 0.0));
+    }
+
+    /// 和 [`Canvas::image`] 一樣，但維持圖片的比例：放大到蓋滿 `r`，置中、裁掉多出來的部分。
+    pub fn image_cover(&mut self, img: &mut Image, r: Rect, radius: f32) {
+        let (s, dx, dy) = cover(img.width as f32, img.height as f32, r.w, r.h);
+        self.draw_image(img, r, radius, (s, s), (dx, dy));
+    }
+
+    fn draw_image(&mut self, img: &mut Image, r: Rect, radius: f32, (sx, sy): (f32, f32), (dx, dy): (f32, f32)) {
         let generation = self.res.generation;
         if img.cache.as_ref().is_none_or(|(g, _)| *g != generation) {
             // 舊裝置的 brush 先放掉，再建新的
@@ -297,8 +314,7 @@ impl<'a> Canvas<'a> {
         let Some((_, brush)) = img.cache.as_ref() else { return };
         let rect = self.d2d_rect(r);
         // 點陣圖以 96 DPI 建立，1 像素 = 1 DIP；縮放到目標矩形
-        let (s, dx, dy) = cover(img.width as f32, img.height as f32, r.w, r.h);
-        let m = Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: rect.left + dx, M32: rect.top + dy };
+        let m = Matrix3x2 { M11: sx, M12: 0.0, M21: 0.0, M22: sy, M31: rect.left + dx, M32: rect.top + dy };
         unsafe {
             brush.SetTransform(&m);
             if radius > 0.0 {
