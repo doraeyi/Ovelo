@@ -1,5 +1,7 @@
 //! 用 WinHTTP 對 lrclib.net 送一個 GET（系統內建，不引入 HTTP crate）。只在背景執行緒呼叫，會阻塞到有結果或逾時。
 
+use std::sync::OnceLock;
+
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS, WINHTTP_QUERY_FLAG_NUMBER,
     WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
@@ -33,26 +35,44 @@ impl Drop for Handle {
     }
 }
 
-pub fn get(path: &str) -> Reply {
-    unsafe { get_inner(path) }.unwrap_or(Reply::Failed)
-}
-
-unsafe fn get_inner(path: &str) -> Option<Reply> {
+/// 整個程式共用的 WinHTTP 工作階段，第一次查歌詞時才建立，之後不關。
+///
+/// 每次查詢各開各關的話，系統每次會留下 1–2 個 handle 不還（2026-12-23 實測：連續 12 次多 20 個，共用時 0 個）。
+/// 工作階段本身可以跨執行緒使用。
+fn session() -> Option<*mut core::ffi::c_void> {
+    static SESSION: OnceLock<usize> = OnceLock::new();
+    if let Some(&s) = SESSION.get() {
+        return Some(s as _);
+    }
     unsafe {
         // LRCLIB 希望用戶端帶上能辨識的 User-Agent
-        let session = Handle(WinHttpOpen(
+        let new = Handle(WinHttpOpen(
             w!("Ovelo (https://github.com/doraeyi/Ovelo)"),
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
             PCWSTR::null(),
             PCWSTR::null(),
             0,
         ));
-        if session.0.is_null() {
+        if new.0.is_null() {
             return None;
         }
         // 解析、連線、送出、接收各 10 秒
-        WinHttpSetTimeouts(session.0, 10_000, 10_000, 10_000, 10_000).ok()?;
-        let connect = Handle(WinHttpConnect(session.0, &HSTRING::from(HOST), 443, 0));
+        WinHttpSetTimeouts(new.0, 10_000, 10_000, 10_000, 10_000).ok()?;
+        // 兩條執行緒同時建立時只留先放進去的，另一個在這裡關掉
+        if SESSION.set(new.0 as usize).is_ok() {
+            std::mem::forget(new);
+        }
+    }
+    SESSION.get().map(|&s| s as _)
+}
+
+pub fn get(path: &str) -> Reply {
+    unsafe { get_inner(path) }.unwrap_or(Reply::Failed)
+}
+
+unsafe fn get_inner(path: &str) -> Option<Reply> {
+    unsafe {
+        let connect = Handle(WinHttpConnect(session()?, &HSTRING::from(HOST), 443, 0));
         if connect.0.is_null() {
             return None;
         }
