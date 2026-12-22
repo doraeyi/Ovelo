@@ -224,8 +224,32 @@ struct ModesLayout {
     editor_top: f32,
 }
 
+/// 設定檔現在的內容；不存在當成空的。
+fn read_source() -> Result<String, String> {
+    match std::fs::read_to_string(config::path()) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        r => r.map_err(|e| format!("讀不到設定檔：{e}")),
+    }
+}
+
+/// 可不可以在 `now` 上面寫入。`seen` 是畫面顯示的那一份：不一樣就代表使用者在別的地方改過，
+/// 照畫面寫回去會蓋掉他改的；語法有錯時畫面上的內容不是檔案裡的，也不能寫。
+fn may_write(now: &str, seen: &str) -> Result<(), String> {
+    if now != seen {
+        return Err("設定檔剛在別的地方改過，已經重新讀取，請再操作一次".into());
+    }
+    match ovelo_api::config::parse(now) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(format!("設定檔{e}。先用記事本修好，才能在這裡改")),
+    }
+}
+
 pub struct View {
     cfg: Config,
+    /// 畫面上這份設定是從什麼內容讀來的。
+    source: String,
+    /// 因為別的地方改過而重新讀取了：輸入框裡還是舊的文字，要重設（見 `take_reloaded`）。
+    reloaded: bool,
     /// 設定檔讀寫的問題（顯示在畫面最下面，不阻擋操作）。
     errors: Vec<String>,
     page: Page,
@@ -243,7 +267,7 @@ pub struct View {
 
 impl View {
     pub fn load() -> Self {
-        let mut v = View { cfg: Config::default(), errors: Vec::new(), page: Page::Modes, selected: 0, drag: None, monitors: 1, scroll: 0.0, autostart: crate::autostart::enabled(), claude: crate::claude_link::Status::NotConnected };
+        let mut v = View { cfg: Config::default(), source: String::new(), reloaded: false, errors: Vec::new(), page: Page::Modes, selected: 0, drag: None, monitors: 1, scroll: 0.0, autostart: crate::autostart::enabled(), claude: crate::claude_link::Status::NotConnected };
         v.reload();
         v
     }
@@ -251,6 +275,7 @@ impl View {
     fn reload(&mut self) {
         self.monitors = crate::monitors::list().len().max(1) as u32;
         self.claude = crate::claude_link::status();
+        self.source = read_source().unwrap_or_default();
         match config::load(&config::path()) {
             Ok((cfg, errors)) => {
                 self.cfg = cfg;
@@ -1248,6 +1273,37 @@ impl View {
 
     // ── 寫回設定檔 ────────────────────────────────────────
 
+    /// 回到設定視窗時呼叫：設定檔在別的地方改過（例如記事本）就重新讀取。回傳是否重讀了。
+    pub fn refresh_if_changed(&mut self) -> bool {
+        let changed = read_source().is_ok_and(|now| now != self.source);
+        if changed {
+            self.drag = None;
+            self.reload();
+            self.reloaded = true;
+        }
+        changed
+    }
+
+    pub fn take_reloaded(&mut self) -> bool {
+        std::mem::take(&mut self.reloaded)
+    }
+
+    /// 要修改的設定檔內容。不能寫的時候把原因放進 `errors`，回傳 None。
+    fn source_to_edit(&mut self) -> Option<String> {
+        self.errors.clear();
+        let checked = read_source().and_then(|now| may_write(&now, &self.source).map(|()| now));
+        match checked {
+            Ok(now) => Some(now),
+            Err(e) => {
+                self.refresh_if_changed();
+                // 呼叫端可能已經選了還沒寫進去的新模式
+                self.selected = self.selected.min(self.cfg.pages.len().saturating_sub(1));
+                self.errors = vec![e];
+                None
+            }
+        }
+    }
+
     fn drafts(&self) -> Vec<Draft> {
         (0..self.cfg.pages.len())
             .map(|i| Draft { label: self.label(i), color: self.color(i), modules: self.cfg.pages[i].modules.clone() })
@@ -1262,20 +1318,11 @@ impl View {
     }
 
     fn set_values(&mut self, values: &[(&str, &str, String)]) {
-        self.errors.clear();
-        let path = config::path();
-        let mut src = match std::fs::read_to_string(&path) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => {
-                self.errors = vec![format!("讀不到設定檔：{e}")];
-                return;
-            }
-        };
+        let Some(mut src) = self.source_to_edit() else { return };
         for (section, key, text) in values {
             src = edit::set_raw(&src, section, key, text);
         }
-        if let Err(e) = std::fs::write(&path, src) {
+        if let Err(e) = std::fs::write(config::path(), src) {
             self.errors = vec![format!("存不了設定檔：{e}")];
             return;
         }
@@ -1285,16 +1332,7 @@ impl View {
     /// 把所有模式重新寫成 `[page.p1]`、`[page.p2]`…：先刪掉現有的 `[page.*]` 區段，再依序加在檔案最後。
     /// 其他設定與註解不動。寫完重新讀取，Ovelo 本體會靠檔案變更事件自己套用。
     fn write_pages(&mut self, drafts: &[Draft]) {
-        self.errors.clear();
-        let path = config::path();
-        let mut src = match std::fs::read_to_string(&path) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => {
-                self.errors = vec![format!("讀不到設定檔：{e}")];
-                return;
-            }
-        };
+        let Some(mut src) = self.source_to_edit() else { return };
         for p in &self.cfg.pages {
             if let Some(name) = &p.name {
                 src = edit::remove_section(&src, &format!("page.{name}"));
@@ -1308,7 +1346,7 @@ impl View {
             ];
             src = edit::add_section(&src, &format!("page.p{}", i + 1), &entries);
         }
-        if let Err(e) = std::fs::write(&path, src) {
+        if let Err(e) = std::fs::write(config::path(), src) {
             self.errors = vec![format!("存不了設定檔：{e}")];
             return;
         }
@@ -1424,6 +1462,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn never_writes_over_changes_made_elsewhere() {
+        let seen = "[page.p1]\nname = \"工作\"\n";
+        assert!(may_write(seen, seen).is_ok());
+        assert!(may_write("", "").is_ok(), "還沒有設定檔");
+        assert!(may_write("[page.p1]\nname = \"改過\"\n", seen).is_err());
+        let broken = "[page.p1\n";
+        let msg = may_write(broken, broken).unwrap_err();
+        assert!(msg.starts_with("設定檔第 ") && msg.contains("先用記事本修好"), "{msg}");
     }
 
     #[test]

@@ -214,6 +214,9 @@ impl App {
     }
 
     fn after_change(&mut self) {
+        if self.view.take_reloaded() {
+            self.edit_key = None; // 輸入框換成重新讀取後的內容，免得把舊名稱存回去
+        }
         // 主題改了：重建繪圖資源（顏色）與輸入框底色，設定視窗自己也跟著換
         let theme = self.view.theme();
         if theme != self.theme {
@@ -333,6 +336,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let r = &*(lp.0 as *const RECT);
                 let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
                 (*app).redraw();
+            }
+            // 切回設定視窗：使用者可能剛用記事本改過設定檔
+            WM_ACTIVATE => {
+                if wp.0 & 0xFFFF != 0 && (*app).view.refresh_if_changed() {
+                    (*app).after_change();
+                }
+                return DefWindowProcW(hwnd, msg, wp, lp);
             }
             WM_LBUTTONDOWN => (*app).mouse_down(lp),
             WM_MOUSEMOVE => (*app).mouse_move(lp),
