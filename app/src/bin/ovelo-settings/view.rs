@@ -93,6 +93,7 @@ type ModuleOptions = (&'static str, &'static [(&'static str, &'static str, Opt)]
 const MODULE_OPTIONS: &[ModuleOptions] = &[
     ("clock", &[("hour12", "12 小時制", Opt::Bool(false)), ("show_date", "顯示日期與星期", Opt::Bool(true))]),
     ("media", &[("announce", "換歌時顯示即時活動", Opt::Bool(true)), ("show_volume", "顯示音量條", Opt::Bool(true))]),
+    ("lyrics", &[("show_next", "顯示下一行歌詞", Opt::Bool(true)), ("video", "影片背景（擷取播放器畫面）", Opt::Bool(false))]),
     (
         "notifications",
         &[
@@ -1353,6 +1354,7 @@ fn stroke_rgb(c: &mut Canvas, r: Rect, rgb: u32, radius: f32, width: f32) {
 const SECTIONS: &[&str] = &[
     "module.clock",
     "module.media",
+    "module.lyrics",
     "module.notifications",
     "module.memo",
     "module.clipboard",

@@ -239,6 +239,10 @@ pub struct SlotVisual {
     visual: IDCompositionVisual2,
     surface: Option<IDCompositionSurface>,
     size: Size,
+    /// 模組區塊的底層 visual（[`ovelo_api::Backdrop`]），只有模組的區塊有；沒有內容時不佔記憶體。
+    backdrop: Option<(IDCompositionVisual2, IDCompositionRectangleClip)>,
+    /// 底層 visual（整張卡片）的像素大小。
+    px: (u32, u32),
 }
 
 fn create_d3d_device(driver: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
@@ -285,13 +289,13 @@ impl Gfx {
             root.AddVisual(&content, true, &border)?;
             target.SetRoot(&root)?;
 
-            let activity = SlotVisual { visual: dcomp.CreateVisual()?, surface: None, size: Size::default() };
+            let activity = SlotVisual { visual: dcomp.CreateVisual()?, surface: None, size: Size::default(), backdrop: None, px: (0, 0) };
             let activity_fx = dcomp.CreateEffectGroup()?;
             activity_fx.SetOpacity2(1.0)?;
             activity.visual.SetEffect(&activity_fx)?;
             let activity_blink = dcomp.CreateAnimation()?;
             // 標記在建立時就掛上，之後才掛的活動 visual 會疊在它上面（活動拉長時蓋住標記）
-            let badge = SlotVisual { visual: dcomp.CreateVisual()?, surface: None, size: Size::default() };
+            let badge = SlotVisual { visual: dcomp.CreateVisual()?, surface: None, size: Size::default(), backdrop: None, px: (0, 0) };
             content.AddVisual(&badge.visual, true, None)?;
             let anims = [
                 dcomp.CreateAnimation()?,
@@ -463,16 +467,33 @@ impl Gfx {
     /// 為模組建立一個子 visual（疊在背景上面）。
     pub fn add_slot(&self) -> Result<SlotVisual> {
         unsafe {
+            // 底層 visual 放最下面，模組 visual 緊貼在它上面
+            let backdrop = self.dcomp.CreateVisual()?;
+            self.content.AddVisual(&backdrop, true, None)?;
+            let clip = self.dcomp.CreateRectangleClip()?;
+            backdrop.SetClip(&clip)?;
             let visual = self.dcomp.CreateVisual()?;
-            self.content.AddVisual(&visual, true, None)?;
-            Ok(SlotVisual { visual, surface: None, size: Size::default() })
+            self.content.AddVisual(&visual, true, &backdrop)?;
+            Ok(SlotVisual { visual, surface: None, size: Size::default(), backdrop: Some((backdrop, clip)), px: (0, 0) })
         }
     }
 
     pub fn remove_slot(&self, slot: &SlotVisual) {
         unsafe {
             let _ = self.content.RemoveVisual(&slot.visual);
+            if let Some((b, _)) = &slot.backdrop {
+                let _ = self.content.RemoveVisual(b);
+            }
         }
+    }
+
+    /// 給模組的底層 visual（區塊還沒排版時沒有）。
+    pub fn backdrop(&self, slot: &SlotVisual) -> Option<ovelo_api::Backdrop> {
+        let (visual, _) = slot.backdrop.as_ref()?;
+        if slot.px.0 == 0 {
+            return None;
+        }
+        Some(ovelo_api::Backdrop { device: self.dcomp.clone(), visual: visual.clone(), width: slot.px.0, height: slot.px.1 })
     }
 
     /// 模組不在目前的頁面：拿掉內容並釋放 surface（不佔記憶體），切回來時 `place_slot` 再建。
@@ -498,6 +519,33 @@ impl Gfx {
         Ok(())
     }
 
+    /// 把模組的底層 visual 放到它的卡片上（`card` 是整張等高卡片，可能比模組高）。
+    pub fn place_backdrop(&self, slot: &mut SlotVisual, l: &Layout, card: Rect) -> Result<()> {
+        let (x, y, w, h) = l.to_px(card);
+        unsafe {
+            if let Some((b, clip)) = &slot.backdrop {
+                b.SetOffsetX2(x)?;
+                b.SetOffsetY2(y)?;
+                // 與模組卡片同樣的圓角（14 DIP）
+                let r = 14.0 * l.scale;
+                clip.SetLeft2(0.0)?;
+                clip.SetTop2(0.0)?;
+                clip.SetRight2(w as f32)?;
+                clip.SetBottom2(h as f32)?;
+                clip.SetTopLeftRadiusX2(r)?;
+                clip.SetTopLeftRadiusY2(r)?;
+                clip.SetTopRightRadiusX2(r)?;
+                clip.SetTopRightRadiusY2(r)?;
+                clip.SetBottomLeftRadiusX2(r)?;
+                clip.SetBottomLeftRadiusY2(r)?;
+                clip.SetBottomRightRadiusX2(r)?;
+                clip.SetBottomRightRadiusY2(r)?;
+            }
+        }
+        slot.px = (w, h);
+        Ok(())
+    }
+
     /// 呼叫模組的 draw。surface 先清成透明：模組底下是背景上的等高卡片（`Layout::cards`），
     /// 模組卡片的圓角與邊緣要透出同色的卡片，不能填面板底色，否則會看到一條接縫。
     pub fn draw_slot(&mut self, slot: &SlotVisual, l: &Layout, module: &mut dyn Module) -> Result<()> {
@@ -515,7 +563,7 @@ impl Gfx {
 
     /// 依版面建立活動的 surface（內容另外畫）。
     pub fn place_activity(&mut self, l: &Layout) -> Result<()> {
-        let mut slot = SlotVisual { visual: self.activity.visual.clone(), surface: None, size: Size::default() };
+        let mut slot = SlotVisual { visual: self.activity.visual.clone(), surface: None, size: Size::default(), backdrop: None, px: (0, 0) };
         self.place_slot(&mut slot, l, l.activity_dip())?;
         self.activity = slot;
         Ok(())
@@ -581,7 +629,7 @@ impl Gfx {
         let first = self.rich.is_none();
         if first {
             let mut slot =
-                unsafe { SlotVisual { visual: self.dcomp.CreateVisual()?, surface: None, size: Size::default() } };
+                unsafe { SlotVisual { visual: self.dcomp.CreateVisual()?, surface: None, size: Size::default(), backdrop: None, px: (0, 0) } };
             self.place_slot(&mut slot, l, l.rich_dip())?;
             // 沒有參考 visual 時，insertAbove = false 才是放在所有兄弟之上（true 反而是最底層），
             // 卡片要蓋住面板模組與收合膠囊上的標記
@@ -616,7 +664,7 @@ impl Gfx {
 
     /// 依版面建立標記的 surface（內容另外畫）。
     pub fn place_badge(&mut self, l: &Layout) -> Result<()> {
-        let mut slot = SlotVisual { visual: self.badge.visual.clone(), surface: None, size: Size::default() };
+        let mut slot = SlotVisual { visual: self.badge.visual.clone(), surface: None, size: Size::default(), backdrop: None, px: (0, 0) };
         self.place_slot(&mut slot, l, l.badge_dip())?;
         self.badge = slot;
         Ok(())

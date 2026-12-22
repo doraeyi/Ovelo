@@ -19,6 +19,7 @@ pub use config::{Table, Value};
 use std::path::PathBuf;
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::DirectComposition::{IDCompositionDesktopDevice, IDCompositionVisual2};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 /// 每個模組最多可用的計時器數量（id 0 ~ 15）。
@@ -89,6 +90,25 @@ pub trait Context {
     fn take_dropped_files(&mut self) -> Vec<PathBuf> {
         Vec::new()
     }
+    /// 模組區塊底下的空 visual（在模組自己的 surface 下面、核心卡片上面），給要顯示 Direct2D 畫不出來的內容
+    /// （例如擷取的影片畫面）的模組掛自己的 DirectComposition 內容。只在面板上看得到時回傳 `Some`；
+    /// 見 [`Backdrop`]。預設沒有。
+    fn backdrop(&self) -> Option<Backdrop> {
+        None
+    }
+}
+
+/// 模組區塊的底層 visual。核心已設好位置（整張等高卡片，可能比模組高）與圓角裁切；模組只能改它的內容（`SetContent`）、
+/// 變換與效果，**不准加子 visual 以外的東西到核心的樹上**。改完要自己呼叫 `device.Commit()`。
+/// - 面板收起、模組換頁時核心不會清它；模組在 `Hidden` 時自己 `SetContent(None)` 並 Commit，閒置不留資源。
+/// - 核心重建繪圖裝置時會換一個新的 visual，舊的就不在畫面上了；模組每次 `Shown` 都重新取一次。
+#[derive(Clone)]
+pub struct Backdrop {
+    pub device: IDCompositionDesktopDevice,
+    pub visual: IDCompositionVisual2,
+    /// 區塊大小（像素）。
+    pub width: u32,
+    pub height: u32,
 }
 
 /// 大型即時活動的大小（DIP）。核心保證視窗放得下；模組在 [`Module::draw_activity`] 裡以這個大小排版。

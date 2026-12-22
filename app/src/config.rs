@@ -58,7 +58,7 @@ border = "#34343E"      # 膠囊外圈細邊框，深色桌布上靠它辨識；
 
 [modules]
 # 展開面板要顯示哪些模組，依順序由左到右排列。
-# 目前可用：clock（時鐘）、media（音樂控制與音量）、claude（Claude 用量，需搭配 Claude Code 設定，見 docs/claude-code.md）、apps（程式切換，可以把工作列設成自動隱藏）、
+# 目前可用：clock（時鐘）、media（音樂控制與音量）、lyrics（同步歌詞，會連到 lrclib.net）、claude（Claude 用量，需搭配 Claude Code 設定，見 docs/claude-code.md）、apps（程式切換，可以把工作列設成自動隱藏）、
 # notifications（通知列：Windows 各程式的通知，展開面板時讀取，可清除）、
 # ime（輸入法中／英：收合膠囊右側顯示「中」「英」，切換程式或輸入框時更新；同一程式內按 Shift 要等下次切換才更新）、
 # clipboard（剪貼簿歷史）、shelf（檔案置物架）
@@ -87,6 +87,14 @@ show_date = true    # 是否顯示日期與星期
 [module.media]
 announce = true     # 換歌時用即時活動顯示「♪ 曲名 – 歌手」
 show_volume = true  # 在音樂卡片底部顯示系統音量條：點音量條設定音量、點喇叭切換靜音
+
+[module.lyrics]
+# 歌詞模組預設沒有啟用：把 "lyrics" 加進上面的模組清單（或在設定視窗拖進模式）才會出現。
+# 啟用後，面板展開時會用歌手、歌名、專輯與長度向 LRCLIB（https://lrclib.net）查同步歌詞；沒加進面板就完全不連網。
+show_next = true    # 在目前這行下面顯示下一行歌詞
+# 影片背景：面板展開、正在播放時，擷取播放器視窗（例如播 YouTube 的 Chrome）的畫面放在歌詞後面；視窗最小化或找不到時改用封面。
+# 擷取期間會用到顯示卡、多用一些記憶體；收合、暫停或全螢幕時立刻停止。
+video = false
 
 [module.claude]
 alerts = true       # 5 小時用量達 80%、95%，每週用量達 90% 時用即時活動提醒

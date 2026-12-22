@@ -3,13 +3,14 @@
 use ovelo_api::Module;
 
 /// 所有可用的模組 id（設定檔 `[modules] enabled` 能填的值）。
-pub const AVAILABLE: &[&str] = &["clock", "media", "claude", "ime", "apps", "bluetooth", "notifications", "memo", "outlook", "privacy", "timer", "alarm", "clipboard", "shelf"];
+pub const AVAILABLE: &[&str] = &["clock", "media", "lyrics", "claude", "ime", "apps", "bluetooth", "notifications", "memo", "outlook", "privacy", "timer", "alarm", "clipboard", "shelf"];
 
 /// 設定頁上顯示的名稱與一句說明，順序就是設定頁的順序。新增模組時也要加在這裡（測試會檢查）。
 #[allow(dead_code)] // ovelo 本體用不到；設定程式（ovelo-settings）與測試用
 pub const INFO: &[(&str, &str, &str)] = &[
     ("clock", "時鐘", "時間與日期"),
     ("media", "音樂", "正在播放的歌曲、播放控制與音量"),
+    ("lyrics", "歌詞", "正在播放的歌曲的同步歌詞（開啟後會連到 lrclib.net 查歌詞）"),
     ("notifications", "通知", "Windows 各程式的通知，可清除"),
     ("memo", "備忘錄", "待辦清單，點一下打勾；用記事本或 ovelo-cli memo 新增"),
     ("clipboard", "剪貼簿", "最近複製的文字，點一下再複製；可以釘選、刪除。只放在記憶體，密碼管理員的內容不記錄"),
@@ -43,6 +44,7 @@ pub fn create(id: &str) -> Option<Box<dyn Module>> {
     match id {
         "clock" => Some(Box::new(ovelo_clock::Clock::new())),
         "media" => Some(Box::new(ovelo_media::Media::new())),
+        "lyrics" => Some(Box::new(ovelo_lyrics::LyricsModule::new())),
         "claude" => Some(Box::new(ovelo_claude::ClaudeUsage::new())),
         "ime" => Some(Box::new(ovelo_ime::Ime::new())),
         "apps" => Some(Box::new(ovelo_apps::Apps::new())),
