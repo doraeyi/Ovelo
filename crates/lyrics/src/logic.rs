@@ -315,7 +315,10 @@ pub fn plan(artist: &str, title: &str, album: &str, dur_ms: u64) -> (Vec<Query>,
     let mut q = Vec::with_capacity(MAX_QUERIES);
     // 標題沒被改過才帶專輯（YouTube 的「專輯」常常是空的或不相關）
     let album = if clean == title { album } else { "" };
-    q.push(Query::Get(query_path(&first, &clean, album, dur_ms)));
+    // `/api/get` 一定要有歌手，沒有就會被拒絕（400）
+    if !first.is_empty() {
+        q.push(Query::Get(query_path(&first, &clean, album, dur_ms)));
+    }
     let mut p = String::from("/api/search?track_name=");
     encode(&clean, &mut p);
     q.push(Query::Search(p));
@@ -405,6 +408,13 @@ mod tests {
         assert!(matches!(&q[0], Query::Get(p) if p.contains("duration=300") && !p.contains("album")));
         assert!(matches!(&q[1], Query::Search(p) if p.starts_with("/api/search?track_name=%E4%BD%A0")));
         assert!(matches!(&q[2], Query::Search(p) if p.starts_with("/api/search?q=%E8%95%AD%E7%85%8C%E5%A5%87%20")));
+    }
+
+    #[test]
+    fn without_an_artist_only_searches_by_title() {
+        let (q, artists) = plan("", "Netflix", "", 2_718_000);
+        assert!(artists.is_empty());
+        assert!(matches!(&q[..], [Query::Search(p)] if p == "/api/search?track_name=Netflix"));
     }
 
     #[test]

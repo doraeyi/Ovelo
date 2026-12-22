@@ -14,8 +14,9 @@ const MAX_BODY: usize = 512 * 1024;
 
 pub enum Reply {
     Ok(String),
+    /// 伺服器明確說沒有，或不接受這個查詢（4xx）：再問一次結果也一樣。
     NotFound,
-    /// 網路錯誤、逾時、伺服器錯誤：不快取，下次再試。
+    /// 網路錯誤、逾時、伺服器忙碌或出錯：不快取，下次再試。
     Failed,
 }
 
@@ -81,10 +82,8 @@ unsafe fn get_inner(path: &str) -> Option<Reply> {
             std::ptr::null_mut(),
         )
         .ok()?;
-        match status {
-            200 => {}
-            404 => return Some(Reply::NotFound),
-            _ => return None,
+        if status != 200 {
+            return refused(status).then_some(Reply::NotFound);
         }
 
         let mut body = Vec::with_capacity(16 * 1024);
@@ -110,8 +109,22 @@ unsafe fn get_inner(path: &str) -> Option<Reply> {
     }
 }
 
+/// 這個狀態碼是不是「再問一次也一樣」。408（逾時）與 429（太頻繁）過一陣子會好，不算。
+fn refused(status: u32) -> bool {
+    (400..500).contains(&status) && !matches!(status, 408 | 429)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_definite_refusals_are_remembered() {
+        assert!(super::refused(404));
+        assert!(super::refused(400));
+        for retry in [301, 408, 429, 500, 503] {
+            assert!(!super::refused(retry), "{retry}");
+        }
+    }
+
     /// 實際連到 lrclib.net（需要網路），預設不跑：`cargo test -p ovelo-lyrics -- --ignored`
     #[test]
     #[ignore]
