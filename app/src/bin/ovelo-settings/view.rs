@@ -345,6 +345,14 @@ impl View {
         }
     }
 
+    /// 輸入框的底色：要和 draw 畫在它後面的方框一樣。
+    pub fn edit_background(&self, key: EditKey) -> u32 {
+        match key {
+            EditKey::ModeName(_) => self.cfg.theme.surface,
+            EditKey::CapsuleLabel => self.cfg.theme.background,
+        }
+    }
+
     /// 輸入框失去焦點或按 Enter：存下內容。回傳是否有改。
     pub fn commit_text(&mut self, key: EditKey, text: &str) -> bool {
         match key {
@@ -720,7 +728,7 @@ impl View {
                             // 用主題自己的卡片色、文字色畫兩個小圓點，看得出整體感覺
                             fill_rgb(c, Rect::new(b.x + 12.0, b.y + 10.0, 12.0, 12.0), colors[1], 6.0);
                             fill_rgb(c, Rect::new(b.x + 28.0, b.y + 10.0, 12.0, 12.0), colors[2], 6.0);
-                            c.text(name, Rect::new(b.x + 48.0, b.y, b.w - 56.0, b.h), TextStyle::Small, Color::Text, Align::Leading);
+                            c.text(name, Rect::new(b.x + 48.0, b.y, b.w - 56.0, b.h), TextStyle::Small, readable_on(colors[0], t.text, t.background), Align::Leading);
                         }
                     }
                     Control::Accent => {
@@ -1330,6 +1338,14 @@ fn rounded(c: &Canvas, r: Rect, radius: f32) -> D2D1_ROUNDED_RECT {
     D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius }
 }
 
+/// 在 `under` 這個底色上，主題的文字色和背景色哪個比較清楚。
+/// 主題按鈕的底色是固定的深色，淺色配色時文字色也是深色，會看不到。
+fn readable_on(under: u32, text: u32, background: u32) -> Color {
+    let luma = |c: u32| ((c >> 16 & 0xFF) * 299 + (c >> 8 & 0xFF) * 587 + (c & 0xFF) * 114) as i32;
+    let distance = |c: u32| (luma(c) - luma(under)).abs();
+    if distance(text) >= distance(background) { Color::Text } else { Color::Background }
+}
+
 /// 用任意顏色（0xRRGGBB）填圓角矩形。Canvas 只提供語意色，模式顏色與色票要自己建 brush。
 fn fill_rgb(c: &mut Canvas, r: Rect, rgb: u32, radius: f32) {
     let rr = rounded(c, r, radius);
@@ -1401,6 +1417,17 @@ fn option_comment(section: &str, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn theme_names_stay_readable() {
+        let light = (0x1A1A1E, 0xF4F4F6);
+        for (name, colors) in THEMES {
+            assert_eq!(readable_on(colors[0], light.0, light.1), Color::Background, "淺色配色：{name}");
+            for (_, own) in THEMES {
+                assert_eq!(readable_on(colors[0], own[2], own[0]), Color::Text, "深色配色：{name}");
+            }
+        }
+    }
 
     /// 「模組選項」頁的預設值、範圍、說明都要和預設設定檔一致，否則畫面上看到的跟實際不同。
     #[test]
