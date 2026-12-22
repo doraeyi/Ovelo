@@ -52,7 +52,8 @@ use windows::Win32::Graphics::Gdi::{
     PAINTSTRUCT, SetBkColor, SetTextColor,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_RETURN,
+    ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_DOWN,
+    VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_UP,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
@@ -244,6 +245,25 @@ impl App {
         }
     }
 
+    /// 捲動長頁面，`notches` 是滾輪格數（往上為正）。
+    fn scroll(&mut self, notches: f32) {
+        if self.view.wheel(notches, self.size_dip()) {
+            self.hide_tip();
+            // 瀏海頁的輸入框跟著捲動
+            self.place_edit();
+            self.redraw();
+        }
+    }
+
+    /// 放棄正在打的內容：放回實際的名稱，再讓輸入框失去焦點。
+    fn cancel_edit(&mut self) {
+        self.edit_key = None;
+        self.place_edit();
+        unsafe {
+            let _ = SetFocus(Some(self.hwnd));
+        }
+    }
+
     fn mouse_down(&mut self, lp: LPARAM) {
         self.hide_tip();
         // 點到輸入框以外的地方：讓輸入框失去焦點，名稱就會存下
@@ -353,13 +373,19 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_LBUTTONUP => (*app).mouse_up(lp),
             WM_MOUSEWHEEL => {
-                let notches = ((wp.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
-                let size = (*app).size_dip();
-                if (*app).view.wheel(notches, size) {
-                    (*app).hide_tip();
-                    // 瀏海頁的輸入框跟著捲動
-                    (*app).place_edit();
-                    (*app).redraw();
+                (*app).scroll(((wp.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0);
+            }
+            // 沒有滾輪時用鍵盤捲動：一格 60，一頁大約是看得到的高度
+            WM_KEYDOWN => {
+                let page = ((*app).size_dip().h / 60.0 - 3.0).max(1.0);
+                match VIRTUAL_KEY(wp.0 as u16) {
+                    VK_UP => (*app).scroll(1.0),
+                    VK_DOWN => (*app).scroll(-1.0),
+                    VK_PRIOR => (*app).scroll(page),
+                    VK_NEXT => (*app).scroll(-page),
+                    VK_HOME => (*app).scroll(1e6),
+                    VK_END => (*app).scroll(-1e6),
+                    _ => return DefWindowProcW(hwnd, msg, wp, lp),
                 }
             }
             // 輸入框失去焦點（EN_KILLFOCUS）：存下名稱
@@ -503,6 +529,11 @@ fn main() -> Result<()> {
             // 在名稱輸入框按 Enter：讓它失去焦點，名稱就會存下
             if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_RETURN.0 as usize && msg.hwnd == edit {
                 let _ = SetFocus(Some(hwnd));
+                continue;
+            }
+            // 按 Esc：不存，放回原本的名稱
+            if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize && msg.hwnd == edit {
+                (*app).cancel_edit();
                 continue;
             }
             let _ = TranslateMessage(&msg);
