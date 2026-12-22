@@ -411,10 +411,18 @@ mod tests {
         format!(r"\\.\pipe\ovelo-test-{}-{tag}", std::process::id()).encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    /// 只連上，什麼都不做。
+    /// 只連上，什麼都不做。上一個客戶端剛走、伺服器還沒準備好時會是「忙碌」，和 [`send_to`] 一樣等一下再試。
     fn connect(name: &[u16]) -> std::fs::File {
         let path = String::from_utf16_lossy(&name[..name.len() - 1]);
-        std::fs::OpenOptions::new().read(true).write(true).open(path).unwrap()
+        loop {
+            match std::fs::OpenOptions::new().read(true).write(true).open(&path) {
+                Ok(f) => return f,
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) => {
+                    assert!(unsafe { WaitNamedPipeW(PCWSTR(name.as_ptr()), 2000) }.as_bool(), "等不到伺服器");
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
     }
 
     fn ping_ok(name: &[u16]) {
