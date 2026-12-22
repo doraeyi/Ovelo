@@ -10,6 +10,8 @@ pub const WORK_MS: u64 = 5 * 60_000;
 pub const AWAY_MS: u64 = 3 * 60_000;
 /// 空檔出現時，離開超過這麼久的就不提了：多半已經換了一件事。
 const STALE_MS: u64 = 60 * 60_000;
+/// 剛結束的是通話時放寬到這麼久：會議常常超過一小時，而且本來就是別人打斷的。
+const CALL_STALE_MS: u64 = 4 * 60 * 60_000;
 /// 隔這麼久才回來的視窗重新累計，早上看很久的不會整天都算「主要的事」。
 const RESET_MS: u64 = 2 * 60 * 60_000;
 /// 連續開在最前面最多算這麼久：人離開但沒有鎖定時，整晚開著的視窗不會變成「主要的事」。
@@ -61,7 +63,15 @@ impl Tracker {
 
     /// 最前面的視窗換了（`None`：桌面之類不算工作的地方）。`old_title` 是離開的那個視窗現在的標題，
     /// `alive` 判斷視窗還在不在。離開的視窗是被關掉的，就是一個空檔，可能回傳提醒。
-    pub fn switch(&mut self, now: u64, new: Option<(Win, String)>, old_title: Option<String>, alive: impl Fn(Win) -> bool) -> Option<Cue> {
+    /// `call`：關掉的是通話或會議。
+    pub fn switch(
+        &mut self,
+        now: u64,
+        new: Option<(Win, String)>,
+        old_title: Option<String>,
+        call: bool,
+        alive: impl Fn(Win) -> bool,
+    ) -> Option<Cue> {
         if self.locked.is_some() {
             return None;
         }
@@ -75,8 +85,13 @@ impl Tracker {
         if let Some((win, title)) = new {
             self.enter(now, win, title);
         }
+        let detour = detour?;
+        if call {
+            // 通話不管開多久都是插進來的事
+            return self.suggest(now, now, 0, CALL_STALE_MS);
+        }
         // 關掉的視窗看得比較久，代表那才是正事，而且做完了
-        self.suggest(now, now, detour?)
+        self.suggest(now, now, detour, STALE_MS)
     }
 
     pub fn lock(&mut self, now: u64, title: Option<String>) {
@@ -96,7 +111,7 @@ impl Tracker {
         if now.saturating_sub(locked) < AWAY_MS {
             return None;
         }
-        self.suggest(now, locked, 0)
+        self.suggest(now, locked, 0, STALE_MS)
     }
 
     fn focused(&self, win: Win) -> u64 {
@@ -131,13 +146,14 @@ impl Tracker {
         self.items.push(Item { win, title, focused: 0, left: now, cued: false });
     }
 
-    /// 空檔到了：主要在做的事不在眼前就提醒。`break_at` 是空檔開始的時間（鎖定時是鎖定那一刻）。
-    fn suggest(&mut self, now: u64, break_at: u64, detour: u64) -> Option<Cue> {
+    /// 空檔到了：主要在做的事不在眼前就提醒。`break_at` 是空檔開始的時間（鎖定時是鎖定那一刻），
+    /// 那時已經離開超過 `stale` 的不提。
+    fn suggest(&mut self, now: u64, break_at: u64, detour: u64, stale: u64) -> Option<Cue> {
         let front = self.front();
         let main = self
             .items
             .iter_mut()
-            .filter(|i| Some(i.win) == front || break_at.saturating_sub(i.left) <= STALE_MS)
+            .filter(|i| Some(i.win) == front || break_at.saturating_sub(i.left) <= stale)
             .max_by_key(|i| i.focused)?;
         let away = now.saturating_sub(main.left);
         if Some(main.win) == front || main.cued || main.focused < WORK_MS || main.focused <= detour || away < AWAY_MS {
@@ -233,7 +249,25 @@ mod tests {
     const CHAT: Win = Win { hwnd: 3, pid: 30 };
 
     fn go(t: &mut Tracker, min: u64, w: Win, closed: &[Win]) -> Option<Cue> {
-        t.switch(min * MIN, Some((w, format!("視窗{}", w.hwnd))), None, |x| !closed.contains(&x))
+        t.switch(min * MIN, Some((w, format!("視窗{}", w.hwnd))), None, false, |x| !closed.contains(&x))
+    }
+
+    #[test]
+    fn a_meeting_longer_than_the_work_still_offers() {
+        // 做了 30 分鐘文件，開 90 分鐘的會
+        let start = || {
+            let mut t = Tracker::default();
+            go(&mut t, 0, DOC, &[]);
+            go(&mut t, 30, CALL, &[]);
+            t
+        };
+        let front = || Some((CHAT, "聊天".to_owned()));
+        let cue = start().switch(120 * MIN, front(), None, true, |w| w != CALL).expect("會議關掉，要提醒");
+        assert_eq!((cue.win, cue.away), (DOC, 90 * MIN));
+        assert_eq!(start().switch(120 * MIN, front(), None, false, |w| w != CALL), None, "不是通話：看得比較久的是正事");
+        assert_eq!(start().switch(30 * MIN + CALL_STALE_MS + 1, front(), None, true, |w| w != CALL), None, "隔太久了");
+        // 只是把會議切到後面，沒有關掉
+        assert_eq!(start().switch(120 * MIN, front(), None, true, |_| true), None);
     }
 
     #[test]
@@ -276,7 +310,7 @@ mod tests {
         let mut t = Tracker::default();
         go(&mut t, 0, DOC, &[]);
         go(&mut t, 20, CALL, &[]);
-        assert!(t.switch(25 * MIN, None, None, |w| w != CALL).is_some());
+        assert!(t.switch(25 * MIN, None, None, false, |w| w != CALL).is_some());
     }
 
     #[test]
@@ -331,7 +365,7 @@ mod tests {
         assert_eq!(start().unlock(600 * MIN, front(DOC), |_| true), None, "就在眼前");
         assert_eq!(start().unlock(24 * MIN, front(CHAT), |_| true), None, "只鎖了兩分鐘");
         let mut t = start();
-        assert_eq!(t.switch(30 * MIN, front(CALL), None, |_| true), None);
+        assert_eq!(t.switch(30 * MIN, front(CALL), None, false, |_| true), None);
         assert_eq!(t.front(), None, "鎖定期間不記錄");
         assert_eq!(Tracker::default().unlock(9 * MIN, None, |_| true), None, "沒鎖過");
     }
@@ -361,7 +395,7 @@ mod tests {
         let mut t = Tracker::default();
         go(&mut t, 0, DOC, &[]);
         go(&mut t, 5, CALL, &[]);
-        t.switch(5 * MIN + 1000, Some((CHAT, "聊天".into())), Some("通話中".into()), |_| true);
+        t.switch(5 * MIN + 1000, Some((CHAT, "聊天".into())), Some("通話中".into()), false, |_| true);
         assert_eq!(t.recent().iter().map(|i| i.win).collect::<Vec<_>>(), [DOC], "只看一秒的不列");
         go(&mut t, 9, CALL, &[]);
         assert_eq!(t.recent().iter().map(|i| i.win).collect::<Vec<_>>(), [CHAT, DOC]);

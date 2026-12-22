@@ -18,6 +18,7 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWi
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::w;
 
+use crate::call::{self, App};
 use crate::logic::{Cue, Tracker, Win};
 
 // winuser.h
@@ -66,6 +67,8 @@ impl Shared {
 
 thread_local! {
     static WINDOW: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
+    /// 目前最前面的視窗是哪個程式。關掉後行程可能已經結束，所以先記著。
+    static APP: RefCell<Option<(Win, Option<App>)>> = const { RefCell::new(None) };
     static LINK: RefCell<Option<(Arc<Shared>, Waker)>> = const { RefCell::new(None) };
 }
 
@@ -169,8 +172,24 @@ fn update() {
             Front::Other if s.tracker.front().is_none_or(alive) => return None,
             Front::Other => None,
         };
-        let old = s.tracker.front().filter(|w| alive(*w)).map(title);
-        s.tracker.switch(now, new, old, alive)
+        let front = s.tracker.front();
+        let old = front.filter(|w| alive(*w)).map(title);
+        let call = front.is_some_and(|w| old.is_none() && was_call(w));
+        s.tracker.switch(now, new, old, call, alive)
+    });
+}
+
+/// 剛關掉的視窗是不是通話或會議。
+fn was_call(win: Win) -> bool {
+    APP.with_borrow(|a| matches!(a, Some((w, Some(app))) if *w == win && call::used_microphone(app)))
+}
+
+/// 記住現在最前面的是哪個程式。
+fn remember(front: Option<Win>) {
+    APP.with_borrow_mut(|a| {
+        if a.as_ref().map(|(w, _)| *w) != front {
+            *a = front.map(|w| (w, call::app_of(w.pid)));
+        }
     });
 }
 
@@ -179,6 +198,7 @@ fn with(f: impl FnOnce(&mut State, u64) -> Option<Cue>) {
         let Some((shared, waker)) = link else { return };
         let mut state = shared.state();
         let cue = f(&mut state, unsafe { GetTickCount64() });
+        remember(state.tracker.front());
         let wake = cue.is_some() || shared.visible.load(Ordering::Acquire);
         if cue.is_some() {
             state.cue = cue;
