@@ -160,6 +160,11 @@ pub fn pods_low(p: &Pods) -> Option<u8> {
     [p.left, p.right].iter().filter(|x| !x.charging).filter_map(|x| x.level).min()
 }
 
+/// 畫面上用的裝置名稱。蘋果耳機支援「尋找」時，Windows 讀到的名稱後面會多一段「 - Find My」，對使用者沒有意義。
+pub fn display_name(name: &str) -> &str {
+    name.strip_suffix(" - Find My").filter(|n| !n.trim().is_empty()).unwrap_or(name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,6 +174,14 @@ mod tests {
     const SAMPLE: [u8; 27] = [
         0x07, 0x19, 0x01, 0x24, 0x20, 0x2B, 0x87, 0x54, 0x00, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
+
+    #[test]
+    fn names_drop_the_find_my_suffix() {
+        assert_eq!(display_name("小明的 AirPods Pro - Find My"), "小明的 AirPods Pro");
+        assert_eq!(display_name("AirPods Pro"), "AirPods Pro");
+        assert_eq!(display_name("Find My Buds"), "Find My Buds");
+        assert_eq!(display_name(" - Find My"), " - Find My", "不能變成空的");
+    }
 
     #[test]
     fn parses_proximity_pairing() {
