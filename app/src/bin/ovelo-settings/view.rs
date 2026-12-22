@@ -1418,17 +1418,6 @@ fn option_comment(section: &str, key: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn theme_names_stay_readable() {
-        let light = (0x1A1A1E, 0xF4F4F6);
-        for (name, colors) in THEMES {
-            assert_eq!(readable_on(colors[0], light.0, light.1), Color::Background, "淺色配色：{name}");
-            for (_, own) in THEMES {
-                assert_eq!(readable_on(colors[0], own[2], own[0]), Color::Text, "深色配色：{name}");
-            }
-        }
-    }
-
     /// 「模組選項」頁的預設值、範圍、說明都要和預設設定檔一致，否則畫面上看到的跟實際不同。
     #[test]
     fn module_options_match_default_config() {
@@ -1449,6 +1438,17 @@ mod tests {
                         assert!(lo <= d && d <= hi);
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn theme_names_stay_readable() {
+        let light = (0x1A1A1E, 0xF4F4F6);
+        for (name, colors) in THEMES {
+            assert_eq!(readable_on(colors[0], light.0, light.1), Color::Background, "淺色配色：{name}");
+            for (_, own) in THEMES {
+                assert_eq!(readable_on(colors[0], own[2], own[0]), Color::Text, "深色配色：{name}");
             }
         }
     }
