@@ -41,7 +41,7 @@ pub fn parse_lrc(src: &str) -> Vec<Line> {
     }
     if offset != 0 {
         for l in &mut lines {
-            l.ms = (l.ms as i64 - offset).max(0) as u64;
+            l.ms = (l.ms as i64).saturating_sub(offset).max(0) as u64;
         }
     }
     lines.sort_by_key(|l| l.ms);
@@ -64,9 +64,10 @@ fn parse_stamp(tag: &str) -> Option<u64> {
         0 => 0,
         1 => frac.parse::<u64>().ok()? * 100,
         2 => frac.parse::<u64>().ok()? * 10,
-        _ => frac[..3].parse::<u64>().ok()?,
+        // 歌詞來自網路：不能假設第三個位元組剛好是字元邊界，切錯會讓整個程式結束
+        _ => frac.get(..3)?.parse::<u64>().ok()?,
     };
-    Some(min * 60_000 + s * 1000 + frac_ms)
+    min.checked_mul(60_000)?.checked_add(s * 1000 + frac_ms)
 }
 
 /// 目前該顯示哪一行：時間標記 ≤ 目前位置的最後一行。還沒到第一行時回傳 None。
@@ -194,6 +195,19 @@ const NOISE: &[&str] = &[
     "中文字幕",
 ];
 
+/// 歌名後面用「 - 」接的版本說明（Spotify 的寫法，例如「Bohemian Rhapsody - Remastered 2011」）。
+const VERSION: &[&str] =
+    &["remaster", "remastered", "version", "edit", "mix", "remix", "mono", "stereo", "acoustic", "instrumental", "demo"];
+
+/// 「 - 」後面的字是版本說明，不是歌名。整個字相符才算；live 和 from 常出現在歌名裡
+/// （「Oasis - Live Forever」），要是固定的說法才算。
+fn is_version(s: &str) -> bool {
+    let s = s.trim().to_lowercase();
+    s == "live"
+        || ["live at ", "live in ", "live from ", "live on ", "from \"", "from the "].iter().any(|p| s.starts_with(p))
+        || s.split(|c: char| !c.is_alphanumeric()).any(|w| VERSION.contains(&w))
+}
+
 /// 頻道名常見的後綴，去掉後才是歌手名。
 const CHANNEL_SUFFIX: &[&str] = &[" - Topic", "VEVO", "官方頻道", "Official Channel", "Official"];
 
@@ -230,7 +244,7 @@ pub fn artist_candidates(artist: &str) -> Vec<String> {
 ///
 /// - 有《》或「」時，直接取裡面的字當歌名，前面的字當歌手。
 /// - 去掉含雜訊字的括號（(Official MV)、[MV]、【完整版】…）與結尾的雜訊字。
-/// - 「歌手 - 歌名」格式拆開；標題開頭是已知的歌手名時去掉。
+/// - 「歌名 - 版本」「歌名 - 歌手」只留歌名；「歌手 - 歌名」格式拆開；標題開頭是已知的歌手名時去掉。
 pub fn clean_title(title: &str, artists: &[String]) -> (String, String) {
     for (open, close) in [('《', '》'), ('「', '」')] {
         if let Some(start) = title.find(open) {
@@ -284,8 +298,13 @@ pub fn clean_title(title: &str, artists: &[String]) -> (String, String) {
 
     let mut artist = String::new();
     if let Some((left, right)) = t.split_once(" - ").or_else(|| t.split_once(" – ")) {
-        artist = left.trim().to_owned();
-        t = right.trim().to_owned();
+        let known = |s: &str| artists.iter().any(|a| a.eq_ignore_ascii_case(s.trim()));
+        if !known(left) && (known(right) || is_version(right)) {
+            t = left.trim().to_owned();
+        } else {
+            artist = left.trim().to_owned();
+            t = right.trim().to_owned();
+        }
     } else if let Some(a) = artists.iter().find(|a| t.len() > a.len() && t.starts_with(a.as_str())) {
         t = t[a.len()..].trim().to_owned();
     }
@@ -315,7 +334,9 @@ pub fn plan(artist: &str, title: &str, album: &str, dur_ms: u64) -> (Vec<Query>,
     let mut q = Vec::with_capacity(MAX_QUERIES);
     // 標題沒被改過才帶專輯（YouTube 的「專輯」常常是空的或不相關）
     let album = if clean == title { album } else { "" };
-    q.push(Query::Get(query_path(&first, &clean, album, dur_ms)));
+    // 版本說明先照原本的歌名查：不同版本的時間軸不一樣
+    let version = title.split_once(" - ").is_some_and(|(left, right)| left.trim() == clean && is_version(right));
+    q.push(Query::Get(query_path(&first, if version { title } else { &clean }, album, dur_ms)));
     let mut p = String::from("/api/search?track_name=");
     encode(&clean, &mut p);
     q.push(Query::Search(p));
@@ -394,6 +415,14 @@ mod tests {
         assert_eq!(clean_title("Yellow", &[]), t("Yellow", ""));
         assert_eq!(clean_title("Song (Live)", &[]), t("Song (Live)", ""), "不是雜訊的括號保留");
         assert_eq!(clean_title("Song Official Music Video HD", &[]), t("Song", ""));
+        let queen = v(&["Queen"]);
+        assert_eq!(clean_title("Bohemian Rhapsody - Remastered 2011", &queen), t("Bohemian Rhapsody", ""), "版本說明不是歌名");
+        assert_eq!(clean_title("Under Pressure - Live at Wembley '86", &queen), t("Under Pressure", ""));
+        assert_eq!(clean_title("Queen - Live Forever", &queen), t("Live Forever", "Queen"), "前面是歌手時照樣拆");
+        assert_eq!(clean_title("告白氣球 - 周杰倫", &v(&["周杰倫"])), t("告白氣球", ""), "歌名在前、歌手在後");
+        assert_eq!(clean_title("Oasis - Live Forever", &[]), t("Live Forever", "Oasis"), "不明頻道上傳的也要拆對");
+        assert_eq!(clean_title("Shallow - From \"A Star Is Born\"", &[]), t("Shallow", ""));
+        assert_eq!(clean_title("Coldplay - Alive", &[]), t("Alive", "Coldplay"), "版本用字要是獨立的字");
         assert_eq!(clean_title("Remv", &[]), t("Remv", ""), "英文雜訊字要是獨立的字");
     }
 
@@ -405,6 +434,20 @@ mod tests {
         assert!(matches!(&q[0], Query::Get(p) if p.contains("duration=300") && !p.contains("album")));
         assert!(matches!(&q[1], Query::Search(p) if p.starts_with("/api/search?track_name=%E4%BD%A0")));
         assert!(matches!(&q[2], Query::Search(p) if p.starts_with("/api/search?q=%E8%95%AD%E7%85%8C%E5%A5%87%20")));
+    }
+
+    #[test]
+    fn versioned_titles_are_looked_up_as_is_first() {
+        let (q, artists) = plan("Queen", "Bohemian Rhapsody - Remastered 2011", "", 354_000);
+        assert_eq!(artists, v(&["Queen"]));
+        assert_eq!(q[0], Query::Get(query_path("Queen", "Bohemian Rhapsody - Remastered 2011", "", 354_000)));
+        assert_eq!(q[1], Query::Search("/api/search?track_name=Bohemian%20Rhapsody".into()));
+    }
+
+    #[test]
+    fn broken_stamps_are_skipped() {
+        assert_eq!(parse_lrc("[00:01.a愛]x\n[00:02.00愛]y\n[99999999999999999:00]z\n[00:03.00]ok"), vec![l(3000, "ok")]);
+        assert_eq!(parse_lrc("[offset:-9223372036854775808]\n[00:01.00]a").len(), 1);
     }
 
     #[test]
