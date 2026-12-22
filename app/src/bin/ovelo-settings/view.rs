@@ -144,6 +144,8 @@ const THEME_KEYS: [&str; 5] = ["background", "surface", "text", "text_dim", "bor
 /// 瀏海頁的卡片：標題列高度、每一列高度。
 const SEC_TITLE: f32 = 48.0;
 const ROW: f32 = 44.0;
+/// 主題那一列：上面 30 是標題，下面 2×2 的按鈕（每個 32 高、間隔 8），再留一點空隙。
+const THEMES_H: f32 = 30.0 + 2.0 * 32.0 + 8.0 + 6.0;
 
 /// 輸入框正在編輯的東西。主程式用它判斷要不要重設輸入框的內容。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -584,8 +586,7 @@ impl View {
                 let mut out = Vec::new();
                 let mut ry = y + SEC_TITLE;
                 for (label, control) in rows {
-                    // 主題要兩列（2×2 的主題按鈕）
-                    let h = if matches!(control, Control::Themes) { 2.0 * ROW } else { ROW };
+                    let h = if matches!(control, Control::Themes) { THEMES_H } else { ROW };
                     let x = area.x + col;
                     let r = match control {
                         Control::Step { .. } => Rect::new(x + col_w - 20.0 - 132.0, ry + 8.0, 132.0, 28.0),
@@ -594,7 +595,7 @@ impl View {
                         Control::ClaudeLink { .. } => Rect::new(x + col_w - 20.0 - 96.0, ry + 8.0, 96.0, 28.0),
                         Control::Alarm { .. } => Rect::new(x + col_w - 20.0 - ALARM_W, ry + 8.0, ALARM_W, 28.0),
                         Control::Text => Rect::new(x + col_w - 20.0 - 170.0, ry + 6.0, 170.0, 32.0),
-                        Control::Themes => Rect::new(x + 20.0, ry + 30.0, col_w - 40.0, h - 30.0),
+                        Control::Themes => Rect::new(x + 20.0, ry + 30.0, col_w - 40.0, h - 36.0),
                         Control::Accent => Rect::new(x + col_w - 20.0 - 8.0 * 26.0, ry + 12.0, 8.0 * 26.0, 20.0),
                     };
                     out.push((*label, *control, r));
@@ -1401,6 +1402,34 @@ fn option_comment(section: &str, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 「瀏海」與「模組選項」頁：同一欄裡，控制項不可以疊到下一個（主題按鈕曾經蓋到強調色）。
+    #[test]
+    fn controls_do_not_overlap() {
+        let mut v = View::load();
+        // 不受這台電腦的設定檔影響
+        v.cfg = Config::default();
+        v.scroll = 0.0;
+        for size in [Size { w: 1000.0, h: 680.0 }, Size { w: crate::MIN_WIDTH - 16.0, h: crate::MIN_HEIGHT - 40.0 }] {
+            let area = View::area(size);
+            for l in [v.capsule_layout(area), v.options_layout(area)] {
+                for (card, title, rows) in &l.sections {
+                    for (i, (label, control, r)) in rows.iter().enumerate() {
+                        assert!(r.x >= card.x && r.x + r.w <= card.x + card.w, "{title}／{label} 超出卡片");
+                        let bottom = match control {
+                            Control::Themes => View::theme_rects(*r).iter().map(|b| b.y + b.h).fold(0.0, f32::max),
+                            _ => r.y + r.h,
+                        };
+                        let next = rows.get(i + 1).map_or(card.y + card.h, |(_, c, r)| if matches!(c, Control::Themes) { r.y - 30.0 } else { r.y });
+                        assert!(bottom + 4.0 <= next, "{title}／{label} 疊到下一列");
+                    }
+                }
+            }
+            let m = v.modes_layout(area);
+            assert!(m.swatches[7].x + m.swatches[7].w < m.pool[0].x, "色票疊到模組清單");
+            assert!(m.delete.is_none_or(|d| d.x + d.w < m.pool[0].x), "刪除按鈕疊到模組清單");
+        }
+    }
 
     /// 「模組選項」頁的預設值、範圍、說明都要和預設設定檔一致，否則畫面上看到的跟實際不同。
     #[test]
