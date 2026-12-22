@@ -254,6 +254,8 @@ impl Module for Widget {
                 {
                     self.plugin = None;
                     self.status = why;
+                    // 不會再更新了：收掉它在膠囊上的標記，免得一直顯示舊的數字
+                    cx.set_badge("");
                     cx.request_redraw();
                 }
             }
