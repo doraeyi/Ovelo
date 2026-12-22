@@ -171,13 +171,18 @@ impl fmt::Display for ParseError {
 
 pub fn parse(src: &str) -> Result<Table, ParseError> {
     let src = src.strip_prefix('\u{FEFF}').unwrap_or(src);
-    Parser { s: src.as_bytes(), i: 0, line: 1 }.document()
+    Parser { s: src.as_bytes(), i: 0, line: 1, depth: 0 }.document()
 }
+
+/// 陣列最多幾層。內容可能來自外部程式（本機 API），不限制的話會把堆疊用完、整個程式結束。
+const MAX_DEPTH: usize = 16;
 
 struct Parser<'a> {
     s: &'a [u8],
     i: usize,
     line: usize,
+    /// 目前在第幾層陣列裡。
+    depth: usize,
 }
 
 impl Parser<'_> {
@@ -322,7 +327,13 @@ impl Parser<'_> {
                 self.basic_string().map(Value::Str)
             }
             Some(b'\'') => self.literal_string().map(Value::Str),
-            Some(b'[') => self.array(),
+            Some(b'[') if self.depth >= MAX_DEPTH => self.err("陣列包了太多層"),
+            Some(b'[') => {
+                self.depth += 1;
+                let v = self.array();
+                self.depth -= 1;
+                v
+            }
             Some(b'{') => self.err("不支援 inline table { }，請改用 [區段]"),
             Some(b't') if self.s[self.i..].starts_with(b"true") => {
                 self.i += 4;
@@ -446,6 +457,15 @@ impl Parser<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 本機 API 在 64 KB 堆疊的執行緒上解析外部程式送來的內容，最長 4096 位元組。
+    #[test]
+    fn deeply_nested_arrays_are_rejected() {
+        let src = format!("a = {}", "[".repeat(4092));
+        let parsed = std::thread::Builder::new().stack_size(64 * 1024).spawn(move || parse(&src)).unwrap().join().unwrap();
+        assert!(parsed.unwrap_err().msg.contains("太多層"));
+        assert!(parse("a = [[1, 2], [3, [4]]]").is_ok());
+    }
 
     #[test]
     fn parses_typical_config() {
