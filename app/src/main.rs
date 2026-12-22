@@ -544,6 +544,10 @@ impl App {
             }
         }
         self.draw_dirty()?;
+        // 標記先畫：即時活動的文字要讓位給它
+        self.gfx.place_badge(&self.layout)?;
+        self.gfx.draw_badge(&self.layout, self.badge.as_str())?;
+        self.badge_dirty = false;
         self.gfx.place_activity(&self.layout)?;
         if let Some(a) = &self.activity {
             self.gfx.draw_activity(&self.layout, &a.text, a.color, self.target == Target::Expanded)?;
@@ -562,9 +566,6 @@ impl App {
                 }
             }
         }
-        self.gfx.place_badge(&self.layout)?;
-        self.gfx.draw_badge(&self.layout, self.badge.as_str())?;
-        self.badge_dirty = false;
 
         // 排版後直接停在目前的目標狀態，不播動畫。
         let shape = self.shape_of(self.target);
@@ -955,11 +956,15 @@ impl App {
             return Ok(false);
         }
         let old_w = self.layout.badge_w(self.badge.as_str());
+        let old_right = self.gfx.activity_right();
         self.badge = pick;
         self.gfx.draw_badge(&self.layout, self.badge.as_str())?;
         // 寬度變了，膠囊的文字要跟著讓位或移回來（輸入法切換中英這種一樣寬的不用重畫底圖）
         if self.layout.badge_w(self.badge.as_str()) != old_w {
             self.draw_background(self.pinned)?;
+        }
+        if self.gfx.activity_right() != old_right {
+            self.restyle_activity(self.target == Target::Expanded)?;
         }
         Ok(true)
     }

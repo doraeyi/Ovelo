@@ -222,6 +222,17 @@ impl Layout {
         badge_width(text).min(self.badge_dip().w)
     }
 
+    /// 即時活動顯示時標記的位置：膠囊往兩側拉長，標記跟著到最右邊，才不會浮在文字中間。
+    pub fn badge_in_activity_dip(&self) -> Rect {
+        let (a, b) = (self.activity_dip(), self.badge_dip());
+        Rect { x: a.x + a.w - BADGE_RIGHT - b.w, ..b }
+    }
+
+    /// 即時活動的文字右邊要留多少（DIP）：沒有標記時只留邊距，有的話停在標記左邊。
+    pub fn activity_right(&self, badge: &str) -> f32 {
+        if badge.is_empty() { 16.0 } else { BADGE_RIGHT + self.badge_w(badge) + 6.0 }
+    }
+
     /// 膠囊上的文字範圍（visual 座標，DIP）。`left` 是點點佔掉的寬度，`badge` 是標記的文字。
     /// 標記是平常的寬度時，名稱（`centered`）照樣置中在整個膠囊；標記加寬時，置中在剩下的空間，才不會疊在一起。
     pub fn caption_dip(&self, left: f32, badge: &str, centered: bool) -> Rect {
@@ -346,6 +357,22 @@ mod tests {
             // 標記在收合膠囊內、品牌名右側
             let (cap, b) = (l.collapsed_dip(), l.badge_dip());
             assert!(b.x + b.w - l.badge_w("中") > cap.x + cap.w / 2.0 + 25.0 && b.x + b.w < cap.x + cap.w - 8.0);
+        }
+    }
+
+    #[test]
+    fn activity_text_never_runs_under_the_badge() {
+        for dpi in [96, 120, 144, 192] {
+            for width in [120.0, 188.0, 320.0] {
+                let l = Layout::compute(MON, dpi, &[], false, Size::default(), Geometry { width, top: 8.0 });
+                let (a, b) = (l.activity_dip(), l.badge_in_activity_dip());
+                assert!((b.x + b.w - (a.x + a.w - BADGE_RIGHT)).abs() < 0.01, "靠右");
+                for text in ["中", "\u{E720}", "⏱15:30", "WWWWWWWWWWWW"] {
+                    let text_right = a.x + a.w - l.activity_right(text);
+                    assert!(text_right <= b.x + b.w - l.badge_w(text) - 5.0, "{text}");
+                }
+                assert_eq!(l.activity_right(""), 16.0, "沒有標記時文字用滿");
+            }
         }
     }
 
