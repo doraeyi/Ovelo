@@ -12,6 +12,8 @@ pub const AWAY_MS: u64 = 3 * 60_000;
 const STALE_MS: u64 = 60 * 60_000;
 /// 隔這麼久才回來的視窗重新累計，早上看很久的不會整天都算「主要的事」。
 const RESET_MS: u64 = 2 * 60 * 60_000;
+/// 連續開在最前面最多算這麼久：人離開但沒有鎖定時，整晚開著的視窗不會變成「主要的事」。
+const STRETCH_MS: u64 = 2 * 60 * 60_000;
 /// 看不到這麼久的只是路過，不列在面板上。
 const GLANCE_MS: u64 = 20_000;
 /// 最多記幾個視窗。
@@ -104,7 +106,7 @@ impl Tracker {
     fn leave(&mut self, now: u64, title: Option<String>) {
         let Some((win, since)) = self.front.take() else { return };
         let Some(i) = self.items.iter_mut().find(|i| i.win == win) else { return };
-        i.focused += now.saturating_sub(since);
+        i.focused += now.saturating_sub(since).min(STRETCH_MS);
         i.left = now;
         i.cued = false;
         if let Some(t) = title.filter(|t| !t.is_empty()) {
@@ -243,6 +245,30 @@ mod tests {
         assert_eq!((cue.win, cue.away), (DOC, 12 * MIN));
         go(&mut t, 33, CALL, &[]);
         assert_eq!(go(&mut t, 34, CHAT, &[CALL]), None, "同一次離開只提醒一次");
+    }
+
+    #[test]
+    fn a_window_left_open_overnight_is_not_the_main_work() {
+        let mut t = Tracker::default();
+        go(&mut t, 0, CHAT, &[]); // 開著沒動十小時
+        go(&mut t, 600, DOC, &[]);
+        go(&mut t, 610, CHAT, &[]);
+        go(&mut t, 611, DOC, &[]);
+        go(&mut t, 720, CHAT, &[]); // 剛剛又看了一下，不會因為太久以前而被排除
+        go(&mut t, 721, DOC, &[]);
+        go(&mut t, 730, CALL, &[]); // 文件前後做了兩個多小時
+        let cue = go(&mut t, 740, Win { hwnd: 4, pid: 40 }, &[CALL]).expect("要提醒");
+        assert_eq!(cue.win, DOC);
+    }
+
+    #[test]
+    fn a_long_meeting_still_offers_longer_work() {
+        let mut t = Tracker::default();
+        go(&mut t, 0, DOC, &[]);
+        go(&mut t, 110, CHAT, &[]);
+        go(&mut t, 111, DOC, &[]);
+        go(&mut t, 150, CALL, &[]);
+        assert!(go(&mut t, 205, CHAT, &[CALL]).is_some());
     }
 
     #[test]

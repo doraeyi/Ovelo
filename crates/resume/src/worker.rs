@@ -30,6 +30,9 @@ const SESSION_UNLOCK: usize = 0x8;
 
 const TIMER: usize = 1;
 const SETTLE_MS: u32 = 300;
+/// 解鎖的通知可能比「原本的視窗回到最前面」早到，等桌面穩定再看，免得提醒使用者回到眼前的視窗。
+const TIMER_UNLOCK: usize = 2;
+const UNLOCK_SETTLE_MS: u32 = 2000;
 
 #[derive(Default)]
 pub struct State {
@@ -132,16 +135,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     match msg {
         WM_TIMER => {
             unsafe {
-                let _ = KillTimer(Some(hwnd), TIMER);
+                let _ = KillTimer(Some(hwnd), wp.0);
             }
-            update();
+            if wp.0 == TIMER_UNLOCK {
+                with(|s, now| s.tracker.unlock(now, front(), alive));
+            } else {
+                update();
+            }
         }
-        WM_WTSSESSION_CHANGE if wp.0 == SESSION_LOCK => with(|s, now| {
-            let title = s.tracker.front().map(title);
-            s.tracker.lock(now, title);
-            None
-        }),
-        WM_WTSSESSION_CHANGE if wp.0 == SESSION_UNLOCK => with(|s, now| s.tracker.unlock(now, front(), alive)),
+        WM_WTSSESSION_CHANGE if wp.0 == SESSION_LOCK => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), TIMER_UNLOCK); // 剛解鎖又鎖上：算同一次離開
+            }
+            with(|s, now| {
+                let title = s.tracker.front().map(title);
+                s.tracker.lock(now, title);
+                None
+            });
+        }
+        WM_WTSSESSION_CHANGE if wp.0 == SESSION_UNLOCK => unsafe {
+            SetTimer(Some(hwnd), TIMER_UNLOCK, UNLOCK_SETTLE_MS, None);
+        },
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
     LRESULT(0)
@@ -235,6 +249,7 @@ fn title(win: Win) -> String {
 }
 
 /// 回到視窗。在使用者點 Ovelo 的當下呼叫，系統才允許切換前景。
+/// 回傳視窗是否還在；系統不讓切換時會自己閃工作列按鈕，不當成視窗關掉。
 pub fn activate(win: Win) -> bool {
     if !alive(win) {
         return false;
@@ -246,8 +261,9 @@ pub fn activate(win: Win) -> bool {
         }
         // 有對話方塊開著時，要切到對話方塊才能操作
         let popup = GetLastActivePopup(hwnd);
-        SetForegroundWindow(if IsWindowVisible(popup).as_bool() { popup } else { hwnd }).as_bool()
+        let _ = SetForegroundWindow(if IsWindowVisible(popup).as_bool() { popup } else { hwnd });
     }
+    true
 }
 
 pub fn now() -> u64 {
