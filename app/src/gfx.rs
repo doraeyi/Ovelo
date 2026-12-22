@@ -26,7 +26,8 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, DCOMPOSITION_BORDER_MODE_HARD, DCompositionCreateDevice2,
+    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, DCOMPOSITION_BORDER_MODE_HARD, DCOMPOSITION_BORDER_MODE_SOFT,
+    DCompositionCreateDevice2,
     IDCompositionAnimation, IDCompositionDesktopDevice, IDCompositionEffectGroup, IDCompositionRectangleClip,
     IDCompositionScaleTransform, IDCompositionSurface, IDCompositionSurfaceFactory, IDCompositionTarget,
     IDCompositionVisual2,
@@ -274,13 +275,14 @@ impl Gfx {
             let root = dcomp.CreateVisual()?;
             let clip_outer = dcomp.CreateRectangleClip()?;
             root.SetClip(&clip_outer)?;
+            // 預設的圓角裁切沒有反鋸齒；子 visual 沿用這個設定
+            root.SetBorderMode(DCOMPOSITION_BORDER_MODE_SOFT)?;
 
             // 邊框：1×1 的單色 surface 用縮放鋪滿，不用配置整張圖的記憶體
             let border = dcomp.CreateVisual()?;
             let border_scale = dcomp.CreateScaleTransform()?;
             border.SetTransform(&border_scale)?;
             border.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR)?;
-            border.SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD)?;
             root.AddVisual(&border, false, None)?;
 
             let content = dcomp.CreateVisual()?;
@@ -789,6 +791,7 @@ impl Gfx {
             let r = radius * scale;
             set_clip_static(&clip, Shape { left: 0.0, right: w_px as f32, bottom: h_px as f32, radius: r }, 0.0)?;
             root.SetClip(&clip)?;
+            root.SetBorderMode(DCOMPOSITION_BORDER_MODE_SOFT)?;
             let card = self.dcomp.CreateVisual()?;
             let surface = self.r.surface(w_px as u32, h_px as u32)?;
             card.SetContent(&surface)?;
