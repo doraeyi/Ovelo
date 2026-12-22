@@ -761,7 +761,7 @@ impl Gfx {
             if !label.is_empty() {
                 let left = if dots.is_empty() { 14.0 } else { l.dot_dip(dots.len() - 1).x - cap.x + crate::layout::DOT + 8.0 };
                 let style = if caption { TextStyle::Small } else { TextStyle::Label };
-                c.text(label, l.caption_dip(left, badge, !caption), style, Color::Text, Align::Center);
+                c.text(label, l.caption_dip(left, badge, label, !caption), style, Color::Text, Align::Center);
             }
             // 模組卡片：同一列等高，模組畫在上面（顏色相同，看起來就是一張卡片）
             for &card in &l.cards {

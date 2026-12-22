@@ -233,16 +233,16 @@ impl Layout {
         if badge.is_empty() { 16.0 } else { BADGE_RIGHT + self.badge_w(badge) + 6.0 }
     }
 
-    /// 膠囊上的文字範圍（visual 座標，DIP）。`left` 是點點佔掉的寬度，`badge` 是標記的文字。
-    /// 標記是平常的寬度時，名稱（`centered`）照樣置中在整個膠囊；標記加寬時，置中在剩下的空間，才不會疊在一起。
-    pub fn caption_dip(&self, left: f32, badge: &str, centered: bool) -> Rect {
+    /// 膠囊上的文字 `text` 的範圍（visual 座標，DIP）。`left` 是點點佔掉的寬度，`badge` 是標記的文字。
+    /// 名稱（`centered`）放得下就置中在整個膠囊；會碰到點點或標記時，改成置中在兩者中間剩下的空間，太長就用「…」結尾。
+    /// 沒有標記時也留短標記的位置：「中」「英」出現或消失時名稱才不會跳動，也不用重畫。
+    pub fn caption_dip(&self, left: f32, badge: &str, text: &str, centered: bool) -> Rect {
         let cap = self.collapsed_dip();
         let w = self.badge_w(badge);
-        let wide = w > BADGE_W;
-        if centered && !wide {
+        let right = if w > BADGE_W { BADGE_RIGHT + w + 6.0 } else { BADGE_RIGHT + BADGE_W };
+        if centered && text_width(text) <= cap.w - 2.0 * left.max(right) {
             return cap;
         }
-        let right = if wide { BADGE_RIGHT + w + 6.0 } else { 44.0 };
         Rect::new(cap.x + left, cap.y, (cap.w - left - right).max(0.0), cap.h)
     }
 
@@ -314,11 +314,15 @@ pub fn panel_size(sizes: &[Size], footer: bool) -> Size {
     Size { w: (row_w + 2.0 * SIDE_PAD).max(EXPANDED_MIN_W), h: HEADER_H + content_h + footer_h + BOTTOM_PAD }
 }
 
-/// 標記文字（13 DIP 半粗體）加上左右留白的寬度，最小 [`BADGE_W`]。依字元種類估計、寧可寬一點：
-/// 差幾個像素看不出來，不用為了一個小標記去建立文字排版物件。
+/// 標記文字加上左右留白的寬度，最小 [`BADGE_W`]。
 pub fn badge_width(text: &str) -> f32 {
-    let w: f32 = text
-        .chars()
+    (text_width(text) + 10.0).max(BADGE_W)
+}
+
+/// 膠囊上的文字（13 DIP 半粗體）的寬度。依字元種類估計、寧可寬一點：
+/// 差幾個像素看不出來，不用為了一小段字去建立文字排版物件。
+fn text_width(text: &str) -> f32 {
+    text.chars()
         .map(|c| match c {
             ':' | '.' | ',' | '\'' | '|' | '!' | ' ' => 4.0,
             '%' | '@' | 'M' | 'W' | 'm' | 'w' => 12.0,
@@ -331,8 +335,7 @@ pub fn badge_width(text: &str) -> f32 {
             // 符號與表情符號
             _ => 18.0,
         })
-        .sum();
-    (w + 10.0).max(BADGE_W)
+        .sum()
 }
 
 #[cfg(test)]
@@ -384,19 +387,31 @@ mod tests {
         }
         // 計時器的結束時刻、文件說的「最多 4 個中文字」都放得下
         assert!(badge_width("⏱15:30") > 51.0 && badge_width("建置完成") >= 62.0);
-        for width in [120.0, 188.0, 320.0] {
+        // 預設寬度、最多四個模式：短名稱照樣置中在整個膠囊
+        let l = Layout::compute(MON, 144, &[], false, Size::default(), Geometry::default());
+        assert_eq!(l.caption_dip(66.0, "中", "Ovelo", true), l.collapsed_dip());
+        // 設定檔允許的最窄、預設、最寬
+        for width in [160.0, 188.0, 300.0] {
             let l = Layout::compute(MON, 144, &[], false, Size::default(), Geometry { width, top: 8.0 });
             let (cap, area) = (l.collapsed_dip(), l.badge_dip());
             assert!(area.x >= cap.x + cap.w / 2.0 - 0.01, "膠囊 {width}：標記超過一半");
             for text in ["", "中", "⏱15:30", "建置完成", "WWWWWWWWWWWW"] {
                 let badge_left = area.x + area.w - l.badge_w(text);
                 assert!(badge_left >= area.x - 0.01);
-                let c = l.caption_dip(31.0, text, true);
-                if l.badge_w(text) > BADGE_W {
-                    assert!(c.x + c.w < badge_left, "膠囊 {width}、標記 {text}：名稱疊到標記");
-                } else {
-                    assert_eq!(c, cap);
+                for left in [31.0, 52.0, 66.0] {
+                    for name in ["Ovelo", "工作站", "一二三四五六七八九十一二三四五六七八九十"] {
+                        let c = l.caption_dip(left, text, name, true);
+                        // 文字置中在範圍裡，超出範圍的部分會被切掉
+                        let half = text_width(name).min(c.w) / 2.0;
+                        let mid = c.x + c.w / 2.0;
+                        assert!(mid - half >= cap.x + left - 0.01, "膠囊 {width}、標記 {text}：{name} 疊到點點");
+                        assert!(mid + half <= badge_left + 0.01, "膠囊 {width}、標記 {text}：{name} 疊到標記");
+                    }
                 }
+            }
+            // 短標記出現或消失時，名稱不動
+            for name in ["Ovelo", "一二三四五六七八九十"] {
+                assert_eq!(l.caption_dip(31.0, "", name, true), l.caption_dip(31.0, "中", name, true));
             }
         }
     }
