@@ -124,6 +124,9 @@ impl Preview {
             if self.slots[i].module.anchor_top() {
                 l.anchor_top(n);
             }
+            if self.slots[i].module.fill_card() {
+                l.fill_card(n);
+            }
         }
         let panel = Rect::new(l.expanded.left, 0.0, l.expanded.right - l.expanded.left, l.expanded.bottom);
         // 面板放不下就縮小（很少見：四個寬模組）

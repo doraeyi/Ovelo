@@ -197,6 +197,11 @@ impl Module for LyricsModule {
         Size { w: 320.0, h: if self.show_next { 84.0 } else { 60.0 } }
     }
 
+    /// 影片與封面背景鋪滿整張卡片，不只文字那一段。
+    fn fill_card(&self) -> bool {
+        self.video
+    }
+
     fn configure(&mut self, table: &Table) -> Result<(), String> {
         let show_next = table.bool("show_next")?.unwrap_or(true);
         let video = table.bool("video")?.unwrap_or(false);
@@ -247,6 +252,10 @@ impl Module for LyricsModule {
     fn draw(&mut self, c: &mut Canvas) {
         let Size { w, h } = c.size();
         let full = Rect::new(0.0, 0.0, w, h);
+        // 區塊撐滿卡片時（有背景）可能比較高：文字與遮罩放在中間這一段，背景鋪滿
+        let band = self.size().h;
+        let top = ((h - band) / 2.0).round().max(0.0);
+        let band = Rect::new(0.0, top, w, if top > 0.0 { band } else { h });
         // 有背景、又沒有歌詞可顯示時，只留背景：不畫遮罩也不畫「沒有歌詞」這類訊息
         let bare = self.bg != Bg::None && matches!(self.view, View::Message(_));
         if bare {
@@ -260,13 +269,13 @@ impl Module for LyricsModule {
         }
         match self.bg {
             // 影片在底層 visual，這裡只畫半透明遮罩讓歌詞看得清楚
-            Bg::Video => dim(c, full),
+            Bg::Video => dim(c, band),
             Bg::Art => {
                 c.fill(full, Color::Surface, 14.0);
                 if let Some(art) = self.art.as_mut() {
                     c.image(art, full, 14.0);
                 }
-                dim(c, full);
+                dim(c, band);
             }
             Bg::None => c.fill(full, Color::Surface, 14.0),
         }
@@ -282,9 +291,9 @@ impl Module for LyricsModule {
             ),
         };
         if self.show_next {
-            c.text(cur, Rect::new(16.0, 14.0, w - 32.0, 28.0), TextStyle::Title, Color::Text, Align::Center);
+            c.text(cur, Rect::new(16.0, top + 14.0, w - 32.0, 28.0), TextStyle::Title, Color::Text, Align::Center);
             if let Some(n) = next {
-                c.text(n, Rect::new(16.0, 46.0, w - 32.0, 22.0), TextStyle::Body, Color::TextDim, Align::Center);
+                c.text(n, Rect::new(16.0, top + 46.0, w - 32.0, 22.0), TextStyle::Body, Color::TextDim, Align::Center);
             }
         } else {
             c.text(cur, Rect::new(16.0, 0.0, w - 32.0, h), TextStyle::Title, Color::Text, Align::Center);

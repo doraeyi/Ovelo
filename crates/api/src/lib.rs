@@ -238,6 +238,12 @@ pub trait Module {
         false
     }
 
+    /// 回傳 true 時，模組的區塊撐滿整張等高卡片，而不是只有 [`Module::size`] 的高度（給有滿版背景的模組）。
+    /// 實際大小用 `Canvas::size` 取得，可能比 `size()` 高；儀表板上沒有等高卡片，照 `size()` 的大小。
+    fn fill_card(&self) -> bool {
+        false
+    }
+
     /// 畫出模組內容。背景是透明的，模組自己畫卡片底（`Color::Surface`、圓角 14）；
     /// 核心會在底下畫一張同色、同寬、和同列最高模組等高的卡片。座標原點是模組左上角（DIP）。
     fn draw(&mut self, canvas: &mut Canvas);
