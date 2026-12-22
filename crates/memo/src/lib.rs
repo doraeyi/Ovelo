@@ -67,6 +67,16 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// 先寫到旁邊再換過去：直接覆寫會先把檔案清空，這時當機的話整份備忘錄就不見了。
+fn replace(p: &Path, text: &str) -> std::io::Result<()> {
+    // 檔案可能是連結（例如放在同步資料夾）：換掉連結指到的檔案，不是連結本身
+    let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
+    let tmp = p.with_extension("txt.tmp");
+    std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &p)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
 /// 讀檔並套用修改，回傳最新的清單。讀不到（檔案不存在以外的錯誤）就不寫，免得蓋掉使用者的內容。
 fn update(p: &Path, change: Option<&Change>) -> std::io::Result<Vec<Item>> {
     let text = match std::fs::read_to_string(p) {
@@ -76,7 +86,7 @@ fn update(p: &Path, change: Option<&Change>) -> std::io::Result<Vec<Item>> {
     let Some(change) = change else { return Ok(parse(&text)) };
     let new = logic::apply(&text, change);
     if new != text {
-        std::fs::write(p, &new)?;
+        replace(p, &new)?;
     }
     Ok(parse(&new))
 }
