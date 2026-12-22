@@ -22,6 +22,9 @@ use logic::Line;
 use worker::{Cmd, Lyrics, Shared};
 
 const TICK: u8 = 0;
+/// 播放器視窗改變大小後，等它穩定再重新擷取。
+const RESIZE: u8 = 1;
+const RESIZE_MS: u32 = 300;
 
 /// 畫面上要顯示什麼。和上一次一樣就不重畫（dirty flag）。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,7 +118,7 @@ impl LyricsModule {
                 // 先停掉舊的，再開新的（同一個底層 visual）
                 self.capture = None;
                 self.capture = match (hwnd, cx.backdrop()) {
-                    (Some(h), Some(b)) => capture::Capture::start(&b, h).ok(),
+                    (Some(h), Some(b)) => capture::Capture::start(&b, h, cx.waker()).ok(),
                     _ => None,
                 };
             }
@@ -238,6 +241,17 @@ impl Module for LyricsModule {
                 let changed = self.apply_inbox();
                 self.tick(cx);
                 self.update_video(cx, changed);
+                if self.capture.as_ref().is_some_and(|c| c.take_resized()) {
+                    // 拖曳邊框時大小一直變：每次都重新計時，停下來才重來
+                    cx.set_timer(RESIZE, RESIZE_MS);
+                }
+            }
+            Event::Timer(RESIZE) => {
+                cx.kill_timer(RESIZE);
+                if self.capture.as_ref().is_some_and(|c| c.outdated()) {
+                    self.capture = None;
+                    self.update_video(cx, true);
+                }
             }
             Event::Timer(TICK) => self.tick(cx),
             _ => {}

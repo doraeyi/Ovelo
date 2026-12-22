@@ -5,12 +5,15 @@
 //! - 擷取需要 GPU 硬體裝置（只在擷取期間存在，和核心的 WARP 繪圖裝置無關，見 docs/decisions.md）。
 //! - 每一格由系統的執行緒池回呼：GPU 上複製一次再 Present，不經 CPU、不碰主執行緒。
 //!   Windows 11 24H2 以上把擷取頻率限制在每秒 30 格（`MinUpdateInterval`），舊版沿用視窗的更新率。
+//! - 播放器視窗改變大小時，回呼喚醒主執行緒，由模組等大小穩定後重新開始擷取（[`Capture::take_resized`]）。
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ovelo_api::Backdrop;
+use ovelo_api::{Backdrop, Waker};
 use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
+use windows::Graphics::SizeInt32;
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM};
@@ -47,6 +50,8 @@ struct Copier {
     swap: IDXGISwapChain1,
     w: u32,
     h: u32,
+    /// 上一格的視窗大小。
+    last: SizeInt32,
 }
 unsafe impl Send for Copier {}
 
@@ -57,6 +62,11 @@ pub struct Capture {
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     token: i64,
+    item: GraphicsCaptureItem,
+    /// 開始擷取時的視窗大小；swap chain 和縮放都照這個大小。
+    size: SizeInt32,
+    /// 視窗大小變了，主執行緒還沒處理。
+    resized: Arc<AtomicBool>,
     _device: ID3D11Device,
 }
 
@@ -73,7 +83,17 @@ impl Drop for Capture {
 }
 
 impl Capture {
-    pub fn start(backdrop: &Backdrop, hwnd: HWND) -> windows::core::Result<Capture> {
+    /// 視窗大小變了嗎？問過就清掉。
+    pub fn take_resized(&self) -> bool {
+        self.resized.swap(false, Ordering::AcqRel)
+    }
+
+    /// 現在的視窗大小和開始擷取時不同，要重新開始。
+    pub fn outdated(&self) -> bool {
+        self.item.Size().is_ok_and(|s| s != self.size)
+    }
+
+    pub fn start(backdrop: &Backdrop, hwnd: HWND, waker: Waker) -> windows::core::Result<Capture> {
         unsafe {
             let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
             let item: GraphicsCaptureItem = interop.CreateForWindow(hwnd)?;
@@ -120,14 +140,16 @@ impl Capture {
             let _ = session.SetIsBorderRequired(false);
             let _ = session.SetMinUpdateInterval(TimeSpan { Duration: MIN_INTERVAL });
 
-            let copier = Arc::new(Mutex::new(Copier { ctx, swap: swap.clone(), w, h }));
+            let copier = Arc::new(Mutex::new(Copier { ctx, swap: swap.clone(), w, h, last: size }));
+            let resized = Arc::new(AtomicBool::new(false));
+            let flag = resized.clone();
             let token = pool.FrameArrived(&TypedEventHandler::new(
                 move |pool: windows::core::Ref<Direct3D11CaptureFramePool>, _| {
                     let Some(pool) = pool.as_ref() else { return Ok(()) };
                     let frame = pool.TryGetNextFrame()?;
                     let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
                     let tex: ID3D11Texture2D = access.GetInterface()?;
-                    let c = copier.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let mut c = copier.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
                     let size = frame.ContentSize()?;
                     let b = D3D11_BOX {
                         left: 0,
@@ -141,6 +163,12 @@ impl Capture {
                     c.ctx.CopySubresourceRegion(&back, 0, 0, 0, 0, &tex, 0, Some(&b));
                     let _ = c.swap.Present(0, DXGI_PRESENT(0));
                     let _ = frame.Close();
+                    if size != c.last {
+                        c.last = size;
+                        if !flag.swap(true, Ordering::AcqRel) {
+                            waker.wake();
+                        }
+                    }
                     Ok(())
                 },
             ))?;
@@ -164,7 +192,7 @@ impl Capture {
             backdrop.visual.AddVisual(&child, false, None)?;
             backdrop.device.Commit()?;
             session.StartCapture()?;
-            Ok(Capture { hwnd, backdrop: backdrop.clone(), child, pool, session, token, _device: d3d })
+            Ok(Capture { hwnd, backdrop: backdrop.clone(), child, pool, session, token, item, size, resized, _device: d3d })
         }
     }
 }
