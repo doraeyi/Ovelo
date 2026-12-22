@@ -209,6 +209,8 @@ struct Draft {
     label: String,
     color: u32,
     modules: Vec<String>,
+    /// 副螢幕儀表板正在顯示這個模式。
+    dashboard: bool,
 }
 
 /// 模式頁上每樣東西的位置（繪製與點擊共用同一份計算）。
@@ -1178,7 +1180,7 @@ impl View {
         if l.add.is_some_and(|r| r.contains(x, y)) {
             let mut drafts = self.drafts();
             let n = drafts.len();
-            drafts.push(Draft { label: format!("模式 {}", n + 1), color: PALETTE[n % PALETTE.len()], modules: Vec::new() });
+            drafts.push(Draft { label: format!("模式 {}", n + 1), color: PALETTE[n % PALETTE.len()], modules: Vec::new(), dashboard: false });
             self.selected = n;
             self.write_pages(&drafts);
             return true;
@@ -1250,7 +1252,12 @@ impl View {
 
     fn drafts(&self) -> Vec<Draft> {
         (0..self.cfg.pages.len())
-            .map(|i| Draft { label: self.label(i), color: self.color(i), modules: self.cfg.pages[i].modules.clone() })
+            .map(|i| Draft {
+                label: self.label(i),
+                color: self.color(i),
+                modules: self.cfg.pages[i].modules.clone(),
+                dashboard: self.cfg.pages[i].name.as_deref() == Some(self.cfg.dashboard.mode.as_str()),
+            })
             .collect()
     }
 
@@ -1300,6 +1307,9 @@ impl View {
                 src = edit::remove_section(&src, &format!("page.{name}"));
             }
         }
+        if let Some(mode) = dashboard_mode(&self.cfg, drafts) {
+            src = edit::set_raw(&src, "dashboard", "mode", &edit::quote(&mode));
+        }
         for (i, d) in drafts.iter().enumerate() {
             let entries = [
                 ("name", edit::quote(&d.label)),
@@ -1314,6 +1324,19 @@ impl View {
         }
         self.reload();
     }
+}
+
+/// 模式重新編號（`p1`、`p2`…）之後，`[dashboard] mode` 要改成什麼；None 是不用改。
+/// 儀表板用編號記住顯示哪個模式，不跟著改的話，刪掉前面的模式後會換成別的模式。
+fn dashboard_mode(cfg: &Config, drafts: &[Draft]) -> Option<String> {
+    let old = cfg.dashboard.mode.as_str();
+    // 沒指定，或指定的模式本來就不存在：照舊
+    if old.is_empty() || !cfg.pages.iter().any(|p| p.name.as_deref() == Some(old)) {
+        return None;
+    }
+    // 儀表板的模式被刪掉了：空字串是第一個模式
+    let new = drafts.iter().position(|d| d.dashboard).map_or(String::new(), |i| format!("p{}", i + 1));
+    (new != old).then_some(new)
 }
 
 /// 模組的顯示名稱（外掛區塊顯示 `widget-` 後面的名稱；設定檔裡打錯、不認得的 id 原樣顯示）。
@@ -1436,6 +1459,36 @@ mod tests {
         assert_eq!(alarm_step(7 * 60 + 7, 3), Some(7 * 60 + 5), "不是 5 的倍數時先對齊");
         assert_eq!(alarm_step(7 * 60 + 7, 5), Some(7 * 60 + 10));
         assert_eq!(alarm_step(7 * 60, 1), None);
+    }
+
+    /// 存模式時會重新編號，儀表板要繼續顯示同一個模式。
+    #[test]
+    fn dashboard_follows_its_mode() {
+        let view = |mode: &str, names: [&str; 3]| {
+            let mut v = View::load();
+            v.cfg = Config::default();
+            v.cfg.dashboard.mode = mode.to_owned();
+            v.cfg.pages = names
+                .map(|n| config::Page { name: Some(n.to_owned()), label: None, color: None, modules: Vec::new() })
+                .into();
+            v
+        };
+        let after = |v: &View, remove: Option<usize>| {
+            let mut d = v.drafts();
+            if let Some(i) = remove {
+                d.remove(i);
+            }
+            dashboard_mode(&v.cfg, &d)
+        };
+        let v = view("p2", ["p1", "p2", "p3"]);
+        assert_eq!(after(&v, None), None);
+        assert_eq!(after(&v, Some(0)).as_deref(), Some("p1"), "刪掉前面的模式");
+        assert_eq!(after(&v, Some(1)).as_deref(), Some(""), "刪掉儀表板的模式：改用第一個");
+        assert_eq!(after(&v, Some(2)), None, "刪掉後面的模式");
+        let v = view("work", ["home", "work", "music"]);
+        assert_eq!(after(&v, None).as_deref(), Some("p2"), "手寫的名稱");
+        assert_eq!(after(&view("", ["p1", "p2", "p3"]), Some(0)), None);
+        assert_eq!(after(&view("nosuch", ["p1", "p2", "p3"]), Some(0)), None);
     }
 
     #[test]
