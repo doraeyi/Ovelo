@@ -1,0 +1,42 @@
+# 開發中的分支：推上去就在 GitHub 的 Windows 機器上跑測試與 clippy，並打包成 zip（artifact，不建立 Release）。
+# 不必在開發機上編譯；測試版從 Actions 頁面下載。
+name: ci
+
+on:
+  push:
+    branches: ['claude/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo test --locked --no-fail-fast
+
+  clippy:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo clippy --locked --all-targets -- -D warnings
+
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: 編譯並打包
+        shell: pwsh
+        run: ./scripts/package.ps1 -Version "0.0.0-dev.g$($env:GITHUB_SHA.Substring(0, 7))"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Ovelo-dev
+          path: |
+            dist/*.zip
+            dist/*.sha256
