@@ -103,11 +103,6 @@ pub fn timeline_ms(start: i64, end: i64, position: i64, updated: i64, now: i64, 
     ((pos / TICKS_PER_MS as f64) as u64, (dur / TICKS_PER_MS) as u64)
 }
 
-/// 查詢時用的長度 `asked_ms` 和現在的長度差到會影響結果（[`pick_search`] 容許 3 秒）。現在長度未知時不算。
-pub fn length_changed(asked_ms: u64, now_ms: u64) -> bool {
-    now_ms > 0 && asked_ms.abs_diff(now_ms) > 3000
-}
-
 /// 在 `w × h` 的圖片中央裁出 `tw : th` 比例的最大矩形，回傳 (x, y, 寬, 高)。圖片是空的時回傳 None。
 pub fn center_crop(w: u32, h: u32, tw: u32, th: u32) -> Option<(u32, u32, u32, u32)> {
     if w == 0 || h == 0 || tw == 0 || th == 0 {
@@ -138,6 +133,11 @@ pub fn query_path(artist: &str, title: &str, album: &str, dur_ms: u64) -> String
         let _ = write!(p, "&duration={}", (dur_ms + 500) / 1000);
     }
     p
+}
+
+/// 查詢時用的長度 `asked_ms` 和現在的長度差到會影響結果（[`pick_search`] 容許 3 秒）。現在長度未知時不算。
+pub fn length_changed(asked_ms: u64, now_ms: u64) -> bool {
+    now_ms > 0 && asked_ms.abs_diff(now_ms) > 3000
 }
 
 /// URL 百分比編碼（UTF-8），只保留 RFC 3986 的非保留字元。
