@@ -232,6 +232,8 @@ pub struct Backdrop<'a> {
     pub label: &'a str,
     /// `label` 是模組提供的一行字（歌名）：避開左邊的點點與右邊的標記，用小字、靠左。
     pub caption: bool,
+    /// 目前的標記文字：標記較寬時，膠囊中間的文字要讓位（標記本身由 [`Gfx::draw_badge`] 畫）。
+    pub badge: &'a str,
     pub page: usize,
 }
 
@@ -681,7 +683,8 @@ impl Gfx {
             unsafe { c.d2d().Clear(Some(&windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F::default())) };
             if !text.is_empty() {
                 let h = 22.0;
-                let chip = Rect::new(0.0, (size.h - h) / 2.0, size.w, h);
+                let w = l.badge_w(text);
+                let chip = Rect::new(size.w - w, (size.h - h) / 2.0, w, h);
                 c.fill(chip, Color::Surface, 8.0);
                 // Segoe Fluent Icons 的字元（私用區 U+E000–U+F8FF）：用圖示字型、紅色（隱私指示燈：麥克風／鏡頭使用中）
                 if text.chars().next().is_some_and(|ch| ('\u{E000}'..='\u{F8FF}').contains(&ch)) {
@@ -701,7 +704,7 @@ impl Gfx {
     /// 背景只在排版、固定、切換頁面時重畫（使用者操作才發生，不在每幀的路徑上），
     /// 點點顏色由設定檔決定、數量不定，所以在這裡建一支 brush 重複 SetColor，和 draw_border_color 同樣做法。
     pub fn draw_background(&mut self, l: &Layout, b: &Backdrop) -> Result<()> {
-        let Backdrop { empty, error, pinned, dots, page, label, caption } = *b;
+        let Backdrop { empty, error, pinned, dots, page, label, caption, badge } = *b;
         let surface = unsafe {
             let surface = self.r.surface(l.surf_w, l.surf_h)?;
             self.content.SetContent(&surface)?;
@@ -735,12 +738,10 @@ impl Gfx {
                     }
                 }
             }
-            if caption {
+            if !label.is_empty() {
                 let left = if dots.is_empty() { 14.0 } else { l.dot_dip(dots.len() - 1).x - cap.x + crate::layout::DOT + 8.0 };
-                let r = Rect::new(cap.x + left, cap.y, (cap.w - left - 44.0).max(0.0), cap.h);
-                c.text(label, r, TextStyle::Small, Color::Text, Align::Center);
-            } else if !label.is_empty() {
-                c.text(label, cap, TextStyle::Label, Color::Text, Align::Center);
+                let style = if caption { TextStyle::Small } else { TextStyle::Label };
+                c.text(label, l.caption_dip(left, badge, !caption), style, Color::Text, Align::Center);
             }
             // 模組卡片：同一列等高，模組畫在上面（顏色相同，看起來就是一張卡片）
             for &card in &l.cards {
