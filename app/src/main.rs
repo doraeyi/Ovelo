@@ -63,6 +63,9 @@ const TIMER_CORNER: usize = 6;
 const TIMER_CORNER_DONE: usize = 7;
 /// 按鈕提示：滑鼠停在同一個按鈕上一陣子才顯示。只在面板展開、滑鼠在按鈕上時計時。
 const TIMER_TOOLTIP: usize = 8;
+/// 面板收合一陣子後，把繪圖快取（字形等）佔的記憶體還給系統。一次性；這段時間內再展開就取消，連續開關時不會反覆重建快取。
+const TIMER_TRIM: usize = 9;
+const TRIM_DELAY_MS: u32 = 10_000;
 /// 模組計時器：BASE + 模組代號 × 16 + 模組自訂 id。
 const TIMER_MODULE_BASE: usize = 0x1000;
 
@@ -1264,7 +1267,7 @@ impl App {
     /// 進入全螢幕：立刻收起（不播動畫）、停掉所有計時器、隱藏視窗。之後完全不繪製、不喚醒。
     fn enter_fullscreen(&mut self) -> Result<()> {
         self.fullscreen = true;
-        for id in [TIMER_EXPAND, TIMER_COLLAPSE, TIMER_REGION, TIMER_ACTIVITY] {
+        for id in [TIMER_EXPAND, TIMER_COLLAPSE, TIMER_REGION, TIMER_ACTIVITY, TIMER_TRIM] {
             self.kill_timer(id);
         }
         self.expand_pending = false;
@@ -1298,6 +1301,8 @@ impl App {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
+        // 全螢幕時不留計時器，直接把繪圖快取還給系統，遊戲或影片多一點記憶體可用
+        self.gfx.trim();
         Ok(())
     }
 
@@ -1323,6 +1328,7 @@ impl App {
     // ── 展開／收合 ────────────────────────────────────────
 
     fn expand(&mut self) -> Result<()> {
+        self.kill_timer(TIMER_TRIM);
         if self.gfx.is_lost() {
             self.recover()?;
         }
@@ -1356,6 +1362,7 @@ impl App {
             self.visible = false;
             self.hide_panel_modules();
             self.flush()?;
+            unsafe { SetTimer(Some(self.hwnd), TIMER_TRIM, TRIM_DELAY_MS, None) };
         }
         Ok(())
     }
@@ -1556,6 +1563,10 @@ impl App {
             }
             TIMER_COLLAPSE => self.collapse(),
             TIMER_REGION => self.on_shrink_done(),
+            TIMER_TRIM => {
+                self.gfx.trim();
+                Ok(())
+            }
             TIMER_CONFIG => self.reload_config(),
             TIMER_ACTIVITY => self.end_activity(),
             TIMER_CORNER => self.corner_out(),
