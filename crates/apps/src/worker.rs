@@ -144,6 +144,10 @@ fn run(shared: Arc<Shared>, waker: Waker) {
             return;
         }
         shared.thread_id.store(GetCurrentThreadId(), Ordering::Release);
+        // 面板開著時加入這個模組：圖示的請求可能比這條執行緒早到，那時還沒有地方可以通知
+        if shared.requests.lock().is_ok_and(|r| !r.is_empty()) {
+            let _ = PostThreadMessageW(GetCurrentThreadId(), WM_LOAD_ICONS, WPARAM(0), LPARAM(0));
+        }
 
         // WIC 第一次讀圖示時才建立：載入 windowscodecs 約佔數 MB，從沒展開過就不必付這個成本
         let mut wic: Option<IWICImagingFactory> = None;
