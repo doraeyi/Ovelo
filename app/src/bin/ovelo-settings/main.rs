@@ -83,8 +83,9 @@ struct App {
     scratch: Vec<u16>,
     /// 模式名稱的輸入框（Windows 內建的 EDIT，打字與輸入法都交給系統）。
     edit: HWND,
-    /// 輸入框目前在編輯什麼；換了對象才重設內容，打字中不會被蓋掉。
-    edit_key: Option<view::EditKey>,
+    /// 輸入框目前在編輯什麼，和當時實際的名稱。其中一個變了才重設內容，打字中不會被蓋掉。
+    /// 只看第幾個模式不夠：刪掉前面的模式後，同一個位置會變成別的模式。
+    edit_key: Option<(view::EditKey, String)>,
     font: HFONT,
     /// 輸入框底色（WM_CTLCOLOREDIT 用）。
     edit_bg: HBRUSH,
@@ -187,9 +188,10 @@ impl App {
                         ((r.h - 12.0) * scale) as i32,
                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                     );
-                    if self.edit_key != Some(key) {
-                        self.edit_key = Some(key);
-                        let text = windows::core::HSTRING::from(label);
+                    let now = Some((key, label));
+                    if self.edit_key != now {
+                        let text = windows::core::HSTRING::from(now.as_ref().map_or("", |(_, label)| label));
+                        self.edit_key = now;
                         let _ = SetWindowTextW(self.edit, &text);
                     }
                 }
@@ -203,7 +205,7 @@ impl App {
 
     /// 輸入框失去焦點（點了別的地方或按 Enter）：存下內容。
     fn commit_name(&mut self) {
-        let Some(key) = self.edit_key else { return };
+        let Some((key, _)) = self.edit_key else { return };
         let mut buf = [0u16; 64];
         let n = unsafe { GetWindowTextW(self.edit, &mut buf) } as usize;
         let text = String::from_utf16_lossy(&buf[..n]);
