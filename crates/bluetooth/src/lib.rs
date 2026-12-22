@@ -152,7 +152,7 @@ fn draw_ring(c: &mut Canvas, cx: f32, level: Option<u8>, charging: bool, low: bo
     let color = if low { Color::Danger } else { Color::Accent };
     c.ring((cx, RING_Y), RING_R, 2.5, frac, color, Color::Surface);
     if charging {
-        c.text("⚡", Rect::new(cx - 8.0, RING_Y - 9.0, 16.0, 18.0), TextStyle::Small, color, Align::Center);
+        c.text("⚡\u{FE0E}", Rect::new(cx - 8.0, RING_Y - 9.0, 16.0, 18.0), TextStyle::Small, color, Align::Center);
     }
     let fg = if level.is_some() { Color::Text } else { Color::TextDim };
     c.text(pct, Rect::new(cx - 30.0, RING_Y + RING_R + 2.0, 60.0, 18.0), TextStyle::Small, fg, Align::Center);

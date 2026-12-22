@@ -257,10 +257,17 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// 在矩形內畫一行文字（垂直置中，超出範圍會被裁掉）。表情符號用彩色字型。
+    /// 在矩形內畫一行文字（垂直置中，超出範圍會被裁掉）。表情符號用彩色字型；
+    /// 文字裡有 U+FE0E（文字樣式選擇符）時整行用單色，介面自己的圖示（例如計時器的 ⏱）才會和其他圖示一致。
     pub fn text(&mut self, s: &str, r: Rect, style: TextStyle, color: Color, align: Align) {
         self.scratch.clear();
         self.scratch.extend(s.encode_utf16());
+        // 字型本身不理會 U+FE0E，要自己關掉彩色
+        let options = if self.scratch.contains(&0xFE0E) {
+            D2D1_DRAW_TEXT_OPTIONS_CLIP
+        } else {
+            D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT
+        };
         let format = self.res.format(style);
         let rect = self.d2d_rect(r);
         unsafe {
@@ -274,7 +281,7 @@ impl<'a> Canvas<'a> {
                 format,
                 &rect,
                 self.res.brush(color),
-                D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                options,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
         }
