@@ -7,6 +7,7 @@
 //! - 抓歌詞另開短命的執行緒（WinHTTP 會阻塞數秒），結果丟回這條執行緒的 channel。
 //!   每首歌只抓一次，結果（含「找不到」）快取在記憶體；網路錯誤不快取，下次展開或換歌再試。
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -90,6 +91,15 @@ pub struct Art {
     pub pixels: Vec<u8>,
 }
 
+impl Art {
+    /// 用來判斷封面有沒有變。
+    fn signature(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.pixels.hash(&mut h);
+        h.finish()
+    }
+}
+
 pub type Shared = Arc<Mutex<Inbox>>;
 
 pub fn take(shared: &Shared) -> Inbox {
@@ -125,6 +135,7 @@ fn run(shared: Shared, waker: Waker, events: Sender<Cmd>, rx: Receiver<Cmd>, vid
         pending: None,
         video,
         thumb: None,
+        art_sig: None,
         wic: None,
     };
     w.init();
@@ -199,6 +210,8 @@ struct Worker {
     video: bool,
     /// 目前曲目的縮圖（影片背景開啟時才解碼）。
     thumb: Option<IRandomAccessStreamReference>,
+    /// 已經交給主執行緒的封面像素的雜湊；None 表示沒有封面。
+    art_sig: Option<u64>,
     wic: Option<IWICImagingFactory>,
 }
 
@@ -270,6 +283,7 @@ impl Worker {
         let Some(s) = &self.session else {
             self.track = None;
             self.thumb = None;
+            self.art_sig = None;
             self.publish(|i| {
                 i.lyrics = Some(Lyrics::NoMedia);
                 i.source = Some((String::new(), String::new()));
@@ -312,6 +326,11 @@ impl Worker {
         let thumb = props.Thumbnail().ok();
         let key = format!("{artist}\u{1}{title}");
         if self.track.as_ref().is_some_and(|t| t.key == key) {
+            // 播放器常常先換歌名、封面晚一步才換，剛才讀到的可能還是上一首的。收起時只記下，展開會再走到這裡
+            self.thumb = thumb;
+            if self.video && self.visible {
+                self.refresh_art();
+            }
             return;
         }
         let aumid = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
@@ -319,6 +338,7 @@ impl Worker {
         self.track = Some(Track { key, artist, title, album });
         self.thumb = thumb;
         let art = if self.video { self.decode_thumb() } else { None };
+        self.art_sig = art.as_ref().map(Art::signature);
         self.publish(|i| {
             i.source = Some(source);
             i.art = Some(art);
@@ -455,7 +475,22 @@ impl Worker {
     fn set_video(&mut self, on: bool) {
         self.video = on;
         let art = if on { self.decode_thumb() } else { self.wic = None; None };
+        self.art_sig = art.as_ref().map(Art::signature);
         self.publish(|i| i.art = Some(art));
+    }
+
+    /// 重讀目前這首歌的封面，和上次不同才交給主執行緒。
+    fn refresh_art(&mut self) {
+        let art = self.decode_thumb();
+        // 有封面但讀取失敗：保留原本的
+        if self.thumb.is_some() && art.is_none() {
+            return;
+        }
+        let sig = art.as_ref().map(Art::signature);
+        if sig != self.art_sig {
+            self.art_sig = sig;
+            self.publish(|i| i.art = Some(art));
+        }
     }
 
     /// 讀取縮圖 → WIC 解碼 → 裁成卡片比例（置中）→ 縮到 ART_W × ART_H → premultiplied BGRA。
