@@ -96,5 +96,5 @@ if ($AutoStart) {
 
 Write-Host ''
 Write-Host "已安裝並啟動日常版：$installed（版本 $commit）"
-Write-Host '在膠囊上按右鍵可以結束；要再開啟，執行上面那個檔案，或再跑一次這個腳本。'
+Write-Host '在系統匣的 Ovelo 圖示按右鍵可以結束；要再開啟，執行上面那個檔案，或再跑一次這個腳本。'
 Write-Host "指令列工具：$(Join-Path $installDir 'ovelo-cli.exe') notify `"訊息`""

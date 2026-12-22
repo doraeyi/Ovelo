@@ -19,7 +19,7 @@
 
 ---
 
-Ovelo 在螢幕上方放一顆小膠囊，平常只顯示時間，有事情時往兩側拉長一行重點（換歌、Claude 跑完、會議快開始），滑鼠移上去或按快捷鍵就展開成完整面板。名字取自 **Over**（在上方）＋ **Velo**（速度）。
+Ovelo 在螢幕上方放一顆小膠囊，平常安靜地待著，有事情時往兩側拉長一行重點（換歌、Claude 跑完、會議快開始），滑鼠移上去或按快捷鍵就展開成完整面板。名字取自 **Over**（在上方）＋ **Velo**（速度）。
 
 <p align="center">
   <img src="docs/images/capsule.png" alt="收合時的膠囊：模式點點與正在播放的歌" width="220"><br>
@@ -38,7 +38,7 @@ Ovelo 在螢幕上方放一顆小膠囊，平常只顯示時間，有事情時�
 
 ## 特色
 
-- **幾乎不佔資源**：閒置約 10 MB 記憶體、0% CPU（不輪詢，全部靠系統事件喚醒），執行檔不到 2 MB。
+- **幾乎不佔資源**：閒置約 10 MB 記憶體、0% CPU（不輪詢，全部靠系統事件喚醒），執行檔約 2 MB。
 - **快**：約 0.1 秒出現；展開／收合動畫交給 Windows 的合成器（DWM）用 GPU 跑，不掉幀。
 - **不打擾**：全螢幕（看影片、簡報、遊戲）時自動隱藏，期間的通知等你離開全螢幕再整合成一則摘要。
 - **原生**：Rust + Direct2D + DirectComposition，不用網頁引擎、不用 GUI 框架。
@@ -89,7 +89,7 @@ Ovelo 在螢幕上方放一顆小膠囊，平常只顯示時間，有事情時�
 |---|---|
 | 展開面板 | 滑鼠移到膠囊上，或按 `Ctrl+Alt+O`（再按一次收合） |
 | 開啟設定 | 系統匣圖示按右鍵 →「設定…」，或面板上的齒輪 |
-| 切換模式 | 點面板下方的點點 |
+| 切換模式 | 點膠囊左邊的點點，一個點是一個模式 |
 | 結束 | 系統匣圖示按右鍵 →「結束 Ovelo」 |
 
 設定視窗可以調整：模式與模組排列（有即時預覽）、各模組選項、膠囊寬度與位置、主題與強調色、全螢幕時是否隱藏、快捷鍵、開機自動啟動。所有設定存在 `%APPDATA%\Ovelo\config.toml`，也可以直接用文字編輯器改，存檔後立即套用。
@@ -154,11 +154,11 @@ cargo build --release       # 產出 target\release\ovelo.exe、ovelo-cli.exe、
 
 ## English
 
-**Ovelo** is a **Dynamic Island–style notch for Windows 10 and Windows 11**: a small capsule at the top of the screen that shows the time, stretches out for live activities (song changes, Claude Code finished, meeting starting soon), and expands into a full panel on hover or with a global hotkey (`Ctrl+Alt+O`).
+**Ovelo** is a **Dynamic Island–style notch for Windows 10 and Windows 11**: a small capsule at the top of the screen that stays quiet, stretches out for live activities (song changes, Claude Code finished, meeting starting soon), and expands into a full panel on hover or with a global hotkey (`Ctrl+Alt+O`).
 
 **Why Ovelo**
 
-- **Tiny footprint** – about 10 MB of RAM and 0% CPU when idle (event-driven, no polling); the executable is under 2 MB.
+- **Tiny footprint** – about 10 MB of RAM and 0% CPU when idle (event-driven, no polling); the executable is about 2 MB.
 - **Fast and smooth** – appears in about 0.1 s; expand/collapse animations run on the GPU through DirectComposition and DWM.
 - **Stays out of the way** – hides automatically in full-screen apps, games and presentations, and summarizes notifications afterwards.
 - **Native** – Rust, Win32, Direct2D and DirectComposition. No Electron, no webview, no GUI framework.
