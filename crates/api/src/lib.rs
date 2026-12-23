@@ -48,6 +48,8 @@ pub enum Event {
     FilesHover(bool),
     /// 檔案放下了，用 [`Context::take_dropped_files`] 取得路徑。面板還沒展開時也可能收到。
     FilesDropped,
+    /// 使用者點了這個模組用 [`Context::show_action`] 顯示的即時活動。
+    ActivityClicked,
 }
 
 /// 模組透過它向核心提出要求。
@@ -66,6 +68,12 @@ pub trait Context {
     /// 面板收起時也能用（這正是它的用途）。新的活動會取代正在顯示的活動。
     /// `color` 是訊息前小圓點的顏色，通常用 `Accent`（一般）或 `Danger`（警告）。
     fn show_activity(&mut self, text: &str, color: Color, duration_ms: u32);
+    /// 可以點的即時活動：樣子和 [`Context::show_activity`] 一樣，但顯示期間滑鼠移上去不會展開面板，
+    /// 點一下膠囊就收起來，並送 [`Event::ActivityClicked`] 給這個模組。
+    /// 只用在「點一下就能完成」的事；沒點的話時間到自己收掉。面板展開時只顯示文字，不能點。
+    fn show_action(&mut self, text: &str, color: Color, duration_ms: u32) {
+        self.show_activity(text, color, duration_ms);
+    }
     /// 收合膠囊右側的小標記（例如輸入法的「中」「英」），面板收起時也看得到。
     /// 最多 [`BADGE_MAX`] 位元組（UTF-8，超過會在字元邊界截斷），空字串＝不顯示。
     /// 第一個字是 Segoe Fluent Icons 的圖示字元（U+E000–U+F8FF）時，用圖示字型、警示色畫。

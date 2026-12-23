@@ -128,8 +128,9 @@ fn module_timer_id(token: usize, id: u8) -> usize {
     TIMER_MODULE_BASE + token * MAX_TIMERS as usize + id as usize
 }
 
-/// 模組要求顯示的即時活動：文字、圓點顏色、顯示多久（0 = 停留到使用者展開面板看過為止）。
-type ActivityRequest = (String, Color, u32);
+/// 模組要求顯示的即時活動：文字、圓點顏色、顯示多久（0 = 停留到使用者展開面板看過為止）、
+/// 點了要通知哪個模組代號（`Context::show_action`）。
+type ActivityRequest = (String, Color, u32, Option<usize>);
 
 /// 正在顯示的即時活動。
 struct ActiveNotice {
@@ -139,6 +140,8 @@ struct ActiveNotice {
     sticky: bool,
     /// 大型即時活動（卡片）：由這個模組代號的 `draw_activity` 畫，膠囊展開成 `layout.rich`。
     rich: Option<usize>,
+    /// 點了要通知哪個模組代號；有的話，收合時滑鼠移上去不展開面板，才點得到。
+    action: Option<usize>,
 }
 
 /// 模組要求的大型即時活動：模組代號、顯示多久、位置。
@@ -215,7 +218,11 @@ impl Context for ModuleCx<'_> {
     }
 
     fn show_activity(&mut self, text: &str, color: Color, duration_ms: u32) {
-        *self.activity = Some((text.to_owned(), color, duration_ms));
+        *self.activity = Some((text.to_owned(), color, duration_ms, None));
+    }
+
+    fn show_action(&mut self, text: &str, color: Color, duration_ms: u32) {
+        *self.activity = Some((text.to_owned(), color, duration_ms, Some(self.token)));
     }
 
     fn show_rich_activity(&mut self, duration_ms: u32, placement: Placement) {
@@ -910,8 +917,13 @@ impl App {
             && self.start_rich(token, ms, placement)?
         {
             Ok(())
-        } else if let Some((text, color, ms)) = text {
-            self.start_activity(text, color, ms)
+        } else if let Some((text, color, ms, action)) = text {
+            self.start_activity(text, color, ms)?;
+            // 全螢幕期間沒有顯示，activity 是空的
+            if let Some(a) = &mut self.activity {
+                a.action = action;
+            }
+            Ok(())
         } else if drawn {
             self.gfx.commit()
         } else {
@@ -1009,6 +1021,12 @@ impl App {
         if self.target != Target::Expanded {
             self.expand_pending = false;
             self.kill_timer(TIMER_EXPAND);
+            if let Some(token) = self.action() {
+                self.kill_timer(TIMER_ACTIVITY);
+                self.end_activity()?;
+                self.dispatch_token(token, Event::ActivityClicked);
+                return self.flush();
+            }
             if let Some(page) = dot {
                 self.switch_page(page)?;
             }
@@ -1082,7 +1100,7 @@ impl App {
         self.gfx.draw_activity(&self.layout, &text, color, expanded)?;
         self.gfx.show_activity(true)?;
         let sticky = ms == 0;
-        self.activity = Some(ActiveNotice { text, color, sticky, rich: None });
+        self.activity = Some(ActiveNotice { text, color, sticky, rich: None, action: None });
         if sticky {
             self.kill_timer(TIMER_ACTIVITY);
         } else {
@@ -1117,7 +1135,7 @@ impl App {
         self.gfx.show_activity(false)?;
         self.gfx.show_rich(&self.layout, slot.module.as_mut(), self.spring_open)?;
         self.activity =
-            Some(ActiveNotice { text: String::new(), color: Color::Accent, sticky: false, rich: Some(token) });
+            Some(ActiveNotice { text: String::new(), color: Color::Accent, sticky: false, rich: Some(token), action: None });
         unsafe { SetTimer(Some(self.hwnd), TIMER_ACTIVITY, ms.max(500), None) };
         // 同一張卡片只是重畫（例如電量更新）時形狀不變，animate_to 會原地停住
         self.animate_to(Target::Activity)?;
@@ -1204,6 +1222,11 @@ impl App {
             Some(a) if a.rich.is_none() => self.gfx.draw_activity(&self.layout, &a.text, a.color, expanded),
             _ => Ok(()),
         }
+    }
+
+    /// 膠囊上正顯示可以點的即時活動時，點了要通知哪個模組代號。
+    fn action(&self) -> Option<usize> {
+        self.activity.as_ref().filter(|_| self.target == Target::Activity).and_then(|a| a.action)
     }
 
     fn end_activity(&mut self) -> Result<()> {
@@ -1509,7 +1532,7 @@ impl App {
             self.tracking_mouse = unsafe { TrackMouseEvent(&mut tme) }.is_ok();
         }
         self.kill_timer(TIMER_COLLAPSE);
-        if self.target != Target::Expanded && !self.expand_pending {
+        if self.target != Target::Expanded && !self.expand_pending && self.action().is_none() {
             self.expand_pending = true;
             unsafe { SetTimer(Some(self.hwnd), TIMER_EXPAND, self.config.hover_delay_ms.max(1), None) };
         }

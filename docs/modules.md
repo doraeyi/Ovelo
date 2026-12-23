@@ -34,6 +34,7 @@ Ovelo 的每個功能（時鐘、音樂、Claude 用量、RustDesk…）都是�
 | `Wheel { x, y, notches }` | 面板展開時，滑鼠在模組上滾動滾輪 | `notches` 往上為正，觸控板會有小數，自己累積到整格再捲。範例見 `crates/notifications` |
 | `ClipboardChanged` | 系統剪貼簿變了，收合時也會送 | 只送給 `watches_clipboard()` 回傳 `true` 的模組；到背景執行緒讀內容。範例見 `crates/clipboard` |
 | `FilesHover(bool)`、`FilesDropped` | 使用者拖著檔案停在膠囊上／離開、放下 | 只送給 `accepts_files()` 回傳 `true` 的模組；放下時用 `cx.take_dropped_files()` 取路徑。範例見 `crates/shelf` |
+| `ActivityClicked` | 使用者點了你用 `cx.show_action` 顯示的即時活動 | 做那件事（這時系統允許切換前景視窗）。範例見 `crates/resume` |
 
 `match event` 最後請留一條 `_ => {}`：之後新增事件時，不用的模組不必跟著改。
 
@@ -87,6 +88,14 @@ cx.show_activity("Claude 任務完成", Color::Accent, 3000);
 - 面板收起時也能用，這正是它的用途。新的活動會取代正在顯示的活動。
 - 一般訊息用 `Color::Accent`，警告用 `Color::Danger`。文字要短（大約 20 個中文字以內），太長會以「…」截斷。
 - 不要濫用：只用在使用者真的會想知道的事件，例如任務完成、狀態改變，不要用在定期更新。
+
+### 可以點的即時活動（`show_action`）
+
+點一下就能完成的事（例如回到某個視窗）用 `cx.show_action(文字, 顏色, 毫秒)`，被點時會收到 `Event::ActivityClicked`。
+
+- 顯示期間滑鼠移到膠囊上**不會展開面板**，否則還沒點到就展開了；所以只給幾秒，不要用停留型（0）。
+- 文字用動詞開頭，讓人看得出可以點。面板展開時只顯示文字、不能點，面板上要有同樣的入口。
+- 全螢幕期間的會延後成一般文字，不能點。
 
 ### 大型即時活動（卡片，`show_rich_activity`）
 
