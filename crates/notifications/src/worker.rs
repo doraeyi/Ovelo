@@ -3,7 +3,7 @@
 //! 平常停在 `recv()` 等指令（不佔 CPU）。指令只在使用者展開面板、按清除時才來，
 //! 所以這個執行緒不會自己醒來。第一次展開面板時才建立，之後常駐。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use ovelo_api::Waker;
@@ -42,7 +42,7 @@ pub enum Cmd {
     Remove(Vec<u32>),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Raw {
     pub id: u32,
     pub aumid: String,
@@ -78,13 +78,37 @@ pub fn spawn(waker: Waker) -> std::io::Result<(Sender<Cmd>, Receiver<Out>)> {
     Ok((tx, orx))
 }
 
+/// 讀過的東西。讀一則通知要跨行程呼叫好幾次，25 則約 155 ms，而展開面板時大多沒有變。
+#[derive(Default)]
+struct Seen {
+    /// 通知編號 → 內容。通知不在了就跟著移除；`None` 是讀不到內容的通知。
+    items: HashMap<u32, (i64, Option<Raw>)>,
+    /// 沒有圖示可用的 AUMID，不必每次重試。
+    no_icon: HashSet<String>,
+}
+
+impl Seen {
+    /// 沒看過（編號或建立時間不同）才呼叫 `read`。
+    fn get(&mut self, id: u32, created: i64, read: impl FnOnce() -> Option<Raw>) -> Option<Raw> {
+        match self.items.get(&id) {
+            Some((at, raw)) if *at == created => raw.clone(),
+            _ => {
+                let raw = read();
+                self.items.insert(id, (created, raw.clone()));
+                raw
+            }
+        }
+    }
+}
+
 fn run(rx: Receiver<Cmd>, out: Sender<Out>, waker: Waker) {
     let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
     let mut wic: Option<IWICImagingFactory> = None;
+    let mut seen = Seen::default();
     while let Ok(cmd) = rx.recv() {
         match cmd {
             Cmd::Refresh { known } => {
-                let result = refresh(&known, &mut wic).unwrap_or(Out::Failed);
+                let result = refresh(&known, &mut seen, &mut wic).unwrap_or(Out::Failed);
                 if out.send(result).is_err() {
                     break;
                 }
@@ -105,7 +129,11 @@ fn run(rx: Receiver<Cmd>, out: Sender<Out>, waker: Waker) {
     }
 }
 
-fn refresh(known: &HashSet<String>, wic: &mut Option<IWICImagingFactory>) -> windows::core::Result<Out> {
+fn refresh(
+    known: &HashSet<String>,
+    seen: &mut Seen,
+    wic: &mut Option<IWICImagingFactory>,
+) -> windows::core::Result<Out> {
     let l = UserNotificationListener::Current()?;
     if l.GetAccessStatus()? != UserNotificationListenerAccessStatus::Allowed {
         // 未打包程式不會跳出詢問，只會回傳目前的狀態（見 docs/decisions.md）
@@ -114,26 +142,41 @@ fn refresh(known: &HashSet<String>, wic: &mut Option<IWICImagingFactory>) -> win
         }
     }
     let list = l.GetNotificationsAsync(NotificationKinds::Toast)?.join()?;
-    let mut items = Vec::with_capacity((list.Size()? as usize).min(MAX_ITEMS));
+    // 新的在前；只留最新的 MAX_ITEMS 則
+    let mut toasts = Vec::with_capacity(list.Size()? as usize);
+    for u in &list {
+        let Ok(id) = u.Id() else { continue };
+        toasts.push((id, u.CreationTime().map(|d| d.UniversalTime).unwrap_or(0), u));
+    }
+    toasts.sort_by_key(|&(_, created, _)| std::cmp::Reverse(created));
+    let ids: HashSet<u32> = toasts.iter().map(|t| t.0).collect();
+    seen.items.retain(|id, _| ids.contains(id));
+
+    let mut items = Vec::with_capacity(toasts.len().min(MAX_ITEMS));
     let mut icons = Vec::new();
     let mut decoded: HashSet<String> = HashSet::new();
-    for u in &list {
-        let Some(raw) = read(&u) else { continue };
+    for (id, created, u) in toasts {
+        if items.len() == MAX_ITEMS {
+            break;
+        }
+        let Some(raw) = seen.get(id, created, || read(&u, id, created)) else { continue };
         if !known.contains(&raw.aumid)
+            && !seen.no_icon.contains(&raw.aumid)
             && decoded.insert(raw.aumid.clone())
-            && let Some(icon) = logo(&u, &raw.aumid, wic)
         {
-            icons.push(icon);
+            match logo(&u, &raw.aumid, wic) {
+                Some(icon) => icons.push(icon),
+                None => {
+                    seen.no_icon.insert(raw.aumid.clone());
+                }
+            }
         }
         items.push(raw);
     }
-    // 新的在前；只留最新的 MAX_ITEMS 則
-    items.sort_by_key(|i| std::cmp::Reverse(i.sort));
-    items.truncate(MAX_ITEMS);
     Ok(Out::List { items, icons })
 }
 
-fn read(u: &UserNotification) -> Option<Raw> {
+fn read(u: &UserNotification, id: u32, sort: i64) -> Option<Raw> {
     let info = u.AppInfo().ok()?;
     let aumid = info.AppUserModelId().map(|s| s.to_string()).unwrap_or_default();
     let app = info.DisplayInfo().and_then(|d| d.DisplayName()).map(|s| s.to_string()).unwrap_or_default();
@@ -155,9 +198,8 @@ fn read(u: &UserNotification) -> Option<Raw> {
             body.push_str(&s);
         }
     }
-    let sort = u.CreationTime().map(|d| d.UniversalTime).unwrap_or(0);
     Some(Raw {
-        id: u.Id().ok()?,
+        id,
         aumid,
         app: one_line(&app, 40),
         title,
@@ -228,4 +270,46 @@ pub fn open(target: String) {
             CoUninitialize();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn raw(id: u32, title: &str) -> Option<Raw> {
+        let title = title.to_owned();
+        Some(Raw { id, aumid: String::new(), app: String::new(), title, body: String::new(), sort: 0, when: Stamp::default() })
+    }
+
+    #[test]
+    fn unchanged_notifications_are_read_once() {
+        let mut seen = Seen::default();
+        assert_eq!(seen.get(1, 10, || raw(1, "a")).unwrap().title, "a");
+        assert_eq!(seen.get(1, 10, || panic!("沒變就不該重讀")).unwrap().title, "a");
+        // 編號被重複使用：建立時間不同就重讀
+        assert_eq!(seen.get(1, 20, || raw(1, "b")).unwrap().title, "b");
+        // 讀不到內容的也記住
+        assert!(seen.get(2, 10, || None).is_none());
+        assert!(seen.get(2, 10, || panic!("沒變就不該重讀")).is_none());
+    }
+
+    /// 讀真的通知中心，只印數量與時間：`cargo test --release -p ovelo-notifications -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn repeated_refresh_is_fast_and_identical() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let (mut seen, mut wic, known) = (Seen::default(), None, HashSet::new());
+        let mut run = || {
+            let t = std::time::Instant::now();
+            let Ok(Out::List { items, .. }) = refresh(&known, &mut seen, &mut wic) else { panic!("讀不到通知") };
+            (t.elapsed(), items.iter().map(|i| (i.id, i.title.clone(), i.body.clone(), i.sort)).collect::<Vec<_>>())
+        };
+        let (first, a) = run();
+        let (second, b) = run();
+        println!("{} 則：第一次 {first:?}，第二次 {second:?}", a.len());
+        assert!(a.is_sorted_by_key(|i| std::cmp::Reverse(i.3)));
+        assert!(a == b);
+    }
 }
