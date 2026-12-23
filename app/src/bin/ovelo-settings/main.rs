@@ -251,6 +251,8 @@ impl App {
                 let _ = InvalidateRect(Some(self.edit), None, true);
             }
         }
+        // 視窗變高、或內容變短：捲動位置拉回範圍內，底部才不會留下空白
+        self.view.wheel(0.0, self.size_dip());
         self.place_edit();
         self.redraw();
     }
