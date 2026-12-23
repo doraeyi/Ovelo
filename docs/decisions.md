@@ -832,6 +832,22 @@ CLAUDE.md 第 3 節已加入「設定視窗」一段（使用者同意）。
 - `cargo run -p ovelo-clipboard --example clipprobe`：在另一個 window station（有自己的剪貼簿）測試，不碰使用者的剪貼簿。一般文字記錄、四種標記的判斷、寫回後不重複記錄都正確；剪貼簿被占用時試 8 次、424 ms 後放棄，對方的不受影響；改 8 次收到 8 次通知。
 - 還沒做：在執行中的 Ovelo 上操作、閒置記憶體與 CPU 量測。
 
+## 2026-12-23　C 執行階段連結進執行檔（`crt-static`）
+
+**問題**：Rust 的 MSVC 版預設動態連結 `vcruntime140.dll`。它不是 Windows 內建的，要裝過 Visual C++ 可轉散發套件才有；開發機一定有，所以看不出來。沒有它的電腦解壓縮後打不開 Ovelo，和「不需要安裝」的說明不符。
+
+**做法**：`.cargo/config.toml` 對 `x86_64-pc-windows-msvc` 加 `target-feature=+crt-static`。`scripts/package.ps1` 打包前檢查三個執行檔都沒有用到 `vcruntime140.dll`。
+
+**代價**（同一台電腦、同一份設定交替各量兩次，簡化量法，不是 `measure.ps1`）：
+
+| | 原本 | 連結進去 |
+|---|---|---|
+| `ovelo.exe` | 2,010,112 位元組 | 2,118,144 位元組（+5.4%） |
+| 啟動到膠囊出現 | 261、326 ms | 280、187 ms |
+| 閒置 20 秒 CPU | 0、0 ms | 0、0 ms |
+| 收合時 Private Working Set | 5.48、4.96 MB | 5.67、5.62 MB |
+| 開過面板後 | 7.08、6.88 MB | 7.23、7.05 MB |
+
 ## 2026-12-22　檔案置物架（`crates/shelf`）與檔案拖放
 
 **分工**：OLE 介面在 `app/src/dragdrop.rs`，流程在 `app/src/drag.rs`，模組只看到 `accepts_files`、`drag_files`、`Event::FilesHover`／`FilesDropped`、`Context::take_dropped_files`。沒有模組要檔案時不 `OleInitialize`、不 `RegisterDragDrop`。
