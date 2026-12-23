@@ -3,7 +3,8 @@
 //! 剪貼簿一次只能有一個程式打開，而且 `GetClipboardData` 可能要等來源程式現場產生內容，
 //! 所以全部不在主執行緒做。打不開時最多重試 [`TRIES`] 次就放棄這一次。
 
-use std::path::PathBuf;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
@@ -43,12 +44,38 @@ pub enum Out {
     Text(String),
     Wrote(bool),
     Loaded(Vec<(bool, String)>),
+    /// 存檔在，但現在讀不到（例如被防毒或備份軟體鎖住）。讀到之前不能存，會蓋掉它。
+    LoadFailed,
 }
 
 /// 存檔位置（內容用 DPAPI 加密）。
 fn path() -> PathBuf {
     let base = std::env::var_os("APPDATA").map_or_else(std::env::temp_dir, PathBuf::from);
     base.join("Ovelo").join("clipboard.dat")
+}
+
+/// 解不開的存檔搬到這裡。
+fn set_aside(p: &Path) -> PathBuf {
+    p.with_extension("bad")
+}
+
+/// 讀存檔。沒有檔案是空的；檔案在卻打不開是錯誤，呼叫的人不可以當成空的。
+fn load(p: &Path) -> std::io::Result<Vec<(bool, String)>> {
+    let data = match std::fs::read(p) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        r => r?,
+    };
+    if let Some(plain) = unprotect(&data) {
+        return Ok(logic::decode(&plain));
+    }
+    // 換了電腦或重設過 Windows 密碼，之後也解不開：搬到旁邊留著，重新開始記錄
+    std::fs::rename(p, set_aside(p))?;
+    Ok(Vec::new())
+}
+
+fn delete(p: &Path) {
+    let _ = std::fs::remove_file(p);
+    let _ = std::fs::remove_file(set_aside(p));
 }
 
 pub fn spawn(waker: Waker) -> std::io::Result<(Sender<Cmd>, Receiver<Out>)> {
@@ -61,16 +88,13 @@ pub fn spawn(waker: Waker) -> std::io::Result<(Sender<Cmd>, Receiver<Out>)> {
             let result = match cmd {
                 Cmd::Read => clip.read().map(Out::Text),
                 Cmd::Write(text) => Some(Out::Wrote(clip.write(&text))),
-                Cmd::Load => {
-                    let plain = std::fs::read(path()).ok().and_then(|d| unprotect(&d)).unwrap_or_default();
-                    Some(Out::Loaded(logic::decode(&plain)))
-                }
+                Cmd::Load => Some(load(&path()).map_or(Out::LoadFailed, Out::Loaded)),
                 Cmd::Save(plain) => {
                     save(&plain);
                     None
                 }
                 Cmd::Delete => {
-                    let _ = std::fs::remove_file(path());
+                    delete(&path());
                     None
                 }
             };
@@ -309,5 +333,33 @@ mod tests {
         assert!(!enc.windows(6).any(|w| w == b"secret"), "檔案裡看不到原文");
         assert!(unprotect(&enc).as_deref() == Some(plain));
         assert!(unprotect(b"garbage").is_none());
+    }
+
+    #[test]
+    fn unreadable_history_is_never_treated_as_empty() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let dir = std::env::temp_dir().join(format!("ovelo-clip-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("clipboard.dat");
+        assert!(load(&p).unwrap().is_empty(), "還沒有存檔");
+
+        let mut h = logic::History::default();
+        h.add("舊的內容".into());
+        std::fs::write(&p, protect(&h.encode()).unwrap()).unwrap();
+        {
+            // 別的程式獨占檔案
+            let _held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap();
+            assert!(load(&p).is_err());
+        }
+        assert_eq!(load(&p).unwrap(), [(false, "舊的內容".to_owned())]);
+
+        // 解不開的留在旁邊；使用者關掉存檔時兩份都刪
+        std::fs::write(&p, b"garbage").unwrap();
+        assert!(load(&p).unwrap().is_empty());
+        assert_eq!(std::fs::read(set_aside(&p)).unwrap(), b"garbage");
+        std::fs::write(&p, b"x").unwrap();
+        delete(&p);
+        assert!(!p.exists() && !set_aside(&p).exists());
+        std::fs::remove_dir(&dir).unwrap();
     }
 }

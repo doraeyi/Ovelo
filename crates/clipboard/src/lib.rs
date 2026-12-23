@@ -37,6 +37,8 @@ enum Disk {
     Off,
     /// 正在讀舊的歷史，讀完之前不能存（會蓋掉還沒讀到的）。
     Loading,
+    /// 存檔讀不到。先不存（會蓋掉舊的），下次清單改變時再讀一次。
+    Failed,
     /// 每次改變就存。
     On,
 }
@@ -102,8 +104,13 @@ impl Clipboard {
     /// 清單改變後：更新標題、修正捲動位置、需要的話存檔。
     fn changed(&mut self, cx: &mut dyn Context) {
         self.refresh();
-        if self.disk == Disk::On {
-            self.send(Cmd::Save(self.history.encode()));
+        match self.disk {
+            Disk::On => self.send(Cmd::Save(self.history.encode())),
+            Disk::Failed => {
+                self.disk = Disk::Loading;
+                self.send(Cmd::Load);
+            }
+            _ => {}
         }
         cx.request_redraw();
     }
@@ -136,6 +143,11 @@ impl Clipboard {
                 }
                 Out::Wrote(true) => cx.show_activity("已複製", Color::Accent, 1500),
                 Out::Wrote(false) => cx.show_activity("剪貼簿被其他程式占用，請再點一次", Color::Danger, 3000),
+                Out::LoadFailed => {
+                    if self.disk == Disk::Loading {
+                        self.disk = Disk::Failed;
+                    }
+                }
                 Out::Loaded(old) => {
                     // 讀的期間又把 persist 關掉了：不要把舊歷史帶回來
                     if self.disk == Disk::Loading {
