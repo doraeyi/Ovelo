@@ -78,7 +78,7 @@ enabled = ["clock", "media"]
 # [module.widget-sysinfo]
 # title = "系統"
 # icon = "\uE7F4"
-# command = "pythonw D:\Ovelo\scripts\plugins\sysinfo.py"
+# command = 'pythonw D:\Ovelo\scripts\plugins\sysinfo.py'   # 有反斜線的路徑用單引號
 
 [module.clock]
 hour12 = false      # true：12 小時制（下午 3:05）；false：24 小時制（15:05）
@@ -572,6 +572,28 @@ fn lower(c: u16) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 註解裡的範例拿掉「# 」就要能直接用：使用者會照著改，寫錯的話整份設定檔都不會套用。
+    #[test]
+    fn commented_examples_are_valid() {
+        let mut found = 0;
+        let src: String = DEFAULT_CONFIG
+            .lines()
+            .map(|line| {
+                let example = line.strip_prefix("# ").filter(|l| {
+                    l.starts_with('[') || l.split_once(" = ").is_some_and(|(k, _)| k.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+                });
+                found += usize::from(example.is_some());
+                format!("{}\n", example.unwrap_or(line))
+            })
+            .collect();
+        assert!(found >= 10, "只找到 {found} 行範例");
+        let root = parse(&src).unwrap_or_else(|e| panic!("{e}"));
+        let (cfg, errors) = from_table(&root);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(cfg.pages.len(), 2);
+        assert_eq!(cfg.module_table("widget-sysinfo").str("command"), Ok(Some(r"pythonw D:\Ovelo\scripts\plugins\sysinfo.py")));
+    }
 
     #[test]
     fn default_file_matches_default_struct() {
