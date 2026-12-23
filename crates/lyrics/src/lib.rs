@@ -34,6 +34,11 @@ enum View {
 /// 影片背景上的暗化遮罩透明度：歌詞要看得清楚，影片也要看得出來。
 const DIM: f32 = 0.5;
 
+/// 歌詞一行放得下幾個字級寬：（卡片 320 − 左右各 16）÷ 標題字級 16。
+const LINE_EM: f32 = 18.0;
+/// 折成兩行時每行的高度。
+const WRAP_H: f32 = 26.0;
+
 pub struct LyricsModule {
     show_next: bool,
     video: bool,
@@ -53,6 +58,8 @@ pub struct LyricsModule {
     playing: bool,
     rate: f64,
     view: View,
+    /// 目前這行太長時，從第幾個位元組折成兩行（換行時算好，`draw` 不必再算）。
+    wrap: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +100,7 @@ impl LyricsModule {
             playing: false,
             rate: 1.0,
             view: View::Message(""),
+            wrap: None,
         }
     }
 
@@ -149,6 +157,8 @@ impl LyricsModule {
                 _ => Arc::new(Vec::new()),
             };
             self.lyrics = l;
+            // 換了一首、行號卻剛好一樣時也要重畫，不能留著上一首的歌詞
+            self.view = View::Message("");
         }
         if let Some(t) = inbox.timeline {
             self.base_ms = t.pos_ms;
@@ -175,6 +185,14 @@ impl LyricsModule {
         };
         if view != self.view {
             self.view = view;
+            cx.request_redraw();
+        }
+        let wrap = match self.view {
+            View::Line(Some(i)) => self.lines.get(i).and_then(|l| logic::wrap_at(&l.text, LINE_EM)),
+            _ => None,
+        };
+        if wrap != self.wrap {
+            self.wrap = wrap;
             cx.request_redraw();
         }
         cx.kill_timer(TICK);
@@ -281,7 +299,12 @@ impl Module for LyricsModule {
                 self.lines.get(i + 1).map(|l| l.text.as_str()),
             ),
         };
-        if self.show_next {
+        // 太長的一行折成兩行，先不顯示下一行：看得到整句比較重要
+        if let Some((a, b)) = self.wrap.and_then(|i| cur.split_at_checked(i)) {
+            let top = h / 2.0 - WRAP_H;
+            c.text(a.trim(), Rect::new(16.0, top, w - 32.0, WRAP_H), TextStyle::Title, Color::Text, Align::Center);
+            c.text(b.trim(), Rect::new(16.0, top + WRAP_H, w - 32.0, WRAP_H), TextStyle::Title, Color::Text, Align::Center);
+        } else if self.show_next {
             c.text(cur, Rect::new(16.0, 14.0, w - 32.0, 28.0), TextStyle::Title, Color::Text, Align::Center);
             if let Some(n) = next {
                 c.text(n, Rect::new(16.0, 46.0, w - 32.0, 22.0), TextStyle::Body, Color::TextDim, Align::Center);
@@ -313,5 +336,39 @@ mod tests {
         assert!(m.configure(&ovelo_api::config::parse("show_next = 1").unwrap()).is_err());
         assert!(!m.show_next);
         assert_eq!(m.size().h, 60.0);
+    }
+
+    struct Cx(bool);
+    impl Context for Cx {
+        fn request_redraw(&mut self) {
+            self.0 = true;
+        }
+        fn set_timer(&mut self, _: u8, _: u32) -> bool {
+            true
+        }
+        fn kill_timer(&mut self, _: u8) {}
+        fn waker(&self) -> ovelo_api::Waker {
+            ovelo_api::Waker::new(Default::default(), 0, 0)
+        }
+        fn show_activity(&mut self, _: &str, _: Color, _: u32) {}
+        fn set_badge(&mut self, _: &str) {}
+        fn show_rich_activity(&mut self, _: u32, _: ovelo_api::Placement) {}
+    }
+
+    #[test]
+    fn redraws_when_the_song_changes_at_the_same_line() {
+        let mut m = LyricsModule::new();
+        let mut song = |text: &str| {
+            let lines = Arc::new(vec![Line { ms: 0, text: text.to_owned() }]);
+            m.shared.lock().unwrap().lyrics = Some(Lyrics::Synced(lines));
+            let mut cx = Cx(false);
+            m.event(Event::Wake, &mut cx);
+            (cx.0, m.wrap.is_some())
+        };
+        assert_eq!(song("第一首"), (true, false));
+        assert_eq!(song("第二首的這一句特別長，一行放不下所以要折成兩行"), (true, true));
+        let mut cx = Cx(false);
+        m.event(Event::Timer(TICK), &mut cx);
+        assert!(!cx.0, "沒變就不重畫");
     }
 }
