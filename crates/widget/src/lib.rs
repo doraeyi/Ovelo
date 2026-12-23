@@ -58,6 +58,8 @@ pub struct Widget {
     started: bool,
     /// 第一個事件時記下來：設定檔改了 command 時馬上重新啟動，不必等下一個事件。
     waker: Option<ovelo_api::Waker>,
+    /// 設定改了，膠囊上的標記要收掉（`configure` 裡沒有 Context，等 `Wake` 再做）。
+    drop_badge: bool,
     last_notify: Option<Instant>,
 }
 
@@ -82,6 +84,7 @@ impl Widget {
             plugin: None,
             started: false,
             waker: None,
+            drop_badge: false,
             last_notify: None,
         }
     }
@@ -221,6 +224,13 @@ impl Module for Widget {
         }
         self.default_title = title;
         self.on_click = on_click;
+        // 關掉標記，或換了外掛：舊的標記不會再更新
+        if let Some(w) = self.waker
+            && ((self.badge_on && !badge_on) || command != self.command)
+        {
+            self.drop_badge = true;
+            w.wake();
+        }
         self.badge_on = badge_on;
         if command != self.command {
             self.command = command;
@@ -244,6 +254,9 @@ impl Module for Widget {
             Event::Shown => self.send_event("{\"event\":\"shown\"}\n".to_owned()),
             Event::Hidden => self.send_event("{\"event\":\"hidden\"}\n".to_owned()),
             Event::Wake => {
+                if std::mem::take(&mut self.drop_badge) {
+                    cx.set_badge("");
+                }
                 self.shared.queued.store(false, Ordering::Release);
                 let inbox = std::mem::take(&mut *self.shared.inbox.lock().unwrap_or_else(|e| e.into_inner()));
                 if !inbox.update.is_empty() {
