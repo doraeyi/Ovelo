@@ -8,9 +8,9 @@
 |---|---|
 | Claude 回應完成（`Stop`） | 綠點「Claude 完成・<專案名稱>」，顯示 8 秒 |
 | 等你允許權限、回答問題（`Notification`：`permission_prompt`、`elicitation_dialog`、`elicitation_url_dialog`、`agent_needs_input`） | 紅點「Claude 需要你回應・<專案名稱>」，**一直停留到你把滑鼠移上去展開面板看過為止** |
+| 5 小時用量達 80%、95%（每個重置週期各一次） | 紅點「Claude 5 小時用量已達 N%」 |
 
 面板展開中收到通知時，會在面板頂端顯示彩色外框的標籤並閃兩下，不會只是一行容易漏看的小字。
-| 5 小時用量達 80%、95%（每個重置週期各一次） | 紅點「Claude 5 小時用量已達 N%」 |
 
 展開面板時，`claude` 模組顯示 5 小時與每週用量條，以及 5 小時窗口的重置倒數。
 
@@ -88,7 +88,7 @@ Claude Code 底部會顯示 `Opus · 5h 23% · 本週 41%`，同時把用量送�
 ## 安全與相容性
 
 - `ovelo-cli hook` 與 `ovelo-cli statusline` **一律以結束代碼 0 結束**：Ovelo 沒開、出錯都不會影響 Claude Code。
-- 只透過本機 named pipe 傳給同一個使用者的 Ovelo，不連網、不寫檔。
+- 只透過本機 named pipe 傳給同一個使用者的 Ovelo，不連網。最後一次的結果（事件、專案資料夾名稱、用量文字）記在 `%LOCALAPPDATA%\Ovelo\last-hook.txt` 與 `last-statusline.txt`，每次覆寫，用來排查「為什麼沒反應」。
 - stdin 接受 UTF-8（Claude Code 的格式），也接受 BOM 與 UTF-16（方便從 Windows PowerShell 手動測試）。
 
 ## 手動測試
