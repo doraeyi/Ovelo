@@ -385,6 +385,10 @@ pub fn plan(artist: &str, title: &str, album: &str, dur_ms: u64) -> (Vec<Query>,
         encode(&clean, &mut p);
         q.push(Query::Search(p));
     }
+    // `/api/get` 一定要有歌手，沒有就會被拒絕（400）
+    if first.is_empty() {
+        q.remove(0);
+    }
     (q, artists)
 }
 
@@ -531,6 +535,13 @@ mod tests {
     fn parses_repeated_stamps_and_sorts() {
         let src = "[00:30.00][00:10.00]副歌\n[00:20.00]主歌";
         assert_eq!(parse_lrc(src), vec![l(10_000, "副歌"), l(20_000, "主歌"), l(30_000, "副歌")]);
+    }
+
+    #[test]
+    fn without_an_artist_only_searches_by_title() {
+        let (q, artists) = plan("", "Netflix", "", 2_718_000);
+        assert!(artists.is_empty());
+        assert!(matches!(&q[..], [Query::Search(p)] if p == "/api/search?track_name=Netflix"));
     }
 
     #[test]
