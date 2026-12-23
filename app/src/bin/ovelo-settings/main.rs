@@ -92,6 +92,8 @@ struct App {
     font: HFONT,
     /// 輸入框底色（WM_CTLCOLOREDIT 用）。
     edit_bg: HBRUSH,
+    /// 上面那個筆刷的顏色。
+    edit_rgb: u32,
     /// 目前繪圖資源用的主題。
     theme: ovelo_api::Theme,
     tip: tooltip::Tooltip,
@@ -181,6 +183,10 @@ impl App {
         unsafe {
             match self.view.edit_box(self.size_dip()) {
                 Some((r, label, key)) => {
+                    let rgb = self.view.edit_background(key);
+                    if rgb != self.edit_rgb {
+                        self.set_edit_bg(rgb);
+                    }
                     let pad = 8.0;
                     let _ = SetWindowPos(
                         self.edit,
@@ -203,6 +209,16 @@ impl App {
                     self.edit_key = None;
                 }
             }
+        }
+    }
+
+    /// 換輸入框的底色：兩頁的輸入框畫在不同顏色的底上。
+    fn set_edit_bg(&mut self, rgb: u32) {
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(self.edit_bg.0));
+            self.edit_bg = CreateSolidBrush(colorref(rgb));
+            self.edit_rgb = rgb;
+            let _ = InvalidateRect(Some(self.edit), None, true);
         }
     }
 
@@ -232,8 +248,6 @@ impl App {
             self.theme = theme;
             self.target = None;
             unsafe {
-                let _ = DeleteObject(HGDIOBJ(self.edit_bg.0));
-                self.edit_bg = CreateSolidBrush(colorref(theme.surface));
                 let _ = InvalidateRect(Some(self.edit), None, true);
             }
         }
@@ -390,12 +404,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             // 輸入框失去焦點（EN_KILLFOCUS）：存下名稱
             WM_COMMAND if (wp.0 >> 16) & 0xFFFF == 0x0200 && HWND(lp.0 as _) == (*app).edit => (*app).commit_name(),
-            // 輸入框配色：和卡片一樣的深色
+            // 輸入框配色：文字用主題的顏色，底色和畫在它後面的方框一樣
             WM_CTLCOLOREDIT => {
                 let hdc = HDC(wp.0 as _);
                 let theme = (*app).view.theme();
                 SetTextColor(hdc, colorref(theme.text));
-                SetBkColor(hdc, colorref(theme.surface));
+                SetBkColor(hdc, colorref((*app).edit_rgb));
                 return LRESULT((*app).edit_bg.0 as isize);
             }
             WM_DESTROY => {
@@ -517,13 +531,14 @@ fn main() -> Result<()> {
             edit_key: None,
             font,
             edit_bg: HBRUSH::default(),
+            edit_rgb: 0,
             theme: ovelo_api::Theme::default(),
             tip: tooltip::Tooltip::new(hwnd),
             preview: preview::Preview::new(hwnd),
             tracking: false,
         }));
         (*app).theme = (*app).view.theme();
-        (*app).edit_bg = CreateSolidBrush(colorref((*app).view.theme().surface));
+        (*app).set_edit_bg((*app).view.theme().surface);
         (*app).place_edit();
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);
         let _ = ShowWindow(hwnd, SW_SHOW);
