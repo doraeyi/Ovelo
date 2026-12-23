@@ -176,6 +176,9 @@ pub struct Gfx {
     activity_blink: IDCompositionAnimation,
     /// 收合膠囊右側的標記（輸入法「中／英」等）。獨立的小 surface，改變時只重畫這一塊。
     badge: SlotVisual,
+    /// 標記的水平位置（像素）：平常、即時活動顯示時。
+    badge_x: (f32, f32),
+    activity_right: f32,
     /// 大型即時活動（卡片）。只在顯示期間存在，收回後整個釋放，閒置時不佔 surface 記憶體。
     rich: Option<SlotVisual>,
     rich_layers: Vec<LayerVisual>,
@@ -233,6 +236,8 @@ pub struct Backdrop<'a> {
     pub label: &'a str,
     /// `label` 是模組提供的一行字（歌名）：避開左邊的點點與右邊的標記，用小字、靠左。
     pub caption: bool,
+    /// 目前的標記文字：標記較寬時，膠囊中間的文字要讓位（標記本身由 [`Gfx::draw_badge`] 畫）。
+    pub badge: &'a str,
     pub page: usize,
 }
 
@@ -329,6 +334,8 @@ impl Gfx {
                 activity_fx,
                 activity_blink,
                 badge,
+                badge_x: (0.0, 0.0),
+                activity_right: 16.0,
                 scratch: Vec::with_capacity(128),
                 rich: None,
                 rich_layers: Vec::new(),
@@ -578,6 +585,7 @@ impl Gfx {
             return Ok(());
         };
         let size = self.activity.size;
+        let right = self.activity_right;
         self.with_canvas(&surface, l, size, |c| {
             c.fill(Rect::new(0.0, 0.0, size.w, size.h), Color::Background, 0.0);
             if prominent {
@@ -588,7 +596,7 @@ impl Gfx {
             }
             let d = 7.0;
             c.fill(Rect::new(16.0, (size.h - d) / 2.0, d, d), dot, d / 2.0);
-            c.text(text, Rect::new(32.0, 0.0, size.w - 48.0, size.h), TextStyle::Label, Color::Text, Align::Leading);
+            c.text(text, Rect::new(32.0, 0.0, size.w - 32.0 - right, size.h), TextStyle::Label, Color::Text, Align::Leading);
         })
     }
 
@@ -621,7 +629,7 @@ impl Gfx {
             }
         }
         self.activity_attached = show;
-        Ok(())
+        self.move_badge()
     }
 
     // ── 大型即時活動（卡片）────────────────────────────────
@@ -669,7 +677,20 @@ impl Gfx {
         let mut slot = SlotVisual { visual: self.badge.visual.clone(), surface: None, size: Size::default(), backdrop: None, px: (0, 0) };
         self.place_slot(&mut slot, l, l.badge_dip())?;
         self.badge = slot;
+        self.badge_x = (l.to_px(l.badge_dip()).0, l.to_px(l.badge_in_activity_dip()).0);
+        self.move_badge()
+    }
+
+    /// 即時活動顯示時標記在它的最右邊，其他時候在收合膠囊的右側。不提交。
+    fn move_badge(&self) -> Result<()> {
+        let x = if self.activity_attached { self.badge_x.1 } else { self.badge_x.0 };
+        unsafe { self.badge.visual.SetOffsetX2(x)? };
         Ok(())
+    }
+
+    /// 即時活動的文字右邊留給標記的寬度（DIP）。改變時活動要重畫。
+    pub fn activity_right(&self) -> f32 {
+        self.activity_right
     }
 
     /// 畫標記（不提交）。底色透明：空字串時整塊透明，等於不顯示。
@@ -678,12 +699,14 @@ impl Gfx {
         let Some(surface) = self.badge.surface.clone() else {
             return Ok(());
         };
+        self.activity_right = l.activity_right(text);
         let size = self.badge.size;
         self.with_canvas(&surface, l, size, |c| {
             unsafe { c.d2d().Clear(Some(&windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F::default())) };
             if !text.is_empty() {
                 let h = 22.0;
-                let chip = Rect::new(0.0, (size.h - h) / 2.0, size.w, h);
+                let w = l.badge_w(text);
+                let chip = Rect::new(size.w - w, (size.h - h) / 2.0, w, h);
                 c.fill(chip, Color::Surface, 8.0);
                 // Segoe Fluent Icons 的字元（私用區 U+E000–U+F8FF）：用圖示字型、紅色（隱私指示燈：麥克風／鏡頭使用中）
                 if text.chars().next().is_some_and(|ch| ('\u{E000}'..='\u{F8FF}').contains(&ch)) {
@@ -703,7 +726,7 @@ impl Gfx {
     /// 背景只在排版、固定、切換頁面時重畫（使用者操作才發生，不在每幀的路徑上），
     /// 點點顏色由設定檔決定、數量不定，所以在這裡建一支 brush 重複 SetColor，和 draw_border_color 同樣做法。
     pub fn draw_background(&mut self, l: &Layout, b: &Backdrop) -> Result<()> {
-        let Backdrop { empty, error, pinned, dots, page, label, caption } = *b;
+        let Backdrop { empty, error, pinned, dots, page, label, caption, badge } = *b;
         let surface = unsafe {
             let surface = self.r.surface(l.surf_w, l.surf_h)?;
             self.content.SetContent(&surface)?;
@@ -737,12 +760,10 @@ impl Gfx {
                     }
                 }
             }
-            if caption {
+            if !label.is_empty() {
                 let left = if dots.is_empty() { 14.0 } else { l.dot_dip(dots.len() - 1).x - cap.x + crate::layout::DOT + 8.0 };
-                let r = Rect::new(cap.x + left, cap.y, (cap.w - left - 44.0).max(0.0), cap.h);
-                c.text(label, r, TextStyle::Small, Color::Text, Align::Center);
-            } else if !label.is_empty() {
-                c.text(label, cap, TextStyle::Label, Color::Text, Align::Center);
+                let style = if caption { TextStyle::Small } else { TextStyle::Label };
+                c.text(label, l.caption_dip(left, badge, label, !caption), style, Color::Text, Align::Center);
             }
             // 模組卡片：同一列等高，模組畫在上面（顏色相同，看起來就是一張卡片）
             for &card in &l.cards {
