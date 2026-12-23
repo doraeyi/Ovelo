@@ -81,7 +81,9 @@ enum Opt {
 }
 
 /// 鬧鐘控制項分成 7 格：時 −、時、時 ＋、分 −、分、分 ＋、刪除。
-const ALARM_W: f32 = 7.0 * 28.0;
+const ALARM_W: f32 = 7.0 * 28.0 + 2.0 * ALARM_GAP;
+/// 小時、分鐘、刪除之間的空隙：不留的話，小時的「＋」和分鐘的「−」會黏成一塊。
+const ALARM_GAP: f32 = 8.0;
 const ALARM_LABELS: [&str; ovelo_alarm::logic::MAX_ALARMS] = ["鬧鐘 1", "鬧鐘 2", "鬧鐘 3", "鬧鐘 4"];
 /// 每按一下分鐘 ± 多少。
 const ALARM_MINUTE_STEP: u16 = 5;
@@ -715,9 +717,9 @@ impl View {
                     }
                     Control::Text => c.fill(*r, Color::Background, 6.0),
                     Control::Alarm { slot, times, count } => {
-                        let cell = |k: usize| Rect::new(r.x + k as f32 * 28.0, r.y, 28.0, 28.0);
+                        let cell = |k: usize| Rect::new(r.x + alarm_cell(k), r.y, 28.0, 28.0);
                         if slot >= count {
-                            let b = Rect::new(r.x + 3.0 * 28.0, r.y, 4.0 * 28.0, 28.0);
+                            let b = Rect::new(r.x + alarm_cell(3), r.y, r.w - alarm_cell(3), 28.0);
                             c.fill(b, Color::Background, 6.0);
                             c.text("＋ 新增", b, TextStyle::Body, Color::Text, Align::Center);
                         } else {
@@ -817,14 +819,14 @@ impl View {
             }
             Control::Text => return false,
             Control::Alarm { slot, mut times, mut count } => {
-                let k = ((x - r.x) / 28.0).floor() as usize;
                 if slot >= count {
-                    if !(3..7).contains(&k) {
+                    if !alarm_add_hit(x - r.x) {
                         return false;
                     }
                     times[count] = 7 * 60;
                     count += 1;
                 } else {
+                    let Some(k) = alarm_hit(x - r.x) else { return false };
                     let Some(m) = alarm_step(times[slot], k) else {
                         if k != 6 {
                             return false;
@@ -1068,8 +1070,10 @@ impl View {
                             if !r.contains(x, y) {
                                 continue;
                             }
-                            let tip = match ((x - r.x) / 28.0).floor() as usize {
-                                _ if slot >= count => "新增一個鬧鐘（每天 07:00，再調整時間）",
+                            if slot >= count {
+                                return alarm_add_hit(x - r.x).then(|| "新增一個鬧鐘（每天 07:00，再調整時間）".into());
+                            }
+                            let tip = match alarm_hit(x - r.x)? {
                                 0 => "早一小時",
                                 2 => "晚一小時",
                                 3 => "早 5 分鐘",
@@ -1459,6 +1463,21 @@ const SECTIONS: &[&str] = &[
     "module.alarm",
 ];
 
+/// 鬧鐘控制項第 `k` 格的左緣：「− 時 ＋」「− 分 ＋」「刪除」三組，中間留空隙。
+fn alarm_cell(k: usize) -> f32 {
+    k as f32 * 28.0 + (k / 3) as f32 * ALARM_GAP
+}
+
+/// 離控制項左緣 `dx` 的位置在第幾格；空隙裡是 None。
+fn alarm_hit(dx: f32) -> Option<usize> {
+    (0..7).find(|&k| (alarm_cell(k)..alarm_cell(k) + 28.0).contains(&dx))
+}
+
+/// 「＋ 新增」是一整塊按鈕，蓋住「− 分 ＋」和「刪除」的位置，中間的空隙也要點得到。
+fn alarm_add_hit(dx: f32) -> bool {
+    (alarm_cell(3)..ALARM_W).contains(&dx)
+}
+
 /// 鬧鐘控制項第 `k` 格按下後的新時間（一天中的第幾分鐘）；不是 ± 格就回傳 None。
 /// 小時循環（23 → 0），分鐘以 5 分鐘為一格循環、不進位到小時。
 fn alarm_step(m: u16, k: usize) -> Option<u16> {
@@ -1576,6 +1595,15 @@ mod tests {
 
     #[test]
     fn alarm_steps_wrap() {
+        for k in 0..7 {
+            assert_eq!(alarm_hit(alarm_cell(k) + 14.0), Some(k));
+        }
+        assert_eq!(alarm_cell(6) + 28.0, ALARM_W);
+        assert_eq!(alarm_hit(3.0 * 28.0 + ALARM_GAP / 2.0), None, "小時和分鐘中間的空隙");
+        assert_eq!((alarm_hit(-1.0), alarm_hit(ALARM_W)), (None, None));
+        // 「＋ 新增」整塊都點得到，包含刪除鈕左邊的空隙
+        assert!(alarm_add_hit(alarm_cell(3)) && alarm_add_hit(alarm_cell(6) - ALARM_GAP / 2.0) && alarm_add_hit(ALARM_W - 1.0));
+        assert!(!alarm_add_hit(alarm_cell(3) - 1.0) && !alarm_add_hit(ALARM_W));
         assert_eq!(alarm_step(7 * 60 + 30, 0), Some(6 * 60 + 30));
         assert_eq!(alarm_step(30, 0), Some(23 * 60 + 30), "0 點往前是 23 點");
         assert_eq!(alarm_step(23 * 60, 2), Some(0));
