@@ -208,7 +208,7 @@ impl Timer {
         if self.announce {
             // 停留到使用者展開面板看過為止，不會錯過
             self.activity.clear();
-            let _ = write!(self.activity, "⏱ 時間到・{} 分鐘", total.div_ceil(60_000));
+            let _ = write!(self.activity, "⏱\u{FE0E} 時間到・{} 分鐘", total.div_ceil(60_000));
             cx.show_activity(&self.activity, Color::Accent, 0);
         }
         if self.sound {

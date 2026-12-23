@@ -127,7 +127,8 @@ pub fn write_pods(out: &mut String, p: &Pods) {
             }
             let _ = write!(out, "{name} {l}%");
             if part.charging {
-                out.push('⚡');
+                // U+FE0E：單色顯示，不用彩色表情符號
+                out.push_str("⚡\u{FE0E}");
             }
         }
     }
@@ -231,7 +232,7 @@ mod tests {
         let mut s = String::new();
         let p = parse_proximity(&SAMPLE).unwrap();
         activity(&mut s, "AirPods Pro", "已連線", Some(90), Some(&p));
-        assert_eq!(s, "AirPods Pro 已連線 · 左 70%⚡ 右 80% 盒 40%⚡");
+        assert_eq!(s, "AirPods Pro 已連線 · 左 70%⚡\u{FE0E} 右 80% 盒 40%⚡\u{FE0E}");
         activity(&mut s, "滑鼠", "電量低", Some(15), None);
         assert_eq!(s, "滑鼠 電量低 · 15%");
         activity(&mut s, "鍵盤", "已中斷", None, None);

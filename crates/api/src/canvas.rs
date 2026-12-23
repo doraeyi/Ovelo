@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+    D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
     D2D1_CAP_STYLE_ROUND, D2D1_ELLIPSE, D2D1_EXTEND_MODE_CLAMP, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC,
     D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES, ID2D1BitmapBrush1, ID2D1DeviceContext, ID2D1SolidColorBrush,
     ID2D1StrokeStyle,
@@ -257,10 +257,17 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// 在矩形內畫一行文字（垂直置中，超出範圍會被裁掉）。
+    /// 在矩形內畫一行文字（垂直置中，超出範圍會被裁掉）。表情符號用彩色字型；
+    /// 文字裡有 U+FE0E（文字樣式選擇符）時整行用單色，介面自己的圖示（例如計時器的 ⏱）才會和其他圖示一致。
     pub fn text(&mut self, s: &str, r: Rect, style: TextStyle, color: Color, align: Align) {
         self.scratch.clear();
         self.scratch.extend(s.encode_utf16());
+        // 字型本身不理會 U+FE0E，要自己關掉彩色
+        let options = if self.scratch.contains(&0xFE0E) {
+            D2D1_DRAW_TEXT_OPTIONS_CLIP
+        } else {
+            D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT
+        };
         let format = self.res.format(style);
         let rect = self.d2d_rect(r);
         unsafe {
@@ -274,7 +281,7 @@ impl<'a> Canvas<'a> {
                 format,
                 &rect,
                 self.res.brush(color),
-                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                options,
                 DWRITE_MEASURING_MODE_NATURAL,
             );
         }

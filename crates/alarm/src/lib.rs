@@ -119,7 +119,8 @@ impl Alarm {
     fn ring(&mut self, cx: &mut dyn Context) {
         let Some(minute) = self.pending else { return };
         self.activity.clear();
-        self.activity.push_str("⏰ 鬧鐘 ");
+        // U+FE0E：這是介面圖示，和其他圖示一樣用單色，不用彩色表情符號
+        self.activity.push_str("⏰\u{FE0E} 鬧鐘 ");
         logic::write_hhmm(minute, &mut self.activity);
         // 停留到使用者展開面板看過為止，不會錯過
         cx.show_activity(&self.activity, Color::Accent, 0);
