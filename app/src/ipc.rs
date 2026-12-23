@@ -3,7 +3,9 @@
 //! - 管道名稱 `\\.\pipe\ovelo-<工作階段編號>`：同一台電腦不同登入使用者各用各的。
 //! - 只接受本機連線（PIPE_REJECT_REMOTE_CLIENTS）；預設安全性只有建立者（同一使用者）能寫入。
 //! - 每次連線送一則請求、收一則回應。請求是 TOML（沿用設定檔解析器），回應是 `ok…` 或 `error: …`。
-//! - 伺服器是一條背景執行緒，阻塞在 ConnectNamedPipe 等連線，沒有連線時完全不佔 CPU。
+//! - 伺服器是一條背景執行緒，一直等到有人連線，沒有連線時完全不佔 CPU。
+//! - 一次只服務一個客戶端，所以連上之後的每一步都有時間限制（[`CLIENT_TIMEOUT_MS`]）：
+//!   連上卻不送請求、或不讀回應的程式，不能擋住其他人。
 //! - 建立管道時帶 FILE_FLAG_FIRST_PIPE_INSTANCE：已經有 Ovelo 在執行就會失敗，順便做到「只能開一個」。
 //!
 //! 協定說明見 docs/local-api.md。主程式（伺服器）與 ovelo-cli（客戶端）共用這個檔案。
@@ -16,22 +18,26 @@ use std::sync::Mutex;
 use ovelo_api::config::parse;
 use ovelo_api::{Table, Value};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
+    CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ,
+    GENERIC_WRITE, HANDLE, WAIT_OBJECT_0,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE, FlushFileBuffers,
+    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_NONE,
     OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS,
     PIPE_TYPE_MESSAGE, PIPE_WAIT, SetNamedPipeHandleState, WaitNamedPipeW,
 };
 use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{CreateEventW, GetCurrentProcessId, INFINITE, WaitForSingleObject};
 use windows::core::PCWSTR;
 
 /// 一則請求或回應的最大長度。通知只需要一行字，4 KB 綽綽有餘。
 pub const MAX_MESSAGE: usize = 4096;
+/// 客戶端連上後，送出請求與讀走回應各最多等多久。比 `ovelo-cli` 排隊的 2 秒短，後面的人還等得到。
+const CLIENT_TIMEOUT_MS: u32 = 800;
 /// 通知文字上限（字元數）。膠囊只顯示一行，太長也看不到。
 pub const MAX_TEXT_CHARS: usize = 200;
 pub const MIN_DURATION_MS: i64 = 500;
@@ -192,14 +198,18 @@ pub struct Server(isize);
 
 /// 建立管道。已經有 Ovelo 在執行時回傳 None（呼叫端應直接結束）。
 pub fn create_server() -> Option<Server> {
-    let name = pipe_name();
+    create_server_at(&pipe_name())
+}
+
+fn create_server_at(name: &[u16]) -> Option<Server> {
     let handle = unsafe {
         CreateNamedPipeW(
             PCWSTR(name.as_ptr()),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
             PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             1,
-            MAX_MESSAGE as u32,
+            // 送出方向不要緩衝：寫入要等客戶端讀走才算完成，這樣才知道什麼時候可以斷線
+            0,
             MAX_MESSAGE as u32,
             0,
             None,
@@ -208,23 +218,51 @@ pub fn create_server() -> Option<Server> {
     (!handle.is_invalid()).then_some(Server(handle.0 as isize))
 }
 
+/// 等一個非同步的管道動作做完，最多等 `timeout_ms`；逾時就取消。回傳傳輸的位元組數。
+/// 回傳時動作一定已經結束，系統不會再碰 `OVERLAPPED` 與緩衝區。
+fn finish_io(
+    pipe: HANDLE,
+    event: HANDLE,
+    timeout_ms: u32,
+    start: impl FnOnce(*mut OVERLAPPED) -> windows::core::Result<()>,
+) -> windows::core::Result<u32> {
+    let mut ov = OVERLAPPED { hEvent: event, ..Default::default() };
+    if let Err(e) = start(&mut ov) {
+        if e.code() != ERROR_IO_PENDING.to_hresult() {
+            return Err(e);
+        }
+        unsafe {
+            if WaitForSingleObject(event, timeout_ms) != WAIT_OBJECT_0 {
+                let _ = CancelIoEx(pipe, Some(&ov));
+            }
+        }
+    }
+    let mut n = 0u32;
+    unsafe { GetOverlappedResult(pipe, &ov, &mut n, true)? };
+    Ok(n)
+}
+
 /// 開背景執行緒服務請求。收到通知時放進 INBOX，再呼叫 `notify_main` 通知主執行緒。
 pub fn serve(server: Server, notify_main: impl Fn() + Send + 'static) {
     let raw = server.0;
     let _ = std::thread::Builder::new().name("local-api".into()).stack_size(64 * 1024).spawn(move || {
         let pipe = HANDLE(raw as _);
+        let Ok(event) = (unsafe { CreateEventW(None, true, false, PCWSTR::null()) }) else { return };
         let mut buf = vec![0u8; MAX_MESSAGE];
         loop {
-            let connected = unsafe { ConnectNamedPipe(pipe, None) };
-            // 客戶端在 Create 與 Connect 之間就連上了，也算成功
-            if let Err(e) = connected
-                && e.code() != ERROR_PIPE_CONNECTED.to_hresult()
-            {
-                return;
+            match finish_io(pipe, event, INFINITE, |ov| unsafe { ConnectNamedPipe(pipe, Some(ov)) }) {
+                Ok(_) => {}
+                // 客戶端在 Create 與 Connect 之間就連上了，也算成功
+                Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => {}
+                // 連上之後馬上又關掉了：斷線、等下一個
+                Err(e) if e.code() == ERROR_NO_DATA.to_hresult() => {
+                    let _ = unsafe { DisconnectNamedPipe(pipe) };
+                    continue;
+                }
+                Err(_) => return,
             }
-            let mut read = 0u32;
-            let reply = match unsafe { ReadFile(pipe, Some(&mut buf), Some(&mut read), None) } {
-                Ok(()) => match std::str::from_utf8(&buf[..read as usize]) {
+            let reply = match finish_io(pipe, event, CLIENT_TIMEOUT_MS, |ov| unsafe { ReadFile(pipe, Some(&mut buf), None, Some(ov)) }) {
+                Ok(read) => match std::str::from_utf8(&buf[..read as usize]) {
                     Ok(src) => match parse_request(src) {
                         Ok(Request::Ping) => format!("ok Ovelo {}", env!("CARGO_PKG_VERSION")),
                         Ok(Request::Notify(n)) => {
@@ -239,13 +277,10 @@ pub fn serve(server: Server, notify_main: impl Fn() + Send + 'static) {
                     },
                     Err(_) => "error: 請求不是合法的 UTF-8".into(),
                 },
-                Err(_) => "error: 請求太長或讀取失敗".into(),
+                Err(_) => "error: 請求太長、讀取失敗或太久沒有送出".into(),
             };
-            unsafe {
-                let _ = WriteFile(pipe, Some(reply.as_bytes()), None, None);
-                let _ = FlushFileBuffers(pipe);
-                let _ = DisconnectNamedPipe(pipe);
-            }
+            let _ = finish_io(pipe, event, CLIENT_TIMEOUT_MS, |ov| unsafe { WriteFile(pipe, Some(reply.as_bytes()), None, Some(ov)) });
+            let _ = unsafe { DisconnectNamedPipe(pipe) };
         }
     });
 }
@@ -261,7 +296,10 @@ pub enum ClientError {
 
 /// 送出請求並等待回應。
 pub fn send(req: &Request) -> Result<String, ClientError> {
-    let name = pipe_name();
+    send_to(&pipe_name(), req)
+}
+
+fn send_to(name: &[u16], req: &Request) -> Result<String, ClientError> {
     let pipe = loop {
         match unsafe {
             CreateFileW(
@@ -367,5 +405,72 @@ mod tests {
     fn control_characters_cannot_break_out_of_the_string() {
         let s = toml_string("a\u{1}b\"\\");
         assert_eq!(parse(&format!("x = {s}")).unwrap().str("x"), Ok(Some("a b\"\\")));
+    }
+
+    fn test_pipe(tag: &str) -> Vec<u16> {
+        format!(r"\\.\pipe\ovelo-test-{}-{tag}", std::process::id()).encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// 只連上，什麼都不做。上一個客戶端剛走、伺服器還沒準備好時會是「忙碌」，和 [`send_to`] 一樣等一下再試。
+    fn connect(name: &[u16]) -> std::fs::File {
+        let path = String::from_utf16_lossy(&name[..name.len() - 1]);
+        loop {
+            match std::fs::OpenOptions::new().read(true).write(true).open(&path) {
+                Ok(f) => return f,
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY.0 as i32) => {
+                    assert!(unsafe { WaitNamedPipeW(PCWSTR(name.as_ptr()), 2000) }.as_bool(), "等不到伺服器");
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+    }
+
+    fn ping_ok(name: &[u16]) {
+        let r = send_to(name, &Request::Ping);
+        assert!(matches!(&r, Ok(s) if s.starts_with("ok Ovelo ")), "{r:?}");
+    }
+
+    #[test]
+    fn silent_client_does_not_block_others() {
+        let name = test_pipe("silent");
+        serve(create_server_at(&name).unwrap(), || {});
+        ping_ok(&name);
+        let _silent = connect(&name);
+        ping_ok(&name);
+    }
+
+    #[test]
+    fn client_that_never_reads_does_not_block_others() {
+        use std::io::Write as _;
+        let name = test_pipe("noread");
+        serve(create_server_at(&name).unwrap(), || {});
+        let mut c = connect(&name);
+        c.write_all(encode(&Request::Ping).as_bytes()).unwrap();
+        ping_ok(&name);
+    }
+
+    /// 讀到結尾的客戶端：讀走回應後馬上斷線，不用等到逾時。
+    #[test]
+    fn disconnects_as_soon_as_reply_is_read() {
+        use std::io::{Read as _, Write as _};
+        let name = test_pipe("toend");
+        serve(create_server_at(&name).unwrap(), || {});
+        let mut c = connect(&name);
+        c.write_all(encode(&Request::Ping).as_bytes()).unwrap();
+        let start = std::time::Instant::now();
+        let mut reply = Vec::new();
+        let _ = c.read_to_end(&mut reply);
+        assert!(reply.starts_with(b"ok Ovelo "), "{}", String::from_utf8_lossy(&reply));
+        assert!(start.elapsed().as_millis() < u128::from(CLIENT_TIMEOUT_MS) / 2);
+    }
+
+    /// 伺服器還沒開始等，客戶端就連上又關掉：之後仍然要能服務。
+    #[test]
+    fn survives_client_gone_before_serving() {
+        let name = test_pipe("gone");
+        let server = create_server_at(&name).unwrap();
+        drop(connect(&name));
+        serve(server, || {});
+        ping_ok(&name);
     }
 }
