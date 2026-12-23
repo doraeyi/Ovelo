@@ -83,6 +83,7 @@ ovelo-cli widget backup --value 0.42 --sub "備份中 42%"
 ```
 
 選項：`--title`、`--text`、`--sub`、`--value <0~1>`、`--badge`、`--notify`、`--danger`。
+`--danger` 只對這一次的內容有效：下次送新的 `--text` 時沒加 `--danger`，就回到一般顏色；只更新 `--value`、`--sub` 等欄位時顏色不變。
 設定檔只要有 `[module.widget-build]`（可以是空的）並放進某個模式就會顯示。
 
 直接串 named pipe 的程式送 `cmd = "send"`、`module = "widget-<名稱>"`，欄位同上（見 [local-api.md](local-api.md)）。
