@@ -1512,7 +1512,7 @@ impl App {
             let _ = GetCursorPos(&mut pt);
         }
         let below = (22.0 * self.layout.scale) as i32;
-        self.tip.show_at(pt.x, pt.y + below);
+        self.tip.show_at(pt.x, pt.y + below, self.config.theme.background);
     }
 
     fn clear_tip(&mut self) {

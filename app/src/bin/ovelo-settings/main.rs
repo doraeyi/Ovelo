@@ -306,7 +306,7 @@ impl App {
             let _ = KillTimer(Some(self.hwnd), TIMER_TIP);
             let mut pt = windows::Win32::Foundation::POINT::default();
             let _ = GetCursorPos(&mut pt);
-            self.tip.show_at(pt.x, pt.y + (22.0 * self.scale()) as i32);
+            self.tip.show_at(pt.x, pt.y + (22.0 * self.scale()) as i32, self.theme.background);
         }
     }
 
