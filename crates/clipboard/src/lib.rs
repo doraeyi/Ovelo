@@ -45,6 +45,8 @@ pub struct Clipboard {
     history: History,
     rows: usize,
     persist: bool,
+    /// 設定成功套用過。設定有錯時 `persist` 只是預設值，不能照它去刪使用者的存檔。
+    configured: bool,
     disk: Disk,
     scroll: usize,
     wheel_acc: f32,
@@ -65,6 +67,7 @@ impl Clipboard {
             history: History::default(),
             rows: DEFAULT_ROWS,
             persist: false,
+            configured: false,
             disk: Disk::Unknown,
             scroll: 0,
             wheel_acc: 0.0,
@@ -82,9 +85,9 @@ impl Clipboard {
         }
     }
 
-    /// 讓磁碟狀態跟上 `persist` 設定。背景執行緒還沒開時，等第一個事件再做。
+    /// 讓磁碟狀態跟上 `persist` 設定。背景執行緒還沒開時，等第一個事件再做；設定還沒成功套用過就不碰磁碟。
     fn sync_disk(&mut self) {
-        if self.tx.is_none() {
+        if self.tx.is_none() || !self.configured {
             return;
         }
         if self.persist && matches!(self.disk, Disk::Unknown | Disk::Off) {
@@ -203,6 +206,7 @@ impl Module for Clipboard {
         let persist = table.bool("persist")?.unwrap_or(false);
         self.rows = rows as usize;
         self.persist = persist;
+        self.configured = true;
         self.refresh();
         self.sync_disk();
         Ok(())
@@ -294,5 +298,21 @@ mod tests {
         assert_eq!((m.rows, m.persist), (3, true), "錯誤時保留原本的設定");
         assert!(m.configure(&Table::new("module.clipboard")).is_ok());
         assert_eq!((m.rows, m.persist), (DEFAULT_ROWS, false));
+    }
+
+    #[test]
+    fn a_config_mistake_never_deletes_saved_history() {
+        let mut m = Clipboard::new();
+        let (tx, sent) = std::sync::mpsc::channel();
+        assert!(m.configure(&parse("rows = 20\npersist = true").unwrap()).is_err());
+        m.tx = Some(tx);
+        m.sync_disk();
+        assert!(sent.try_recv().is_err(), "設定有錯時不碰存檔");
+        // 改好之後照常讀回來
+        assert!(m.configure(&parse("rows = 5\npersist = true").unwrap()).is_ok());
+        assert!(matches!(sent.try_recv(), Ok(Cmd::Load)));
+        // 使用者真的關掉才刪除
+        assert!(m.configure(&parse("persist = false").unwrap()).is_ok());
+        assert!(matches!(sent.try_recv(), Ok(Cmd::Delete)));
     }
 }
