@@ -11,22 +11,33 @@
 //! 效能重點：
 //! - 不監看檔案、不計時：每次面板展開（`Shown`）才在背景執行緒讀一次，讀完 `Wake` 回來。
 //! - 打勾、清除已完成也在背景執行緒寫回；畫面先更新，不等寫檔。
+//!   寫之前先重讀，只改相關的行：面板釘住或放在儀表板上時，使用者可能剛用記事本改過檔案。
 //! - 繪製只用結構裡已經存好的字串，不配置記憶體。
 
 mod logic;
 
-use std::path::PathBuf;
+use std::collections::VecDeque;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use ovelo_api::{Align, Canvas, Color, Context, Event, Module, Rect, Size, Table, TextStyle};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR, w};
 
-pub use logic::{Item, append_line, parse, render};
-use logic::{CHECK_W, HEADER_H, PAD, ROW_H, Hit, hit};
+pub use logic::{Item, append_line, parse};
+use logic::{CHECK_W, Change, HEADER_H, PAD, ROW_H, Hit, hit};
 
 const W: f32 = 280.0;
+
+/// 排隊中的讀寫（`None` = 只是重讀）。同一時間只有一個執行緒碰檔案。
+#[derive(Default)]
+struct Jobs {
+    queue: Mutex<VecDeque<Option<Change>>>,
+    file: Mutex<()>,
+}
 
 pub struct Memo {
     items: Vec<Item>,
@@ -35,7 +46,8 @@ pub struct Memo {
     wheel_acc: f32,
     /// 「3 項待辦」這類標題文字。
     header: String,
-    loading: Option<Receiver<Vec<Item>>>,
+    loading: Option<Receiver<std::io::Result<Vec<Item>>>>,
+    jobs: Arc<Jobs>,
     loaded: bool,
 }
 
@@ -51,6 +63,34 @@ pub fn path() -> PathBuf {
     base.join("Ovelo").join("memo.txt")
 }
 
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 先寫到旁邊再換過去：直接覆寫會先把檔案清空，這時當機的話整份備忘錄就不見了。
+fn replace(p: &Path, text: &str) -> std::io::Result<()> {
+    // 檔案可能是連結（例如放在同步資料夾）：換掉連結指到的檔案，不是連結本身
+    let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_owned());
+    let tmp = p.with_extension("txt.tmp");
+    std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &p)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// 讀檔並套用修改，回傳最新的清單。讀不到（檔案不存在以外的錯誤）就不寫，免得蓋掉使用者的內容。
+fn update(p: &Path, change: Option<&Change>) -> std::io::Result<Vec<Item>> {
+    let text = match std::fs::read_to_string(p) {
+        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+        r => r?,
+    };
+    let Some(change) = change else { return Ok(parse(&text)) };
+    let new = logic::apply(&text, change);
+    if new != text {
+        replace(p, &new)?;
+    }
+    Ok(parse(&new))
+}
+
 impl Memo {
     pub fn new() -> Self {
         Memo {
@@ -60,32 +100,33 @@ impl Memo {
             wheel_acc: 0.0,
             header: String::with_capacity(32),
             loading: None,
+            jobs: Arc::default(),
             loaded: false,
         }
     }
 
     fn load(&mut self, cx: &mut dyn Context) {
+        self.run(None, cx);
+    }
+
+    /// 在背景讀檔；有 `change` 時套用到檔案現在的內容再寫回。做完 `Wake`。
+    fn run(&mut self, change: Option<Change>, cx: &mut dyn Context) {
         let waker = cx.waker();
         let (tx, rx) = channel();
+        let jobs = self.jobs.clone();
+        lock(&jobs.queue).push_back(change);
         let spawned = std::thread::Builder::new().stack_size(64 * 1024).spawn(move || {
-            let text = std::fs::read_to_string(path()).unwrap_or_default();
-            let _ = tx.send(parse(&text));
+            // 每個執行緒做最前面的那一件：連點時照點的順序寫檔
+            let _busy = lock(&jobs.file);
+            let Some(change) = lock(&jobs.queue).pop_front() else { return };
+            let _ = tx.send(update(&path(), change.as_ref()));
             waker.wake();
         });
         if spawned.is_ok() {
             self.loading = Some(rx);
+        } else {
+            lock(&self.jobs.queue).pop_back();
         }
-    }
-
-    fn save(&self) {
-        let text = render(&self.items);
-        let _ = std::thread::Builder::new().stack_size(64 * 1024).spawn(move || {
-            let p = path();
-            if let Some(dir) = p.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            let _ = std::fs::write(p, text);
-        });
     }
 
     fn refresh_header(&mut self) {
@@ -112,15 +153,17 @@ impl Memo {
                 if self.items.iter().any(|i| i.done) {
                     self.items.retain(|i| !i.done);
                     self.scroll = self.scroll.min(self.max_scroll());
-                    self.save();
+                    self.run(Some(Change::ClearDone), cx);
                     self.refresh_header();
                     cx.request_redraw();
                 }
             }
             Some(Hit::Row(r)) => {
-                if let Some(item) = self.items.get_mut(self.scroll + r) {
+                let index = self.scroll + r;
+                if let Some(item) = self.items.get_mut(index) {
                     item.done = !item.done;
-                    self.save();
+                    let change = Change::SetDone { index, text: item.text.clone(), done: item.done };
+                    self.run(Some(change), cx);
                     self.refresh_header();
                     cx.request_redraw();
                 }
@@ -176,10 +219,16 @@ impl Module for Memo {
             // 每次展開都重讀：記事本或 ovelo-cli 可能改過檔案
             Event::Shown => self.load(cx),
             Event::Wake => {
-                if let Some(items) = self.loading.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                if let Some(result) = self.loading.as_ref().and_then(|rx| rx.try_recv().ok()) {
                     self.loading = None;
-                    self.items = items;
-                    self.loaded = true;
+                    match result {
+                        Ok(items) => {
+                            self.items = items;
+                            self.loaded = true;
+                        }
+                        // 常見原因：記事本存成了 UTF-16 之類的編碼
+                        Err(_) => cx.show_activity("備忘錄讀寫失敗，檔案要存成 UTF-8", Color::Danger, 3000),
+                    }
                     self.scroll = self.scroll.min(self.max_scroll());
                     self.refresh_header();
                     cx.request_redraw();
@@ -258,5 +307,27 @@ impl Module for Memo {
             let top = HEADER_H + (track - thumb) * self.scroll as f32 / self.max_scroll() as f32;
             c.fill(Rect::new(w - 5.0, top, 3.0, thumb), Color::TextDim, 1.5);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_never_overwrites_what_it_cannot_read() {
+        let p = std::env::temp_dir().join(format!("ovelo-memo-test-{}.txt", std::process::id()));
+        let tick = Change::SetDone { index: 0, text: "a".into(), done: true };
+        assert_eq!(update(&p, Some(&tick)).unwrap(), []);
+        assert!(!p.exists(), "沒有檔案就不建立");
+        std::fs::write(&p, "- [ ] a\r\n- [ ] 剛加的\r\n").unwrap();
+        assert_eq!(update(&p, Some(&tick)).unwrap().len(), 2);
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "- [x] a\r\n- [ ] 剛加的\r\n");
+        // 記事本存成 UTF-16：讀不懂，不可以寫
+        let utf16 = [0xFF, 0xFE, b'a', 0];
+        std::fs::write(&p, utf16).unwrap();
+        assert!(update(&p, Some(&tick)).is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), utf16);
+        std::fs::remove_file(&p).unwrap();
     }
 }

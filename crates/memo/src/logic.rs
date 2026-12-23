@@ -15,35 +15,69 @@ pub struct Item {
     pub done: bool,
 }
 
+const BOM: &str = "\u{feff}";
+
 /// 讀 memo.txt。空行略過；`- [ ]`、`- [x]`、`* [X]` 都認得，沒有前綴的整行就是一項未完成。
 pub fn parse(src: &str) -> Vec<Item> {
-    src.lines()
-        .filter_map(|line| {
-            let line = line.trim();
-            if line.is_empty() {
-                return None;
-            }
-            let rest = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")).unwrap_or(line);
-            let (done, text) = if let Some(t) = rest.strip_prefix("[ ]") {
-                (false, t)
-            } else if let Some(t) = rest.strip_prefix("[x]").or_else(|| rest.strip_prefix("[X]")) {
-                (true, t)
-            } else {
-                (false, rest)
-            };
-            let text = text.trim();
-            (!text.is_empty()).then(|| Item { text: text.to_owned(), done })
-        })
-        .collect()
+    src.trim_start_matches(BOM).lines().filter_map(parse_line).collect()
 }
 
-/// 寫回 memo.txt 的內容（Windows 換行）。
-pub fn render(items: &[Item]) -> String {
-    let mut out = String::new();
-    for i in items {
-        out.push_str(if i.done { "- [x] " } else { "- [ ] " });
-        out.push_str(&i.text);
-        out.push_str("\r\n");
+fn parse_line(line: &str) -> Option<Item> {
+    let line = line.trim();
+    let rest = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")).unwrap_or(line);
+    let (done, text) = if let Some(t) = rest.strip_prefix("[ ]") {
+        (false, t)
+    } else if let Some(t) = rest.strip_prefix("[x]").or_else(|| rest.strip_prefix("[X]")) {
+        (true, t)
+    } else {
+        (false, rest)
+    };
+    let text = text.trim();
+    (!text.is_empty()).then(|| Item { text: text.to_owned(), done })
+}
+
+/// 使用者在面板上做的修改。
+#[derive(Debug)]
+pub enum Change {
+    /// 第 `index` 項（畫面上的順序）標成完成或未完成。
+    SetDone { index: usize, text: String, done: bool },
+    ClearDone,
+}
+
+/// 把修改套用到檔案「現在的」內容，只動相關的行，其他行（含空行、縮排）原封不動：
+/// 畫面上的清單可能是舊的，使用者或許剛用記事本加了幾項。找不到那一項時不改。
+pub fn apply(src: &str, change: &Change) -> String {
+    let body = src.trim_start_matches(BOM);
+    let mut out = String::with_capacity(src.len() + 8);
+    out.push_str(&src[..src.len() - body.len()]);
+    let target = match change {
+        Change::ClearDone => None,
+        // 同樣文字的有好幾項時，挑位置最接近的
+        Change::SetDone { index, text, done } => {
+            let found = parse(body).into_iter().enumerate().filter(|(_, i)| i.text == *text && i.done != *done);
+            found.map(|(n, _)| n).min_by_key(|n| n.abs_diff(*index))
+        }
+    };
+    let mut n = 0;
+    for line in body.split_inclusive('\n') {
+        let Some(item) = parse_line(line) else {
+            out.push_str(line);
+            continue;
+        };
+        let hit = target == Some(n);
+        n += 1;
+        match change {
+            Change::ClearDone if item.done => {}
+            Change::SetDone { done, .. } if hit => {
+                let start = line.trim_start();
+                out.push_str(&line[..line.len() - start.len()]);
+                out.push_str(if start.starts_with("* ") { "* " } else { "- " });
+                out.push_str(if *done { "[x] " } else { "[ ] " });
+                out.push_str(&item.text);
+                out.push_str(&line[line.trim_end().len()..]);
+            }
+            _ => out.push_str(line),
+        }
     }
     out
 }
@@ -101,11 +135,32 @@ mod tests {
         assert_eq!(got, [("買牛奶", false), ("回信", true), ("繳費", true), ("直接寫的一行", false)]);
     }
 
+    fn set(src: &str, index: usize, text: &str, done: bool) -> String {
+        apply(src, &Change::SetDone { index, text: text.into(), done })
+    }
+
     #[test]
-    fn render_round_trips() {
-        let items = parse("- [ ] a\n- [x] b\n");
-        assert_eq!(render(&items), "- [ ] a\r\n- [x] b\r\n");
-        assert_eq!(parse(&render(&items)), items);
+    fn ticking_keeps_everything_else_in_the_file() {
+        // 畫面上只有「回信」在第 0 項；檔案裡使用者剛在前面加了標題、空行和新的一項
+        let file = "今天\r\n\r\n- [ ] 剛加的\r\n  - [ ] 回信\r\n* [x] 繳費\r\n";
+        assert_eq!(set(file, 0, "回信", true), "今天\r\n\r\n- [ ] 剛加的\r\n  - [x] 回信\r\n* [x] 繳費\r\n");
+        assert_eq!(set(file, 1, "繳費", false), "今天\r\n\r\n- [ ] 剛加的\r\n  - [ ] 回信\r\n* [ ] 繳費\r\n");
+        assert_eq!(set(file, 0, "已經刪掉的", true), file, "找不到就不改");
+        assert_eq!(set(file, 0, "繳費", true), file, "已經是那個狀態");
+        assert_eq!(apply(file, &Change::ClearDone), "今天\r\n\r\n- [ ] 剛加的\r\n  - [ ] 回信\r\n");
+    }
+
+    #[test]
+    fn ticking_handles_plain_lines_duplicates_and_missing_newline() {
+        assert_eq!(set("買牛奶", 0, "買牛奶", true), "- [x] 買牛奶");
+        assert_eq!(set("- [ ] a\n- [ ] b\n- [ ] a\n", 2, "a", true), "- [ ] a\n- [ ] b\n- [x] a\n");
+    }
+
+    #[test]
+    fn a_byte_order_mark_is_not_part_of_the_first_item() {
+        let file = "\u{feff}- [ ] a\n";
+        assert_eq!(parse(file), [Item { text: "a".into(), done: false }]);
+        assert_eq!(set(file, 0, "a", true), "\u{feff}- [x] a\n");
     }
 
     #[test]
