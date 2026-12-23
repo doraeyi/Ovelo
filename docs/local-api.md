@@ -51,7 +51,7 @@ cmd = "ping"
 cmd = "send"
 module = "claude"
 five_hour_pct = 23.5
-five_hour_resets_at = 1738425600
+five_hour_resets_at = 1999999999   # Unix 秒；重置時間已經過去的用量會被忽略
 ```
 
 `send` 的欄位值只能是字串、整數、小數、true/false。模組沒有啟用時，資料會被直接忽略（仍回 `ok`）。
