@@ -72,6 +72,9 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 /// 視窗預設大小（DIP）。
 const WIDTH: f32 = 1000.0;
 const HEIGHT: f32 = 680.0;
+/// 視窗最小的大小（DIP）：再小，兩欄的文字和按鈕就會疊在一起。
+pub const MIN_WIDTH: f32 = 940.0;
+pub const MIN_HEIGHT: f32 = 640.0;
 
 struct App {
     hwnd: HWND,
@@ -337,6 +340,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 (*app).resize();
                 (*app).after_change();
             }
+            WM_GETMINMAXINFO => {
+                // 系統已經填好這個螢幕放得下的大小（ptMaxSize）；螢幕比最小值還小時以螢幕為準
+                let m = &mut *(lp.0 as *mut MINMAXINFO);
+                let scale = (*app).scale();
+                m.ptMinTrackSize.x = ((MIN_WIDTH * scale) as i32).min(m.ptMaxSize.x);
+                m.ptMinTrackSize.y = ((MIN_HEIGHT * scale) as i32).min(m.ptMaxSize.y);
+            }
             WM_DPICHANGED => {
                 // 系統建議的新位置與大小（換到不同 DPI 的螢幕時）
                 let r = &*(lp.0 as *const RECT);
@@ -433,16 +443,20 @@ fn main() -> Result<()> {
 
         let scale = GetDpiForSystem() as f32 / 96.0;
         let (w, h) = ((WIDTH * scale) as i32, (HEIGHT * scale) as i32);
-        let sw = GetSystemMetrics(SM_CXSCREEN);
-        let sh = GetSystemMetrics(SM_CYSCREEN);
+        // 高縮放的小螢幕放不下預設大小：縮到工作區域內，標題列和底部才不會跑出螢幕
+        let mut wa = RECT::default();
+        if SystemParametersInfoW(SPI_GETWORKAREA, 0, Some((&raw mut wa).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).is_err() {
+            wa = RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) };
+        }
+        let (w, h) = (w.min(wa.right - wa.left), h.min(wa.bottom - wa.top));
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             CLASS,
             w!("Ovelo 設定"),
             // WS_CLIPCHILDREN：Direct2D 畫整個視窗時不要蓋掉輸入框
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-            (sw - w) / 2,
-            (sh - h) / 2,
+            wa.left + (wa.right - wa.left - w) / 2,
+            wa.top + (wa.bottom - wa.top - h) / 2,
             w,
             h,
             None,
