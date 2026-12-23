@@ -6,6 +6,8 @@
 //!   展開時再一次取最新狀態並補抓。
 //! - 抓歌詞另開短命的執行緒（WinHTTP 會阻塞數秒），結果丟回這條執行緒的 channel。
 //!   每首歌只抓一次，結果（含「找不到」）快取在記憶體；網路錯誤不快取，下次展開或換歌再試。
+//! - 有些播放器換歌時先給歌名、過一兩秒才更新長度，用上一首的長度會查不到：
+//!   長度變了、而且之前是「找不到」，就用新的長度重查（每首最多 [`MAX_RETRIES`] 次）。
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -37,6 +39,8 @@ use crate::logic::{self, Found, Line};
 const MEDIA_DEBOUNCE: Duration = Duration::from_millis(300);
 /// 記憶體裡最多快取幾首歌的歌詞（一首約數 KB）。
 const CACHE_MAX: usize = 64;
+/// 長度改變時最多重查幾次。直播的長度會一直變，不能無限重查。
+const MAX_RETRIES: u8 = 2;
 
 pub enum Cmd {
     Session,
@@ -44,8 +48,8 @@ pub enum Cmd {
     Playback,
     Timeline,
     Visible(bool),
-    /// 抓歌詞的執行緒回報結果：(快取鍵, 結果；None 表示網路錯誤)。
-    Fetched(String, Option<Found>),
+    /// 抓歌詞的執行緒回報結果：(快取鍵, 查詢時用的長度, 結果；None 表示網路錯誤)。
+    Fetched(String, u64, Option<Found>),
     /// 開啟或關閉影片背景（關閉時不解碼封面）。
     Video(bool),
     Quit,
@@ -157,7 +161,7 @@ fn run(shared: Shared, waker: Waker, events: Sender<Cmd>, rx: Receiver<Cmd>, vid
             Cmd::Playback => w.refresh_playback(),
             Cmd::Timeline => w.publish_timeline(),
             Cmd::Visible(v) => w.set_visible(v),
-            Cmd::Fetched(key, found) => w.fetched(key, found),
+            Cmd::Fetched(key, asked_ms, found) => w.fetched(key, asked_ms, found),
             Cmd::Video(on) => w.set_video(on),
             Cmd::Quit => break,
         }
@@ -176,6 +180,8 @@ struct Track {
     artist: String,
     title: String,
     album: String,
+    /// 因為長度改變重查過幾次。
+    retries: u8,
 }
 
 struct Worker {
@@ -192,8 +198,8 @@ struct Worker {
     dur_ms: u64,
     playing: bool,
     rate: f64,
-    /// (快取鍵, 結果)，最舊的在前面。
-    cache: Vec<(String, Lyrics)>,
+    /// (快取鍵, 結果, 查詢時用的長度)，最舊的在前面。
+    cache: Vec<(String, Lyrics, u64)>,
     /// 正在抓的快取鍵，避免同一首歌重複抓。
     pending: Option<String>,
     video: bool,
@@ -316,7 +322,7 @@ impl Worker {
         }
         let aumid = s.SourceAppUserModelId().map(|h| h.to_string()).unwrap_or_default();
         let source = (aumid, title.clone());
-        self.track = Some(Track { key, artist, title, album });
+        self.track = Some(Track { key, artist, title, album, retries: 0 });
         self.thumb = thumb;
         let art = if self.video { self.decode_thumb() } else { None };
         self.publish(|i| {
@@ -333,8 +339,8 @@ impl Worker {
         let lyrics = match &self.track {
             None => Lyrics::NoMedia,
             Some(t) if t.title.is_empty() => Lyrics::None,
-            Some(t) => match self.cache.iter().find(|(k, _)| *k == t.key) {
-                Some((_, l)) => l.clone(),
+            Some(t) => match self.cache.iter().find(|(k, ..)| *k == t.key) {
+                Some((_, l, _)) => l.clone(),
                 None => {
                     if self.visible && self.pending.as_deref() != Some(&t.key) {
                         self.start_fetch();
@@ -357,14 +363,14 @@ impl Worker {
             .name("ovelo-lyrics-fetch".into())
             .stack_size(128 * 1024)
             .spawn(move || {
-                let _ = tx.send(Cmd::Fetched(key, fetch(&queries, dur_ms, &artists)));
+                let _ = tx.send(Cmd::Fetched(key, dur_ms, fetch(&queries, dur_ms, &artists)));
             });
         if spawned.is_err() {
             self.pending = None;
         }
     }
 
-    fn fetched(&mut self, key: String, found: Option<Found>) {
+    fn fetched(&mut self, key: String, asked_ms: u64, found: Option<Found>) {
         if self.pending.as_deref() == Some(&key) {
             self.pending = None;
         }
@@ -384,10 +390,27 @@ impl Worker {
             self.cache.remove(0);
         }
         let current = self.track.as_ref().is_some_and(|t| t.key == key);
-        self.cache.push((key, lyrics.clone()));
-        if current {
+        self.cache.push((key, lyrics.clone(), asked_ms));
+        // 查詢期間長度就變了：直接重查，不要先閃一下「沒有歌詞」
+        if current && !self.retry_with_new_length() {
             self.publish(|i| i.lyrics = Some(lyrics));
         }
+    }
+
+    /// 目前這首之前「找不到」、而且查詢時的長度和現在不同：忘掉那次結果，用新的長度重查。有重查時回傳 true。
+    fn retry_with_new_length(&mut self) -> bool {
+        let Some(t) = &mut self.track else { return false };
+        if !self.visible || t.retries >= MAX_RETRIES {
+            return false;
+        }
+        let stale = |(k, l, asked): &(String, Lyrics, u64)| {
+            *k == t.key && matches!(l, Lyrics::None) && logic::length_changed(*asked, self.dur_ms)
+        };
+        let Some(i) = self.cache.iter().position(stale) else { return false };
+        self.cache.remove(i);
+        t.retries += 1;
+        self.publish_lyrics();
+        true
     }
 
     fn refresh_playback(&mut self) {
@@ -419,6 +442,7 @@ impl Worker {
         self.dur_ms = dur_ms;
         let t = Timeline { pos_ms, playing: self.playing, rate: self.rate, at: Instant::now() };
         self.publish(|i| i.timeline = Some(t));
+        self.retry_with_new_length();
     }
 }
 

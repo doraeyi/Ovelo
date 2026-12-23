@@ -173,6 +173,11 @@ pub fn query_path(artist: &str, title: &str, album: &str, dur_ms: u64) -> String
     p
 }
 
+/// 查詢時用的長度 `asked_ms` 和現在的長度差到會影響結果（[`pick_search`] 容許 3 秒）。現在長度未知時不算。
+pub fn length_changed(asked_ms: u64, now_ms: u64) -> bool {
+    now_ms > 0 && asked_ms.abs_diff(now_ms) > 3000
+}
+
 /// URL 百分比編碼（UTF-8），只保留 RFC 3986 的非保留字元。
 fn encode(s: &str, out: &mut String) {
     for b in s.bytes() {
@@ -427,6 +432,14 @@ mod tests {
 
     fn v(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn detects_late_track_length() {
+        assert!(length_changed(15_000, 355_000), "用到上一首的長度");
+        assert!(length_changed(0, 355_000), "查詢時還不知道長度");
+        assert!(!length_changed(354_200, 355_000), "同一首的小誤差");
+        assert!(!length_changed(355_000, 0), "長度暫時消失，不用重查");
     }
 
     #[test]
