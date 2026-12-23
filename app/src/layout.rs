@@ -188,6 +188,13 @@ impl Layout {
         }
     }
 
+    /// 讓第 `i` 個模組撐滿整張卡片（[`ovelo_api::Module::fill_card`]）。
+    pub fn fill_card(&mut self, i: usize) {
+        if let (Some(slot), Some(card)) = (self.slots.get_mut(i), self.cards.get(i)) {
+            *slot = *card;
+        }
+    }
+
     /// DIP 矩形 → 像素（位置四捨五入、大小無條件進位，確保文字落在整數像素上不糊）。
     pub fn to_px(&self, r: Rect) -> (f32, f32, u32, u32) {
         let s = self.scale;
@@ -447,6 +454,11 @@ mod tests {
             assert!(r.y >= c.y && r.y + r.h <= c.y + c.h);
             assert_eq!(r.y, r.y.round());
         }
+        let mut l = l;
+        let others = (l.slots[1], l.slots[2]);
+        l.fill_card(0);
+        assert_eq!(l.slots[0], l.cards[0]);
+        assert_eq!((l.slots[1], l.slots[2]), others);
     }
 
     #[test]

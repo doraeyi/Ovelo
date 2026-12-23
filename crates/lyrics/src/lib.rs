@@ -218,6 +218,11 @@ impl Module for LyricsModule {
         Size { w: 320.0, h: if self.show_next { 84.0 } else { 60.0 } }
     }
 
+    /// 影片與封面背景鋪滿整張卡片，不只文字那一段。
+    fn fill_card(&self) -> bool {
+        self.video
+    }
+
     fn configure(&mut self, table: &Table) -> Result<(), String> {
         let show_next = table.bool("show_next")?.unwrap_or(true);
         let video = table.bool("video")?.unwrap_or(false);
@@ -279,29 +284,36 @@ impl Module for LyricsModule {
     fn draw(&mut self, c: &mut Canvas) {
         let Size { w, h } = c.size();
         let full = Rect::new(0.0, 0.0, w, h);
+        // 區塊撐滿卡片時（有背景）可能比較高：文字與遮罩放在中間這一段，背景鋪滿
+        let band = self.size().h;
+        let top = ((h - band) / 2.0).round().max(0.0);
+        let band = Rect::new(0.0, top, w, if top > 0.0 { band } else { h });
         // 有背景、又沒有歌詞可顯示時，只留背景：不畫遮罩也不畫「沒有歌詞」這類訊息
         let bare = self.bg != Bg::None && matches!(self.view, View::Message(_));
         if bare {
             if self.bg == Bg::Art {
                 c.fill(full, Color::Surface, 14.0);
                 if let Some(art) = self.art.as_mut() {
-                    c.image(art, full, 14.0);
+                    c.image_cover(art, full, 14.0);
                 }
             }
             return;
         }
         match self.bg {
             // 影片在底層 visual，這裡只畫半透明遮罩讓歌詞看得清楚
-            Bg::Video => dim(c, full),
+            Bg::Video => dim(c, band),
             Bg::Art => {
                 c.fill(full, Color::Surface, 14.0);
                 if let Some(art) = self.art.as_mut() {
-                    c.image(art, full, 14.0);
+                    c.image_cover(art, full, 14.0);
                 }
-                dim(c, full);
+                dim(c, band);
             }
             Bg::None => c.fill(full, Color::Surface, 14.0),
         }
+        // 之後的文字都以中間這一段為準
+        c.shift(0.0, band.y);
+        let h = band.h;
         let (cur, next) = match self.view {
             View::Message(m) => {
                 c.text(m, Rect::new(16.0, 0.0, w - 32.0, h), TextStyle::Body, Color::TextDim, Align::Center);

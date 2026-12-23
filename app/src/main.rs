@@ -535,6 +535,9 @@ impl App {
                 if self.slots[i].module.anchor_top() {
                     self.layout.anchor_top(n);
                 }
+                if self.slots[i].module.fill_card() {
+                    self.layout.fill_card(n);
+                }
             }
             let l = &self.layout;
             SetWindowPos(self.hwnd, Some(HWND_TOPMOST), l.win_x, l.win_y, l.win_w, l.win_h, SWP_NOACTIVATE)?;
