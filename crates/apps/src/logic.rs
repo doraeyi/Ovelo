@@ -41,6 +41,18 @@ pub fn page_count(n: usize) -> usize {
     n.div_ceil(PER_PAGE).max(1)
 }
 
+/// 滾輪滾了 `notches` 格（往上為正）之後該在第幾頁，到頭就停。不到一格的先存在 `acc`。
+pub fn wheel_page(acc: &mut f32, notches: f32, page: usize, pages: usize) -> usize {
+    // 換方向時丟掉之前剩下的，反應才會跟手
+    if *acc * notches < 0.0 {
+        *acc = 0.0;
+    }
+    *acc += notches;
+    let steps = acc.trunc();
+    *acc -= steps;
+    (page as i64 - steps as i64).clamp(0, pages as i64 - 1) as usize
+}
+
 /// 第 `i` 格（頁內）的位置。
 pub fn tile_rect(i: usize) -> (f32, f32) {
     let (col, row) = (i % COLS, i / COLS);
@@ -73,6 +85,21 @@ pub fn hit(x: f32, y: f32, paged: bool) -> Hit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_turns_pages_and_stops_at_the_ends() {
+        let mut acc = 0.0;
+        assert_eq!(wheel_page(&mut acc, -1.0, 0, 3), 1, "往下是下一頁");
+        assert_eq!(wheel_page(&mut acc, -1.0, 2, 3), 2, "最後一頁就停");
+        assert_eq!(wheel_page(&mut acc, 1.0, 0, 3), 0, "第一頁就停");
+        assert_eq!(wheel_page(&mut acc, -1.0, 0, 1), 0, "只有一頁");
+        // 觸控板：累積到一格才翻
+        assert_eq!(wheel_page(&mut acc, -0.5, 0, 3), 0);
+        assert_eq!(wheel_page(&mut acc, -0.5, 0, 3), 1);
+        // 滾一點又往回：不會因為之前剩下的而晚反應
+        assert_eq!(wheel_page(&mut acc, -0.75, 1, 3), 1);
+        assert_eq!(wheel_page(&mut acc, 1.0, 1, 3), 0);
+    }
 
     fn merge(old: &mut Vec<u32>, found: &[u32]) -> bool {
         merge_order(old, found, |e| *e, |k| k)
