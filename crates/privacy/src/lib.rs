@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
-use ovelo_api::{Align, Canvas, Color, Context, Event, Module, Rect, Size, Table, TextStyle};
+use ovelo_api::{Align, Canvas, Color, Context, Event, Module, Rect, Size, Table, TextStyle, Waker};
 
 use logic::Usage;
 
@@ -25,6 +25,8 @@ pub struct Privacy {
     announce: bool,
     shared: watch::Shared,
     stop: Option<watch::Stop>,
+    /// 改設定時用來叫醒自己，讓標記馬上更新。
+    waker: Option<Waker>,
     usage: Usage,
     mic_line: String,
     cam_line: String,
@@ -47,6 +49,7 @@ impl Privacy {
             announce: true,
             shared: Arc::new(Mutex::new(None)),
             stop: None,
+            waker: None,
             usage: Usage::default(),
             mic_line: String::new(),
             cam_line: String::new(),
@@ -79,10 +82,12 @@ impl Privacy {
         }
         self.usage = new;
         self.write_lines();
-        if self.badge {
-            cx.set_badge(logic::badge(&self.usage));
-        }
         cx.request_redraw();
+    }
+
+    /// 沒變時核心不會重畫，可以重複呼叫。
+    fn show_badge(&self, cx: &mut dyn Context) {
+        cx.set_badge(if self.badge { logic::badge(&self.usage) } else { "" });
     }
 }
 
@@ -134,7 +139,13 @@ impl Module for Privacy {
     fn configure(&mut self, table: &Table) -> Result<(), String> {
         let badge = table.bool("badge")?.unwrap_or(true);
         let announce = table.bool("announce")?.unwrap_or(true);
-        self.badge = badge;
+        if badge != self.badge {
+            self.badge = badge;
+            // 這裡不能改標記：醒來時再套用
+            if let Some(w) = self.waker {
+                w.wake();
+            }
+        }
         self.announce = announce;
         Ok(())
     }
@@ -143,21 +154,25 @@ impl Module for Privacy {
         match event {
             // 第一個事件（啟動時是 Hidden）就開始監看：收合時也要能亮燈
             Event::Hidden | Event::Shown if self.stop.is_none() => {
+                self.waker = Some(cx.waker());
                 // 啟動當下就在用的（例如開著會議時重開 Ovelo）：只亮燈，不跳通知
                 let now = watch::current();
                 self.usage = now;
                 self.write_lines();
-                if self.badge {
-                    cx.set_badge(logic::badge(&self.usage));
-                }
+                self.show_badge(cx);
                 self.stop = watch::spawn(self.shared.clone(), cx.waker());
                 cx.request_redraw();
+                // 面板開著時才加入這個模組：第一個事件就是 Shown，也要讀靜音狀態
+                if matches!(event, Event::Shown) {
+                    self.mute_op(mute::Op::Read, cx);
+                }
             }
             Event::Wake => {
                 let new = self.shared.lock().unwrap_or_else(|e| e.into_inner()).take();
                 if let Some(new) = new {
                     self.apply(new, cx);
                 }
+                self.show_badge(cx);
                 if let Some(state) = self.mute_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
                     self.mute_rx = None;
                     if state != self.muted {
