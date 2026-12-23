@@ -189,10 +189,40 @@ fn run_statusline() -> ! {
     std::process::exit(0);
 }
 
+/// 把 `text` 加成備忘錄檔案的最後一項。讀不懂原本的內容就不寫：記事本可能存成 UTF-16，
+/// 直接接上 UTF-8 會把檔案弄壞。
+fn append_memo(path: &std::path::Path, text: &str) -> Result<(), String> {
+    use std::io::ErrorKind;
+    let existing = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
+        Err(e) if e.kind() == ErrorKind::InvalidData => {
+            return Err(format!("沒有加入：{} 不是 UTF-8。請用記事本另存新檔，編碼選 UTF-8", path.display()));
+        }
+        Err(e) => return Err(format!("沒有加入：讀不到 {}：{e}", path.display())),
+    };
+    let line = ovelo_memo::append_line(&existing, text);
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()))
+        .map_err(|e| format!("寫入 {} 失敗：{e}", path.display()))
+}
+
+/// 多行文字接成一行：檔案裡一行就是一項。
+fn one_line(text: &str) -> String {
+    text.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
 /// 在備忘錄（memo.txt）最後加一項。直接寫檔，不經過 Ovelo：沒在執行也能記，備忘錄模組展開時會重讀。
 fn run_memo(args: &[String]) -> ! {
-    let text = args.join(" ");
-    if text.trim().is_empty() {
+    if matches!(args, [a] if a == "-h" || a == "--help") {
+        println!("{USAGE}");
+        std::process::exit(0);
+    }
+    let text = one_line(&args.join(" "));
+    if text.is_empty() {
         eprintln!("memo 需要文字，例如：ovelo-cli memo \"買牛奶\"");
         std::process::exit(1);
     }
@@ -200,24 +230,17 @@ fn run_memo(args: &[String]) -> ! {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
-    let line = ovelo_memo::append_line(&existing, &text);
-    let result = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
-        .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
-    match result {
+    match append_memo(&path, &text) {
         Ok(()) => {
             // Ovelo 開著的話請備忘錄模組重讀（面板開著或在儀表板上時馬上看到）；沒開或失敗都不影響結果
             if let Ok(data) = ovelo_api::config::parse("reload = true") {
                 let _ = ipc::send(&Request::Send { module: "memo".into(), data });
             }
-            println!("ok 已加入備忘錄：{}", text.trim());
+            println!("ok 已加入備忘錄：{text}");
             std::process::exit(0);
         }
         Err(e) => {
-            eprintln!("寫入 {} 失敗：{e}", path.display());
+            eprintln!("{e}");
             std::process::exit(1);
         }
     }
@@ -304,5 +327,24 @@ mod tests {
         assert!(parse_args(&args(&["notify", "a", "--loud"])).unwrap_err().contains("--loud"));
         assert!(parse_args(&args(&["fly"])).unwrap_err().contains("fly"));
         assert_eq!(parse_args(&args(&[])), Err(String::new()));
+    }
+
+    #[test]
+    fn memo_is_one_line_and_never_corrupts_the_file() {
+        assert_eq!(one_line("第一行\r\n\n  第二行\n"), "第一行 第二行");
+        assert_eq!(one_line(" \n "), "");
+
+        let path = std::env::temp_dir().join(format!("ovelo-cli-memo-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        append_memo(&path, "甲").unwrap();
+        append_memo(&path, "乙").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "- [ ] 甲\r\n- [ ] 乙\r\n");
+
+        // 記事本存成 UTF-16：不寫，原本的內容一個位元組都不變
+        let utf16: Vec<u8> = "\u{feff}- [ ] 甲\r\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        std::fs::write(&path, &utf16).unwrap();
+        assert!(append_memo(&path, "乙").unwrap_err().contains("UTF-8"));
+        assert_eq!(std::fs::read(&path).unwrap(), utf16);
+        let _ = std::fs::remove_file(&path);
     }
 }
