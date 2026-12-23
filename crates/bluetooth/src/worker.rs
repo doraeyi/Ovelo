@@ -315,7 +315,7 @@ fn start_aep(shared: &Arc<Shared>, waker: Waker) -> windows::core::Result<Device
         let p = d.Properties()?;
         let dev = AepDevice {
             id: d.Id()?,
-            name: d.Name()?.to_string(),
+            name: logic::display_name(&d.Name()?.to_string()).to_owned(),
             container: get_guid(&p, P_AEP_CONTAINER).unwrap_or_default(),
             connected: get_bool(&p, P_CONNECTED).unwrap_or(false),
             kind: Kind::from_class(get_uint(&p, P_COD_MAJOR), get_uint(&p, P_COD_MINOR), get_uint(&p, P_LE_CATEGORY)),
@@ -344,7 +344,7 @@ fn start_aep(shared: &Arc<Shared>, waker: Waker) -> windows::core::Result<Device
                 d.connected = c;
             }
             if let Some(n) = name {
-                d.name = n.to_string();
+                d.name = logic::display_name(&n.to_string()).to_owned();
             }
             true
         });
