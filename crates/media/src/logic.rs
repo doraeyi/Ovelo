@@ -92,6 +92,20 @@ pub fn volume_at(x: f32, bar_x: f32, bar_w: f32) -> f32 {
     (((x - bar_x) / bar_w).clamp(0.0, 1.0) * 100.0).round() / 100.0
 }
 
+/// 滾輪滾了 `notches` 格（往上為正）之後的音量，一格 2%；沒有變就回傳 None。不到 1% 的先存在 `acc`。
+pub fn wheel_volume(acc: &mut f32, notches: f32, level: f32) -> Option<f32> {
+    // 換方向時丟掉之前剩下的
+    if *acc * notches < 0.0 {
+        *acc = 0.0;
+    }
+    *acc += notches * 2.0;
+    let step = acc.trunc();
+    *acc -= step;
+    let now = (level * 100.0).round();
+    let next = (now + step).clamp(0.0, 100.0);
+    (next != now).then_some(next / 100.0)
+}
+
 /// 音量圖示（Segoe Fluent Icons）：靜音、0、低、中、高。
 pub fn volume_icon(level: f32, muted: bool) -> &'static str {
     if muted {
@@ -116,6 +130,19 @@ pub fn format_percent(level: f32, out: &mut String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wheel_changes_volume_by_two_percent() {
+        let mut acc = 0.0;
+        assert_eq!(wheel_volume(&mut acc, 1.0, 0.32), Some(0.34));
+        assert_eq!(wheel_volume(&mut acc, -2.0, 0.32), Some(0.28));
+        assert_eq!(wheel_volume(&mut acc, 1.0, 0.99), Some(1.0));
+        assert_eq!(wheel_volume(&mut acc, 1.0, 1.0), None, "已經最大");
+        assert_eq!(wheel_volume(&mut acc, -1.0, 0.0), None, "已經最小");
+        // 觸控板：累積到 1% 才動
+        assert_eq!(wheel_volume(&mut acc, 0.25, 0.5), None);
+        assert_eq!(wheel_volume(&mut acc, 0.25, 0.5), Some(0.51));
+    }
 
     #[test]
     fn volume_from_click() {
