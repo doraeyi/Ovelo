@@ -51,6 +51,7 @@
 | `notify` | 字串 | 用即時活動提醒一句話（每個外掛最快 3 秒一則，多的丟掉） |
 
 - 編碼 UTF-8；每行最多 4 KB，每個欄位最多 120 個字。不是 JSON 物件的行直接略過（可以拿來印除錯訊息，但最好別印）。
+- **Python 印中文前先設編碼**：`sys.stdout.reconfigure(encoding="utf-8")`。Python 輸出到 pipe 時預設用系統的編碼（繁體中文 Windows 是 Big5），不是 UTF-8 的行會被略過，畫面一直停在「等待外掛輸出…」。
 - **記得 flush**：Python 用 `print(..., flush=True)` 或 `python -u`；Node 的 `console.log` 本來就會送出。
 - 外掛一次印很多行時，Ovelo 只取合併後的最新狀態，而且只在面板展開時才重畫。
 
