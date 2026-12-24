@@ -9,12 +9,12 @@ Ovelo 要的是簡單、耐看、不佔資源，功能沒有別人多。這頁�
 | 技術 | Rust + Direct2D | Tauri + WebView2 | C# / .NET | Rust + egui |
 | 閒置記憶體 | 約 6–17 MB，看放了哪些模組 ¹ | 330 MB，含 WebView2 ² | 通常 250–400 MB ³ | 沒找到官方數字 |
 | 閒置 CPU（單核） | 多數紀錄是 60 秒 0 ms ¹ | 10% ² | 沒找到官方數字 | 沒找到官方數字 |
-| 下載大小 ⁴ | 2.5 MB（zip） | 21.3 MB（安裝檔） | 57.7 MB（安裝檔） | 44.3 MB（安裝檔） |
+| 下載大小 ⁴ | 2.9 MB（zip） | 21.3 MB（安裝檔） | 57.7 MB（安裝檔） | 44.3 MB（安裝檔） |
 
 1. [`docs/perf-log.md`](perf-log.md)，用 [`scripts/measure.ps1`](../scripts/measure.ps1) 量的 Private Working Set，大多是面板還沒展開過的狀態。不是每次都是 0：WARP 繪製之後的紀錄裡，最高一筆是 60 秒 125 ms（約單核 0.2%）。
 2. [Fuyu 的閒置量測](https://github.com/TixXin/Fuyu/blob/HEAD/docs/investigations/performance/idle-usage.md)（2026-11-06）：不放音樂，包含所有子行程的私有記憶體，用開了最佳化的測試版量的。那份文件也列了還能再改善的地方，之後的版本可能更低。
 3. Atoll 的 README 常見問題；它另有給較慢電腦用的輕量繪圖選項。
-4. GitHub Releases 上的檔案大小：Ovelo v0.1.3、Fuyu v0.3.19、Atoll v2.5.0、岛仔 v0.6.79。
+4. GitHub Releases 上的檔案大小：Ovelo v0.1.4、Fuyu v0.3.19、Atoll v2.5.0、岛仔 v0.6.79。
 
 ## 會議結束後，回到剛才做的事
 
