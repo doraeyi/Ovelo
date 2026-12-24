@@ -4,6 +4,8 @@
 mod config;
 mod corner;
 mod dashboard;
+mod drag;
+mod dragdrop;
 mod fullscreen;
 mod gfx;
 mod hotkey;
@@ -25,6 +27,7 @@ use windows::Win32::Graphics::Gdi::{
     CreateRectRgnIndirect, ScreenToClient, SetWindowRgn,
 };
 use windows::Win32::System::Com::CoIncrementMTAUsage;
+use windows::Win32::System::DataExchange::{AddClipboardFormatListener, RemoveClipboardFormatListener};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
@@ -60,6 +63,9 @@ const TIMER_CORNER: usize = 6;
 const TIMER_CORNER_DONE: usize = 7;
 /// 按鈕提示：滑鼠停在同一個按鈕上一陣子才顯示。只在面板展開、滑鼠在按鈕上時計時。
 const TIMER_TOOLTIP: usize = 8;
+/// 面板收合一陣子後，把繪圖快取（字形等）佔的記憶體還給系統。一次性；這段時間內再展開就取消，連續開關時不會反覆重建快取。
+const TIMER_TRIM: usize = 9;
+const TRIM_DELAY_MS: u32 = 10_000;
 /// 模組計時器：BASE + 模組代號 × 16 + 模組自訂 id。
 const TIMER_MODULE_BASE: usize = 0x1000;
 
@@ -84,6 +90,8 @@ const WM_APP_TRAY: u32 = WM_APP + 8;
 const WM_APP_DASH_CLICK: u32 = WM_APP + 9;
 /// 儀表板視窗收到滾輪（wParam、lParam 同 WM_MOUSEWHEEL）。
 const WM_APP_DASH_WHEEL: u32 = WM_APP + 10;
+/// 檔案拖進來（wParam 是 dragdrop::ENTER／LEAVE／DROP）。用 SendMessage 送，回傳非 0 代表接受。
+const WM_APP_DRAG: u32 = WM_APP + 20;
 /// 檔案總管重新啟動時系統廣播的訊息 id（執行時才知道），收到要重新註冊 AppBar。
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 /// 全螢幕期間累積的通知，離開後的摘要顯示多久。
@@ -123,8 +131,9 @@ fn module_timer_id(token: usize, id: u8) -> usize {
     TIMER_MODULE_BASE + token * MAX_TIMERS as usize + id as usize
 }
 
-/// 模組要求顯示的即時活動：文字、圓點顏色、顯示多久（0 = 停留到使用者展開面板看過為止）。
-type ActivityRequest = (String, Color, u32);
+/// 模組要求顯示的即時活動：文字、圓點顏色、顯示多久（0 = 停留到使用者展開面板看過為止）、
+/// 點了要通知哪個模組代號（`Context::show_action`）。
+type ActivityRequest = (String, Color, u32, Option<usize>);
 
 /// 正在顯示的即時活動。
 struct ActiveNotice {
@@ -134,6 +143,8 @@ struct ActiveNotice {
     sticky: bool,
     /// 大型即時活動（卡片）：由這個模組代號的 `draw_activity` 畫，膠囊展開成 `layout.rich`。
     rich: Option<usize>,
+    /// 點了要通知哪個模組代號；有的話，收合時滑鼠移上去不展開面板，才點得到。
+    action: Option<usize>,
 }
 
 /// 模組要求的大型即時活動：模組代號、顯示多久、位置。
@@ -178,6 +189,7 @@ struct ModuleCx<'a> {
     badge_dirty: &'a mut bool,
     caption: &'a mut String,
     caption_dirty: &'a mut bool,
+    backdrop: Option<ovelo_api::Backdrop>,
 }
 
 impl Context for ModuleCx<'_> {
@@ -209,7 +221,11 @@ impl Context for ModuleCx<'_> {
     }
 
     fn show_activity(&mut self, text: &str, color: Color, duration_ms: u32) {
-        *self.activity = Some((text.to_owned(), color, duration_ms));
+        *self.activity = Some((text.to_owned(), color, duration_ms, None));
+    }
+
+    fn show_action(&mut self, text: &str, color: Color, duration_ms: u32) {
+        *self.activity = Some((text.to_owned(), color, duration_ms, Some(self.token)));
     }
 
     fn show_rich_activity(&mut self, duration_ms: u32, placement: Placement) {
@@ -224,12 +240,20 @@ impl Context for ModuleCx<'_> {
         }
     }
 
+    fn backdrop(&self) -> Option<ovelo_api::Backdrop> {
+        self.backdrop.clone()
+    }
+
     fn set_caption(&mut self, text: &str) {
         if self.caption != text {
             self.caption.clear();
             self.caption.push_str(text);
             *self.caption_dirty = true;
         }
+    }
+
+    fn take_dropped_files(&mut self) -> Vec<std::path::PathBuf> {
+        dragdrop::take_dropped()
     }
 }
 
@@ -289,6 +313,10 @@ struct App {
     page: usize,
     /// 目前頁面上的模組在 `slots` 裡的索引，依面板上的順序。和 `layout.slots` 一一對應。
     shown: Vec<usize>,
+    /// 是否已註冊剪貼簿監聽（有模組要 `Event::ClipboardChanged` 時才註冊）。
+    clipboard: bool,
+    /// 檔案拖進、拖出的狀態（見 drag.rs）。
+    drag: drag::State,
 }
 
 impl App {
@@ -331,6 +359,8 @@ impl App {
             dash: None,
             page: 0,
             shown: Vec::new(),
+            clipboard: false,
+            drag: drag::State::default(),
         };
         app.apply_config(config, errors, false)?;
         trace::mark("建立模組");
@@ -381,6 +411,8 @@ impl App {
             }
         }
 
+        ipc::set_enabled(self.slots.iter().map(|s| s.module.id()));
+
         // 全域快捷鍵：文字變了才重新註冊
         if self.hotkey.as_deref() != Some(cfg.hotkey.as_str()) {
             let key = hotkey::parse(&cfg.hotkey).ok().flatten();
@@ -411,6 +443,7 @@ impl App {
             }
             self.flush()?;
             self.sync_dash()?;
+            self.sync_inputs();
         }
         Ok(())
     }
@@ -420,7 +453,31 @@ impl App {
     fn start_modules(&mut self) -> Result<()> {
         self.dispatch_all(Event::Hidden);
         self.flush()?;
+        self.sync_inputs();
         self.sync_dash()
+    }
+
+    /// 只在有模組需要時才向系統註冊（剪貼簿監聽、檔案拖放），不需要了就取消。啟動後與模組清單改變時呼叫。
+    fn sync_inputs(&mut self) {
+        let want = self.slots.iter().any(|s| s.module.watches_clipboard());
+        if want != self.clipboard {
+            let done = unsafe {
+                if want { AddClipboardFormatListener(self.hwnd) } else { RemoveClipboardFormatListener(self.hwnd) }
+            };
+            if done.is_ok() {
+                self.clipboard = want;
+            }
+        }
+        self.sync_drop_target();
+    }
+
+    fn on_clipboard(&mut self) -> Result<()> {
+        for i in 0..self.slots.len() {
+            if self.slots[i].module.watches_clipboard() {
+                self.dispatch(i, Event::ClipboardChanged);
+            }
+        }
+        self.flush()
     }
 
     fn reload_config(&mut self) -> Result<()> {
@@ -480,21 +537,32 @@ impl App {
                 if self.slots[i].module.anchor_top() {
                     self.layout.anchor_top(n);
                 }
+                if self.slots[i].module.fill_card() {
+                    self.layout.fill_card(n);
+                }
             }
             let l = &self.layout;
             SetWindowPos(self.hwnd, Some(HWND_TOPMOST), l.win_x, l.win_y, l.win_w, l.win_h, SWP_NOACTIVATE)?;
         }
+        // 膠囊的文字要依標記的寬度讓位，所以先決定標記
+        self.badge = self.pick_badge();
         self.draw_background(self.pinned)?;
         for (i, slot) in self.slots.iter_mut().enumerate() {
             match self.shown.iter().position(|&s| s == i) {
                 Some(n) => {
                     self.gfx.place_slot(&mut slot.visual, &self.layout, self.layout.slots[n])?;
+                    // 底層 visual 鋪滿整張等高卡片（模組本身在卡片裡垂直置中，可能比較矮）
+                    self.gfx.place_backdrop(&mut slot.visual, &self.layout, self.layout.cards[n])?;
                     slot.dirty = true;
                 }
                 None => self.gfx.park_slot(&mut slot.visual)?,
             }
         }
         self.draw_dirty()?;
+        // 標記先畫：即時活動的文字要讓位給它
+        self.gfx.place_badge(&self.layout)?;
+        self.gfx.draw_badge(&self.layout, self.badge.as_str())?;
+        self.badge_dirty = false;
         self.gfx.place_activity(&self.layout)?;
         if let Some(a) = &self.activity {
             self.gfx.draw_activity(&self.layout, &a.text, a.color, self.target == Target::Expanded)?;
@@ -513,10 +581,6 @@ impl App {
                 }
             }
         }
-        self.gfx.place_badge(&self.layout)?;
-        self.badge = self.pick_badge();
-        self.gfx.draw_badge(&self.layout, self.badge.as_str())?;
-        self.badge_dirty = false;
 
         // 排版後直接停在目前的目標狀態，不播動畫。
         let shape = self.shape_of(self.target);
@@ -572,7 +636,10 @@ impl App {
     }
 
     fn dispatch(&mut self, index: usize, event: Event) {
-        let visible = self.on_panel(index) || self.on_dash(index);
+        let on_panel = self.on_panel(index);
+        let visible = on_panel || self.on_dash(index);
+        // 只有面板上看得到時才給底層 visual（儀表板是另一棵樹）
+        let backdrop = if on_panel { self.gfx.backdrop(&self.slots[index].visual) } else { None };
         let slot = &mut self.slots[index];
         let mut cx = ModuleCx {
             hwnd: self.hwnd,
@@ -589,6 +656,7 @@ impl App {
             badge_dirty: &mut self.badge_dirty,
             caption: &mut self.caption,
             caption_dirty: &mut self.caption_dirty,
+            backdrop,
         };
         slot.module.event(event, &mut cx);
     }
@@ -615,6 +683,7 @@ impl App {
             badge_dirty: &mut self.badge_dirty,
             caption: &mut self.caption,
             caption_dirty: &mut self.caption_dirty,
+            backdrop: None,
         };
         slot.module.receive(data, &mut cx);
         self.flush()
@@ -668,7 +737,7 @@ impl App {
         let caption = self.config.capsule.now_playing && !self.caption.is_empty();
         let label = if caption { &self.caption } else { &self.config.capsule.label };
         let backdrop =
-            gfx::Backdrop { empty, error: self.error.as_deref(), pinned, dots: &dots[..n], page: self.page, label, caption };
+            gfx::Backdrop { empty, error: self.error.as_deref(), pinned, dots: &dots[..n], page: self.page, label, caption, badge: self.badge.as_str() };
         self.gfx.draw_background(&self.layout, &backdrop)
     }
 
@@ -858,8 +927,13 @@ impl App {
             && self.start_rich(token, ms, placement)?
         {
             Ok(())
-        } else if let Some((text, color, ms)) = text {
-            self.start_activity(text, color, ms)
+        } else if let Some((text, color, ms, action)) = text {
+            self.start_activity(text, color, ms)?;
+            // 全螢幕期間沒有顯示，activity 是空的
+            if let Some(a) = &mut self.activity {
+                a.action = action;
+            }
+            Ok(())
         } else if drawn {
             self.gfx.commit()
         } else {
@@ -901,8 +975,17 @@ impl App {
         if pick == self.badge {
             return Ok(false);
         }
+        let old_w = self.layout.badge_w(self.badge.as_str());
+        let old_right = self.gfx.activity_right();
         self.badge = pick;
         self.gfx.draw_badge(&self.layout, self.badge.as_str())?;
+        // 寬度變了，膠囊的文字要跟著讓位或移回來（輸入法切換中英這種一樣寬的不用重畫底圖）
+        if self.layout.badge_w(self.badge.as_str()) != old_w {
+            self.draw_background(self.pinned)?;
+        }
+        if self.gfx.activity_right() != old_right {
+            self.restyle_activity(self.target == Target::Expanded)?;
+        }
         Ok(true)
     }
 
@@ -957,6 +1040,12 @@ impl App {
         if self.target != Target::Expanded {
             self.expand_pending = false;
             self.kill_timer(TIMER_EXPAND);
+            if let Some(token) = self.action() {
+                self.kill_timer(TIMER_ACTIVITY);
+                self.end_activity()?;
+                self.dispatch_token(token, Event::ActivityClicked);
+                return self.flush();
+            }
             if let Some(page) = dot {
                 self.switch_page(page)?;
             }
@@ -1030,7 +1119,7 @@ impl App {
         self.gfx.draw_activity(&self.layout, &text, color, expanded)?;
         self.gfx.show_activity(true)?;
         let sticky = ms == 0;
-        self.activity = Some(ActiveNotice { text, color, sticky, rich: None });
+        self.activity = Some(ActiveNotice { text, color, sticky, rich: None, action: None });
         if sticky {
             self.kill_timer(TIMER_ACTIVITY);
         } else {
@@ -1065,7 +1154,7 @@ impl App {
         self.gfx.show_activity(false)?;
         self.gfx.show_rich(&self.layout, slot.module.as_mut(), self.spring_open)?;
         self.activity =
-            Some(ActiveNotice { text: String::new(), color: Color::Accent, sticky: false, rich: Some(token) });
+            Some(ActiveNotice { text: String::new(), color: Color::Accent, sticky: false, rich: Some(token), action: None });
         unsafe { SetTimer(Some(self.hwnd), TIMER_ACTIVITY, ms.max(500), None) };
         // 同一張卡片只是重畫（例如電量更新）時形狀不變，animate_to 會原地停住
         self.animate_to(Target::Activity)?;
@@ -1154,6 +1243,11 @@ impl App {
         }
     }
 
+    /// 膠囊上正顯示可以點的即時活動時，點了要通知哪個模組代號。
+    fn action(&self) -> Option<usize> {
+        self.activity.as_ref().filter(|_| self.target == Target::Activity).and_then(|a| a.action)
+    }
+
     fn end_activity(&mut self) -> Result<()> {
         self.activity = None;
         match self.target {
@@ -1212,11 +1306,12 @@ impl App {
     /// 進入全螢幕：立刻收起（不播動畫）、停掉所有計時器、隱藏視窗。之後完全不繪製、不喚醒。
     fn enter_fullscreen(&mut self) -> Result<()> {
         self.fullscreen = true;
-        for id in [TIMER_EXPAND, TIMER_COLLAPSE, TIMER_REGION, TIMER_ACTIVITY] {
+        for id in [TIMER_EXPAND, TIMER_COLLAPSE, TIMER_REGION, TIMER_ACTIVITY, TIMER_TRIM] {
             self.kill_timer(id);
         }
         self.expand_pending = false;
         self.tracking_mouse = false;
+        self.cancel_drag();
         // 停留型的活動（例如「Claude 需要你回應」）使用者還沒看到，不能因為進入全螢幕就消失：算進延後的通知裡。
         // 一般活動時間到本來就會消失，直接收掉。
         if let Some(a) = self.activity.take().filter(|a| a.sticky) {
@@ -1245,6 +1340,8 @@ impl App {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
+        // 全螢幕時不留計時器，直接把繪圖快取還給系統，遊戲或影片多一點記憶體可用
+        self.gfx.trim();
         Ok(())
     }
 
@@ -1270,6 +1367,7 @@ impl App {
     // ── 展開／收合 ────────────────────────────────────────
 
     fn expand(&mut self) -> Result<()> {
+        self.kill_timer(TIMER_TRIM);
         if self.gfx.is_lost() {
             self.recover()?;
         }
@@ -1303,6 +1401,7 @@ impl App {
             self.visible = false;
             self.hide_panel_modules();
             self.flush()?;
+            unsafe { SetTimer(Some(self.hwnd), TIMER_TRIM, TRIM_DELAY_MS, None) };
         }
         Ok(())
     }
@@ -1436,7 +1535,7 @@ impl App {
             let _ = GetCursorPos(&mut pt);
         }
         let below = (22.0 * self.layout.scale) as i32;
-        self.tip.show_at(pt.x, pt.y + below);
+        self.tip.show_at(pt.x, pt.y + below, self.config.theme.background);
     }
 
     fn clear_tip(&mut self) {
@@ -1456,7 +1555,7 @@ impl App {
             self.tracking_mouse = unsafe { TrackMouseEvent(&mut tme) }.is_ok();
         }
         self.kill_timer(TIMER_COLLAPSE);
-        if self.target != Target::Expanded && !self.expand_pending {
+        if self.target != Target::Expanded && !self.expand_pending && self.action().is_none() {
             self.expand_pending = true;
             unsafe { SetTimer(Some(self.hwnd), TIMER_EXPAND, self.config.hover_delay_ms.max(1), None) };
         }
@@ -1480,6 +1579,10 @@ impl App {
     fn on_mouse_leave(&mut self) {
         self.tracking_mouse = false;
         self.clear_tip();
+        // 拖曳檔案期間不收合；結束時 settle_mouse 會再判斷一次
+        if self.drag.active() {
+            return;
+        }
         if self.expand_pending {
             self.expand_pending = false;
             self.kill_timer(TIMER_EXPAND);
@@ -1494,10 +1597,15 @@ impl App {
         match id {
             TIMER_EXPAND => {
                 self.expand_pending = false;
+                self.show_drop_page()?;
                 self.expand()
             }
             TIMER_COLLAPSE => self.collapse(),
             TIMER_REGION => self.on_shrink_done(),
+            TIMER_TRIM => {
+                self.gfx.trim();
+                Ok(())
+            }
             TIMER_CONFIG => self.reload_config(),
             TIMER_ACTIVITY => self.end_activity(),
             TIMER_CORNER => self.corner_out(),
@@ -1532,16 +1640,28 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         // 只在需要的分支才取得 &mut App，避免系統同步送來的訊息造成重入。
         match msg {
-            WM_MOUSEMOVE => (*app).on_mouse_move(lp),
+            WM_MOUSEMOVE => {
+                (*app).on_mouse_move(lp);
+                let files = (*app).drag_start(wp, lp);
+                if !files.is_empty() {
+                    // 拖曳期間 OLE 自己跑訊息迴圈，會重新進到這個 wndproc：這裡不能留著 &mut App
+                    dragdrop::drag_out(&files);
+                    (*app).on_drag_out_done();
+                }
+            }
+            WM_LBUTTONDOWN => (*app).on_press(lp),
+            WM_APP_DRAG => return LRESULT(isize::from((*app).on_drag(wp.0))),
             WM_HOTKEY if wp.0 as i32 == hotkey::ID => check(hwnd, (*app).on_hotkey()),
             WM_MOUSELEAVE => (*app).on_mouse_leave(),
-            WM_LBUTTONUP => check(hwnd, (*app).on_click(lp)),
+            WM_LBUTTONUP if (*app).on_release() => check(hwnd, (*app).on_click(lp)),
+            WM_LBUTTONUP => {}
             WM_MOUSEWHEEL => check(hwnd, (*app).on_wheel(wp, lp)),
             WM_TIMER => check(hwnd, (*app).on_timer(wp.0)),
             WM_APP_WAKE => {
                 (*app).dispatch_token(wp.0, Event::Wake);
                 check(hwnd, (*app).flush());
             }
+            WM_CLIPBOARDUPDATE => check(hwnd, (*app).on_clipboard()),
             WM_APP_CONFIG => {
                 SetTimer(Some(hwnd), TIMER_CONFIG, CONFIG_DEBOUNCE_MS, None);
             }
@@ -1604,6 +1724,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 let _ = PostMessageW(Some(hwnd), WM_APP_RECOVER, WPARAM(0), LPARAM(0));
             }
             WM_DESTROY => {
+                (*app).close_drop_target();
                 tray::remove(hwnd);
                 let _ = (*app).close_dash_window();
                 if (*app).appbar {

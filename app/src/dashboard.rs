@@ -32,30 +32,73 @@ pub struct Plan {
     pub rects: Vec<Rect>,
 }
 
-/// 純計算：在 `w_px × h_px` 的區域裡，以螢幕 `dpi` 為基準，把各模組等比例放大到剛好放得下，橫向平均分布、垂直置中。
+/// 多排一列時，至少要放大這麼多才值得：差不多大的話，一列看起來比較整齊。
+const ROW_BONUS: f32 = 1.15;
+
+/// 一種分列方式：`breaks` 的第 i 位元是 1，代表第 i 個模組後面換列。回傳每一列的模組範圍。
+fn rows(breaks: u32, n: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
+    let mut start = 0;
+    (0..n).filter(move |&i| i + 1 == n || breaks >> i & 1 == 1).map(move |i| {
+        let row = start..i + 1;
+        start = i + 1;
+        row
+    })
+}
+
+fn row_size(sizes: &[Size]) -> Size {
+    Size { w: sizes.iter().map(|s| s.w).sum(), h: sizes.iter().map(|s| s.h).fold(0.0, f32::max) }
+}
+
+/// 這種分列方式最多能放大幾倍（還沒套上下限）。
+fn zoom(breaks: u32, sizes: &[Size], area: Size) -> f32 {
+    let (mut w, mut h) = (0.0f32, GAP);
+    for row in rows(breaks, sizes.len()) {
+        let size = row_size(&sizes[row.clone()]);
+        w = w.max(size.w + GAP * (row.len() as f32 + 1.0));
+        h += size.h + GAP;
+    }
+    (area.w / w).min(area.h / h)
+}
+
+/// 純計算：在 `w_px × h_px` 的區域裡，以螢幕 `dpi` 為基準，把各模組等比例放大到剛好放得下。
+/// 依設定的順序排成一列或多列，選能放得最大的；長條螢幕是一列，一般比例的螢幕通常是兩列。每一列橫向平均分布。
 pub fn plan(w_px: i32, h_px: i32, dpi: u32, sizes: &[Size]) -> Plan {
     if sizes.is_empty() || w_px <= 0 || h_px <= 0 {
         return Plan { dpi, rects: Vec::new() };
     }
     let base = dpi as f32 / 96.0;
-    let n = sizes.len() as f32;
-    let need_w = sizes.iter().map(|s| s.w).sum::<f32>() + GAP * (n + 1.0);
-    let need_h = sizes.iter().map(|s| s.h).fold(0.0, f32::max) + GAP * 2.0;
-    let zoom = (w_px as f32 / (need_w * base)).min(h_px as f32 / (need_h * base)).clamp(MIN_ZOOM, MAX_ZOOM);
-    let dpi = ((dpi as f32) * zoom).floor().max(48.0) as u32;
+    let area = Size { w: w_px as f32 / base, h: h_px as f32 / base };
+    // 一頁最多 4 個模組，最多 8 種分法；依列數由少到多試，差不多大時留下列數少的
+    let mut ways: Vec<u32> = (0..1 << (sizes.len().min(8) - 1)).collect();
+    ways.sort_by_key(|b| b.count_ones());
+    let (mut breaks, mut best) = (0u32, zoom(0, sizes, area).min(MAX_ZOOM));
+    for way in ways {
+        let z = zoom(way, sizes, area).min(MAX_ZOOM);
+        let more_rows = way.count_ones() > breaks.count_ones();
+        if z > best * if more_rows { ROW_BONUS } else { 1.0 } {
+            (breaks, best) = (way, z);
+        }
+    }
+    let dpi = ((dpi as f32) * best.clamp(MIN_ZOOM, MAX_ZOOM)).floor().max(48.0) as u32;
     let s = dpi as f32 / 96.0;
     let (area_w, area_h) = (w_px as f32 / s, h_px as f32 / s);
-    // 橫向：剩下的空間平均分給 n+1 個間隔（長條螢幕上不會全擠在中間）
-    let gap = ((area_w - sizes.iter().map(|s| s.w).sum::<f32>()) / (n + 1.0)).max(0.0);
-    let mut x = gap;
-    let rects = sizes
-        .iter()
-        .map(|sz| {
-            let r = Rect::new(x.round(), ((area_h - sz.h) / 2.0).max(0.0).round(), sz.w, sz.h);
-            x += sz.w + gap;
-            r
-        })
-        .collect();
+    // 剩下的空間平均分給間隔（長條螢幕上不會全擠在中間）
+    let share = |free: f32, count: usize| (free / (count as f32 + 1.0)).max(0.0);
+    let used_h: f32 = rows(breaks, sizes.len()).map(|r| row_size(&sizes[r]).h).sum();
+    let gap_y = share(area_h - used_h, rows(breaks, sizes.len()).count());
+    let mut rects = Vec::with_capacity(sizes.len());
+    let mut y = gap_y;
+    for row in rows(breaks, sizes.len()) {
+        let row = &sizes[row];
+        let size = row_size(row);
+        let gap_x = share(area_w - size.w, row.len());
+        let mut x = gap_x;
+        for sz in row {
+            rects.push(Rect::new(x.round(), (y + (size.h - sz.h) / 2.0).round(), sz.w, sz.h));
+            x += sz.w + gap_x;
+        }
+        y += size.h + gap_y;
+    }
     Plan { dpi, rects }
 }
 
@@ -161,13 +204,46 @@ mod tests {
         assert!((gap - p.rects[0].x).abs() <= 1.0);
     }
 
-    #[test]
-    fn many_modules_on_a_narrow_screen_shrink_to_fit_width() {
-        let p = plan(1280, 720, 96, &[MEDIA, MEDIA, MEDIA, MEDIA]);
+    const MEMO: Size = Size { w: 280.0, h: 162.0 };
+    const TIMER: Size = Size { w: 260.0, h: 120.0 };
+
+    /// 每個模組都在畫面裡，而且彼此不重疊。
+    fn assert_fits(p: &Plan, w: f32, h: f32) {
         let s = p.dpi as f32 / 96.0;
-        let right = (p.rects[3].x + p.rects[3].w) * s;
-        assert!(right <= 1280.0);
-        assert!(p.dpi < 96, "要縮小才放得下");
+        for (i, r) in p.rects.iter().enumerate() {
+            assert!(r.x >= 0.0 && r.y >= 0.0 && (r.x + r.w) * s <= w + 1.0 && (r.y + r.h) * s <= h + 1.0, "{p:?}");
+            for q in &p.rects[..i] {
+                assert!(r.x >= q.x + q.w || q.x >= r.x + r.w || r.y >= q.y + q.h || q.y >= r.y + r.h, "{p:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_regular_screen_uses_two_rows_and_grows() {
+        let sizes = [CLOCK, MEDIA, MEMO, TIMER];
+        let p = plan(1920, 1032, 96, &sizes);
+        assert_fits(&p, 1920.0, 1032.0);
+        // 順序不變：前面的在上面那一列
+        assert!(p.rects[1].y < p.rects[2].y);
+        // 只排一列時寬度只夠放大約 1.7 倍
+        assert!(p.dpi > 96 * 5 / 2, "{}", p.dpi);
+    }
+
+    #[test]
+    fn a_strip_keeps_one_row() {
+        let p = plan(2560, 720, 96, &[CLOCK, MEDIA, MEMO, TIMER]);
+        assert_fits(&p, 2560.0, 720.0);
+        let middle: Vec<f32> = p.rects.iter().map(|r| r.y + r.h / 2.0).collect();
+        assert!(middle.iter().all(|m| (m - middle[0]).abs() <= 1.0), "{p:?}");
+    }
+
+    #[test]
+    fn portrait_and_small_screens_still_fit() {
+        for (w, h) in [(1080, 1920), (1280, 720), (800, 480), (480, 800)] {
+            for n in 1..=4 {
+                assert_fits(&plan(w, h, 96, &[MEDIA, CLOCK, MEMO, MEDIA][..n]), w as f32, h as f32);
+            }
+        }
     }
 
     #[test]

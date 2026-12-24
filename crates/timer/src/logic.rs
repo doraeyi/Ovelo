@@ -90,7 +90,7 @@ pub fn write_remaining(ms: u64, out: &mut String) {
 /// 收合膠囊右側的標記：結束的時刻「⏱15:30」（不用逐秒更新，收合時不必喚醒）。
 pub fn write_badge(end_minute_of_day: u32, out: &mut String) {
     out.clear();
-    let _ = write!(out, "⏱{:02}:{:02}", end_minute_of_day / 60 % 24, end_minute_of_day % 60);
+    let _ = write!(out, "⏱\u{FE0E}{:02}:{:02}", end_minute_of_day / 60 % 24, end_minute_of_day % 60);
 }
 
 #[cfg(test)]
@@ -112,10 +112,10 @@ mod tests {
     fn badge_fits_core_limit() {
         let mut s = String::new();
         write_badge(23 * 60 + 59, &mut s);
-        assert_eq!(s, "⏱23:59");
+        assert_eq!(s, "⏱\u{FE0E}23:59");
         assert!(s.len() <= ovelo_api::BADGE_MAX);
         write_badge(24 * 60 + 5, &mut s);
-        assert_eq!(s, "⏱00:05", "過午夜");
+        assert_eq!(s, "⏱\u{FE0E}00:05", "過午夜");
     }
 
     #[test]

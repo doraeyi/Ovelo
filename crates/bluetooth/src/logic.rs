@@ -127,7 +127,8 @@ pub fn write_pods(out: &mut String, p: &Pods) {
             }
             let _ = write!(out, "{name} {l}%");
             if part.charging {
-                out.push('⚡');
+                // U+FE0E：單色顯示，不用彩色表情符號
+                out.push_str("⚡\u{FE0E}");
             }
         }
     }
@@ -160,6 +161,11 @@ pub fn pods_low(p: &Pods) -> Option<u8> {
     [p.left, p.right].iter().filter(|x| !x.charging).filter_map(|x| x.level).min()
 }
 
+/// 畫面上用的裝置名稱。蘋果耳機支援「尋找」時，Windows 讀到的名稱後面會多一段「 - Find My」，對使用者沒有意義。
+pub fn display_name(name: &str) -> &str {
+    name.strip_suffix(" - Find My").filter(|n| !n.trim().is_empty()).unwrap_or(name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -169,6 +175,14 @@ mod tests {
     const SAMPLE: [u8; 27] = [
         0x07, 0x19, 0x01, 0x24, 0x20, 0x2B, 0x87, 0x54, 0x00, 0x04, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
+
+    #[test]
+    fn names_drop_the_find_my_suffix() {
+        assert_eq!(display_name("小明的 AirPods Pro - Find My"), "小明的 AirPods Pro");
+        assert_eq!(display_name("AirPods Pro"), "AirPods Pro");
+        assert_eq!(display_name("Find My Buds"), "Find My Buds");
+        assert_eq!(display_name(" - Find My"), " - Find My", "不能變成空的");
+    }
 
     #[test]
     fn parses_proximity_pairing() {
@@ -231,7 +245,7 @@ mod tests {
         let mut s = String::new();
         let p = parse_proximity(&SAMPLE).unwrap();
         activity(&mut s, "AirPods Pro", "已連線", Some(90), Some(&p));
-        assert_eq!(s, "AirPods Pro 已連線 · 左 70%⚡ 右 80% 盒 40%⚡");
+        assert_eq!(s, "AirPods Pro 已連線 · 左 70%⚡\u{FE0E} 右 80% 盒 40%⚡\u{FE0E}");
         activity(&mut s, "滑鼠", "電量低", Some(15), None);
         assert_eq!(s, "滑鼠 電量低 · 15%");
         activity(&mut s, "鍵盤", "已中斷", None, None);

@@ -19,7 +19,7 @@
 
 ---
 
-Ovelo 在螢幕上方放一顆小膠囊，平常只顯示時間，有事情時往兩側拉長一行重點（換歌、Claude 跑完、會議快開始），滑鼠移上去或按快捷鍵就展開成完整面板。名字取自 **Over**（在上方）＋ **Velo**（速度）。
+Ovelo 在螢幕上方放一顆小膠囊，平常安靜地待著，有事情時往兩側拉長一行重點（換歌、Claude 跑完、會議快開始），滑鼠移上去或按快捷鍵就展開成完整面板。名字取自 **Over**（在上方）＋ **Velo**（速度）。
 
 <p align="center">
   <img src="docs/images/capsule.png" alt="收合時的膠囊：模式點點與正在播放的歌" width="220"><br>
@@ -38,10 +38,12 @@ Ovelo 在螢幕上方放一顆小膠囊，平常只顯示時間，有事情時�
 
 ## 特色
 
-- **幾乎不佔資源**：閒置約 10 MB 記憶體、0% CPU（不輪詢，全部靠系統事件喚醒），執行檔不到 2 MB。
+- **幾乎不佔資源**：閒置約 10 MB 記憶體、0% CPU（不輪詢，全部靠系統事件喚醒），執行檔約 2 MB。
 - **快**：約 0.1 秒出現；展開／收合動畫交給 Windows 的合成器（DWM）用 GPU 跑，不掉幀。
 - **不打擾**：全螢幕（看影片、簡報、遊戲）時自動隱藏，期間的通知等你離開全螢幕再整合成一則摘要。
 - **原生**：Rust + Direct2D + DirectComposition，不用網頁引擎、不用 GUI 框架。
+
+想知道和岛仔、Fuyu、Atoll 差在哪，看[和其他 Windows 動態島比較](docs/comparison.md)。
 
 ## 模組
 
@@ -51,10 +53,14 @@ Ovelo 在螢幕上方放一顆小膠囊，平常只顯示時間，有事情時�
 |---|---|
 | 時鐘 | 時間與日期 |
 | 音樂 | 任何支援系統媒體控制的播放器（Spotify、瀏覽器、YouTube Music…）的封面、曲名、進度與播放控制 |
+| 歌詞 | 正在播放的歌曲的同步歌詞（目前行與下一行），歌詞來自 [LRCLIB](https://lrclib.net)；預設不啟用，啟用後才會連網 |
 | Claude 用量 | Claude Code 的 5 小時與每週用量，接近上限時提醒；Claude 完成或需要你回應時跳通知 |
 | 通知列 | 像手機的通知中心，列出 Outlook、Teams、LINE、瀏覽器等程式的通知 |
 | Outlook 會議 | 今天接下來的會議與倒數（傳統版 Outlook） |
 | 備忘錄 | 簡單的待辦清單，存成純文字檔，用記事本也能改 |
+| 剪貼簿歷史 | 最近複製的 30 則文字，點一下再複製，可以釘選；密碼管理員的內容不記錄，預設只放在記憶體 |
+| 檔案置物架 | 把檔案拖到膠囊上暫存，之後拖到其他程式或點一下開啟；只記住位置，不動原檔 |
+| 回到剛才 | 關掉會議或通話的視窗後，膠囊提醒「回到 報告.docx・12 分鐘前」，點一下就回到原本的視窗；鎖定 3 分鐘以上再回來也會提醒。平常切換視窗不會出聲 |
 | 倒數計時器 | 自訂時長、±1 分鐘、時間到提示音 |
 | 鬧鐘 | 多組鬧鐘，膠囊收合時也會響 |
 | 藍牙裝置 | 已配對裝置的連線狀態與電量，AirPods 左右耳與充電盒電量 |
@@ -86,7 +92,7 @@ Ovelo 在螢幕上方放一顆小膠囊，平常只顯示時間，有事情時�
 |---|---|
 | 展開面板 | 滑鼠移到膠囊上，或按 `Ctrl+Alt+O`（再按一次收合） |
 | 開啟設定 | 系統匣圖示按右鍵 →「設定…」，或面板上的齒輪 |
-| 切換模式 | 點面板下方的點點 |
+| 切換模式 | 點膠囊左邊的點點，一個點是一個模式 |
 | 結束 | 系統匣圖示按右鍵 →「結束 Ovelo」 |
 
 設定視窗可以調整：模式與模組排列（有即時預覽）、各模組選項、膠囊寬度與位置、主題與強調色、全螢幕時是否隱藏、快捷鍵、開機自動啟動。所有設定存在 `%APPDATA%\Ovelo\config.toml`，也可以直接用文字編輯器改，存檔後立即套用。
@@ -113,7 +119,14 @@ ovelo-cli widget build --text "通過" --sub "3 分 12 秒"
 
 ## 隱私
 
-Ovelo 本身不連網、不蒐集任何資料，所有資料（設定、備忘錄）都留在你的電腦上。唯一的例外是 Claude 用量模組的「主動探測」選項（預設關閉）：開啟後會在背景執行你電腦上的 `claude` 指令來讀取用量。
+Ovelo 本身不連網、不蒐集任何資料，所有資料（設定、備忘錄、剪貼簿歷史）都留在你的電腦上。例外有兩個，都預設關閉：
+
+- **歌詞模組**：把它加進面板後，展開面板時會把正在播放歌曲的歌手、歌名、專輯與長度送到 [LRCLIB](https://lrclib.net)（免費的公開歌詞資料庫）查同步歌詞。每首歌只查一次；沒加進面板就完全不連網。
+- Claude 用量模組的「主動探測」選項：開啟後會在背景執行你電腦上的 `claude` 指令來讀取用量。
+
+「回到剛才」模組只有放進模式時才會記錄看過的視窗：只記標題與時間，只放在記憶體，不寫檔也不上傳，結束 Ovelo 就消失。
+
+剪貼簿歷史模組只有放進模式時才會監聽剪貼簿。密碼管理員等程式標示「不要記錄」的內容一律略過；歷史預設只放在記憶體，結束 Ovelo 就消失。在模組選項開啟「加密存到磁碟」後，才會用 Windows DPAPI 加密存在 `%APPDATA%\Ovelo\clipboard.dat`，關掉選項就刪除。
 
 ## 從原始碼編譯
 
@@ -146,16 +159,16 @@ cargo build --release       # 產出 target\release\ovelo.exe、ovelo-cli.exe、
 
 ## English
 
-**Ovelo** is a **Dynamic Island–style notch for Windows 10 and Windows 11**: a small capsule at the top of the screen that shows the time, stretches out for live activities (song changes, Claude Code finished, meeting starting soon), and expands into a full panel on hover or with a global hotkey (`Ctrl+Alt+O`).
+**Ovelo** is a **Dynamic Island–style notch for Windows 10 and Windows 11**: a small capsule at the top of the screen that stays quiet, stretches out for live activities (song changes, Claude Code finished, meeting starting soon), and expands into a full panel on hover or with a global hotkey (`Ctrl+Alt+O`).
 
 **Why Ovelo**
 
-- **Tiny footprint** – about 10 MB of RAM and 0% CPU when idle (event-driven, no polling); the executable is under 2 MB.
+- **Tiny footprint** – about 10 MB of RAM and 0% CPU when idle (event-driven, no polling); the executable is about 2 MB.
 - **Fast and smooth** – appears in about 0.1 s; expand/collapse animations run on the GPU through DirectComposition and DWM.
 - **Stays out of the way** – hides automatically in full-screen apps, games and presentations, and summarizes notifications afterwards.
 - **Native** – Rust, Win32, Direct2D and DirectComposition. No Electron, no webview, no GUI framework.
 
-**Modules**: clock · music / media controls for Spotify, YouTube Music and any SMTC player · Claude Code usage and completion alerts · notification center (Outlook, Teams, LINE, browsers) · Outlook meetings · to-do memo · countdown timer · alarms · Bluetooth battery levels including AirPods (left, right and case) · window switcher · input-method (IME) indicator · microphone / camera privacy indicator · custom widgets from your own scripts · second-screen dashboard.
+**Modules**: clock · music / media controls for Spotify, YouTube Music and any SMTC player · synced lyrics from LRCLIB (opt-in, the only module that goes online) · Claude Code usage and completion alerts · notification center (Outlook, Teams, LINE, browsers) · Outlook meetings · to-do memo · clipboard history (text, pinning, skips password-manager content) · file shelf (drag files onto the capsule, drag them out later) · back to it (when a call window closes or you unlock, one click returns you to what you were working on) · countdown timer · alarms · Bluetooth battery levels including AirPods (left, right and case) · window switcher · input-method (IME) indicator · microphone / camera privacy indicator · custom widgets from your own scripts · second-screen dashboard.
 
 **Install**: download `Ovelo-v<version>.zip` from [Releases](https://github.com/doraeyi/Ovelo/releases/latest), unzip it to a permanent folder (keep the three `.exe` files together) and run `ovelo.exe`. The binaries are not code-signed yet, so on first launch choose *More info → Run anyway* in the SmartScreen dialog.
 

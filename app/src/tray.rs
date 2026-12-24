@@ -7,7 +7,7 @@ use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
+    NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_SETVERSION, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
     ShellExecuteW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -37,7 +37,8 @@ fn data(hwnd: HWND) -> NOTIFYICONDATAW {
 /// 加入圖示。`msg`：滑鼠事件送到主視窗時用的訊息編號。失敗（例如檔案總管還沒啟動）不影響執行。
 pub fn add(hwnd: HWND, msg: u32) {
     let mut d = data(hwnd);
-    d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    // 版本 4 的圖示預設不顯示提示文字，要加 NIF_SHOWTIP
+    d.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
     d.uCallbackMessage = msg;
     d.hIcon = icon(16);
     let tip: Vec<u16> = "Ovelo".encode_utf16().collect();

@@ -16,11 +16,15 @@
 
 import ctypes
 import json
+import os
 import sys
 import threading
 from ctypes import wintypes
 
 k32 = ctypes.windll.kernel32
+
+# Ovelo 只收 UTF-8。Python 輸出到 pipe 時預設用系統的編碼（繁體中文 Windows 是 Big5），中文會整行被略過
+sys.stdout.reconfigure(encoding="utf-8")
 
 
 class MEMORYSTATUSEX(ctypes.Structure):
@@ -74,8 +78,8 @@ def read_events():
             visible.clear()
         elif e == "click":
             show_memory = not show_memory
-    # Ovelo 結束了（標準輸入關閉）：外掛也結束
-    sys.exit(0)
+    # Ovelo 結束了（標準輸入關閉）：外掛也結束。在執行緒裡 sys.exit 只會結束這條執行緒
+    os._exit(0)
 
 
 threading.Thread(target=read_events, daemon=True).start()

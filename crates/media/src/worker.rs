@@ -6,9 +6,11 @@
 //! - **面板收起時**：取消訂閱 `TimelinePropertiesChanged`（有些播放器每秒觸發），
 //!   播放狀態改變也只記下不喚醒；只有「換歌」會喚醒主執行緒（為了即時活動）。
 //! - 專輯封面在這裡用 WIC 解碼、裁成正方形、縮到顯示大小，只把像素交給主執行緒。
+//!   播放器常常先換歌名、封面晚一步才換，所以同一首歌的通知也會重讀封面，像素有變才交出去。
 //! - 系統音量用 Core Audio 的 `IAudioEndpointVolume`：音量改變、預設輸出裝置改變都由系統回呼通知，
 //!   不輪詢；收起時只記下、不喚醒。
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -117,6 +119,15 @@ pub struct Art {
     pub pixels: Vec<u8>,
 }
 
+impl Art {
+    /// 用來判斷封面有沒有變。
+    fn signature(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.pixels.hash(&mut h);
+        h.finish()
+    }
+}
+
 /// 背景執行緒交給主執行緒的最新狀態。每個欄位 `Some` 表示有更新，主執行緒取走後清空。
 #[derive(Default)]
 pub struct Inbox {
@@ -159,7 +170,9 @@ fn run(shared: Shared, waker: Waker, events: Sender<Cmd>, rx: Receiver<Cmd>, vis
         session: None,
         session_tokens: [None; 3],
         track: Track::default(),
-        has_art: false,
+        art_sig: None,
+        art_rechecked: false,
+        art_stale: false,
         playback: Playback::default(),
         wic: None,
         audio: None,
@@ -225,7 +238,12 @@ struct Worker {
     /// MediaPropertiesChanged、PlaybackInfoChanged、TimelinePropertiesChanged（只在展開時訂閱）。
     session_tokens: [Option<i64>; 3],
     track: Track,
-    has_art: bool,
+    /// 目前封面像素的雜湊；None 表示沒有封面。
+    art_sig: Option<u64>,
+    /// 收起時這首歌已經重讀過一次封面。有些播放器會一直送通知，收起時不能每次都解碼。
+    art_rechecked: bool,
+    /// 收起時略過了封面的通知，下次展開要重讀。
+    art_stale: bool,
     playback: Playback,
     wic: Option<IWICImagingFactory>,
     /// 音量功能關閉時是 None，不載入任何音訊元件。
@@ -331,7 +349,8 @@ impl Worker {
     fn publish_empty(&mut self) {
         let was_present = self.track.present;
         self.track = Track::default();
-        self.has_art = false;
+        self.art_sig = None;
+        self.art_stale = false;
         self.playback = Playback::default();
         let track = self.track.clone();
         self.publish(was_present || self.visible, |i| {
@@ -391,6 +410,9 @@ impl Worker {
             // 收起期間沒有追蹤進度，展開時重新取一次最新狀態
             self.subscribe_timeline();
             self.refresh_playback(true);
+            if std::mem::take(&mut self.art_stale) {
+                self.refresh_media();
+            }
             if let Some(a) = &self.audio {
                 let volume = a.last;
                 self.publish(false, |i| i.volume = Some(volume));
@@ -413,7 +435,9 @@ impl Worker {
         let changed = !self.track.present || title != self.track.title || artist != self.track.artist;
         if changed {
             let art = thumb.as_ref().and_then(|t| self.decode_art(t));
-            self.has_art = art.is_some();
+            self.art_sig = art.as_ref().map(Art::signature);
+            self.art_rechecked = false;
+            self.art_stale = false;
             self.track = Track { present: true, title, artist };
             let track = self.track.clone();
             // 換歌：即使面板收起也要喚醒（主執行緒要顯示即時活動）
@@ -421,12 +445,26 @@ impl Worker {
                 i.track = Some(track);
                 i.art = Some(art);
             });
-        } else if !self.has_art {
-            // 同一首歌，封面晚一步才到（Spotify 常見）
-            if let Some(art) = thumb.as_ref().and_then(|t| self.decode_art(t)) {
-                self.has_art = true;
-                self.publish(false, |i| i.art = Some(Some(art)));
-            }
+        } else if self.visible || !self.art_rechecked {
+            // 同一首歌：封面可能晚一步才到，剛才讀到的也可能還是上一首的
+            self.art_rechecked = !self.visible;
+            self.refresh_art(thumb.as_ref());
+        } else {
+            self.art_stale = true;
+        }
+    }
+
+    /// 重讀目前這首歌的封面，和上次不同才交給主執行緒。
+    fn refresh_art(&mut self, thumb: Option<&IRandomAccessStreamReference>) {
+        let art = thumb.and_then(|t| self.decode_art(t));
+        // 有封面但讀取失敗：保留原本的
+        if thumb.is_some() && art.is_none() {
+            return;
+        }
+        let sig = art.as_ref().map(Art::signature);
+        if sig != self.art_sig {
+            self.art_sig = sig;
+            self.publish(false, |i| i.art = Some(art));
         }
     }
 

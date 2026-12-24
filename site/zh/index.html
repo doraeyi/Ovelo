@@ -60,7 +60,7 @@
   <div class="hero">
     <div class="wrap">
       <h1>Windows 的動態島</h1>
-      <p class="lead">Ovelo 在螢幕上方放一顆小膠囊，平常只顯示時間；換歌、Claude 跑完、鬧鐘快響時往兩側拉長一行重點，滑鼠移上去就展開成完整面板。</p>
+      <p class="lead">Ovelo 在螢幕上方放一顆小膠囊，平常安靜地待著；換歌、Claude 跑完、鬧鐘快響時往兩側拉長一行重點，滑鼠移上去就展開成完整面板。</p>
       <div class="cta">
         <a class="btn primary" href="https://github.com/doraeyi/Ovelo/releases/latest">下載 Windows 版</a>
         <a class="btn" href="https://github.com/doraeyi/Ovelo">在 GitHub 上查看</a>
@@ -79,13 +79,13 @@
         <div class="card"><div class="num">約 10 MB</div><h3>閒置記憶體</h3><p>比一個瀏覽器分頁還小。</p></div>
         <div class="card"><div class="num">0%</div><h3>閒置 CPU</h3><p>事件驅動，只有真的有事發生時才醒來。</p></div>
         <div class="card"><div class="num">0.1 秒</div><h3>啟動</h3><p>膠囊幾乎是立刻出現。</p></div>
-        <div class="card"><div class="num">&lt; 2 MB</div><h3>下載大小</h3><p>三個小小的原生執行檔，不用另外裝執行環境。</p></div>
+        <div class="card"><div class="num">2.5 MB</div><h3>下載大小</h3><p>三個小小的原生執行檔，不用另外裝執行環境。</p></div>
       </div>
       <div class="grid" style="margin-top:16px">
         <div class="card"><h3>流暢的彈簧動畫</h3><p>展開、收合交給 DirectComposition 與 DWM 用 GPU 執行，不掉幀。</p></div>
         <div class="card"><h3>全螢幕不打擾</h3><p>玩遊戲、看影片、簡報時自動隱藏，結束後整理成一則摘要。</p></div>
         <div class="card"><h3>全域快捷鍵</h3><p>按 <code>Ctrl+Alt+O</code> 展開並固定面板，再按一次收合。</p></div>
-        <div class="card"><h3>重視隱私</h3><p>不用帳號、不蒐集資料，Ovelo 本身不連網，所有資料都留在你的電腦上。</p></div>
+        <div class="card"><h3>重視隱私</h3><p>不用帳號、不蒐集資料。只有歌詞和 Claude 用量的主動查詢會連網，都預設關閉。</p></div>
       </div>
     </div>
   </section>
@@ -103,7 +103,11 @@
         <div class="module"><i class="dot"></i><div><b>鬧鐘</b><span>最多 4 個每天的鬧鐘，膠囊收合時也會響。</span></div></div>
         <div class="module"><i class="dot"></i><div><b>藍牙與 AirPods</b><span>已配對裝置的電量，AirPods 左耳、右耳與充電盒分開顯示。</span></div></div>
         <div class="module"><i class="dot"></i><div><b>備忘錄</b><span>簡單的待辦清單，存成純文字檔，用記事本也能改。</span></div></div>
+        <div class="module"><i class="dot"></i><div><b>剪貼簿歷史</b><span>最近複製的 30 則文字，點一下再複製，可以釘選。密碼管理員的內容不記錄，預設只放在記憶體。</span></div></div>
+        <div class="module"><i class="dot"></i><div><b>檔案置物架</b><span>把檔案拖到膠囊上暫存，之後再拖到其他程式。只記住位置，不搬移也不刪除原檔。</span></div></div>
+        <div class="module"><i class="dot"></i><div><b>回到剛才</b><span>關掉通話視窗或解鎖回來時，膠囊提醒你原本在做的事，點一下就回到那個視窗。平常切換視窗不會出聲。</span></div></div>
         <div class="module"><i class="dot"></i><div><b>程式切換</b><span>列出開著的視窗，點一下切過去，適合自動隱藏工作列的人。</span></div></div>
+        <div class="module"><i class="dot"></i><div><b>歌詞</b><span>正在播放的歌曲的同步歌詞，來自 <a href="https://lrclib.net">LRCLIB</a>。預設關閉，加進面板後才會連網查歌詞。</span></div></div>
         <div class="module"><i class="dot"></i><div><b>隱私指示燈</b><span>有程式在用麥克風或鏡頭時提醒，點一下麥克風靜音。</span></div></div>
         <div class="module"><i class="dot"></i><div><b>時鐘與輸入法</b><span>時間、日期與目前的中／英輸入狀態。</span></div></div>
         <div class="module"><i class="dot"></i><div><b>外掛區塊</b><span>用 JSON 或 <code>ovelo-cli</code> 指令，讓你自己的腳本顯示任何內容。</span></div></div>

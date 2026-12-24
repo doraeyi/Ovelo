@@ -52,7 +52,8 @@ use windows::Win32::Graphics::Gdi::{
     PAINTSTRUCT, SetBkColor, SetTextColor,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_RETURN,
+    ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_DOWN,
+    VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_UP,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
@@ -72,6 +73,9 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 /// 視窗預設大小（DIP）。
 const WIDTH: f32 = 1000.0;
 const HEIGHT: f32 = 680.0;
+/// 視窗最小的大小（DIP）：再小，兩欄的文字和按鈕就會疊在一起。
+pub const MIN_WIDTH: f32 = 940.0;
+pub const MIN_HEIGHT: f32 = 640.0;
 
 struct App {
     hwnd: HWND,
@@ -83,11 +87,14 @@ struct App {
     scratch: Vec<u16>,
     /// 模式名稱的輸入框（Windows 內建的 EDIT，打字與輸入法都交給系統）。
     edit: HWND,
-    /// 輸入框目前在編輯什麼；換了對象才重設內容，打字中不會被蓋掉。
-    edit_key: Option<view::EditKey>,
+    /// 輸入框目前在編輯什麼，和當時實際的名稱。其中一個變了才重設內容，打字中不會被蓋掉。
+    /// 只看第幾個模式不夠：刪掉前面的模式後，同一個位置會變成別的模式。
+    edit_key: Option<(view::EditKey, String)>,
     font: HFONT,
     /// 輸入框底色（WM_CTLCOLOREDIT 用）。
     edit_bg: HBRUSH,
+    /// 上面那個筆刷的顏色。
+    edit_rgb: u32,
     /// 目前繪圖資源用的主題。
     theme: ovelo_api::Theme,
     tip: tooltip::Tooltip,
@@ -177,6 +184,10 @@ impl App {
         unsafe {
             match self.view.edit_box(self.size_dip()) {
                 Some((r, label, key)) => {
+                    let rgb = self.view.edit_background(key);
+                    if rgb != self.edit_rgb {
+                        self.set_edit_bg(rgb);
+                    }
                     let pad = 8.0;
                     let _ = SetWindowPos(
                         self.edit,
@@ -187,9 +198,10 @@ impl App {
                         ((r.h - 12.0) * scale) as i32,
                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                     );
-                    if self.edit_key != Some(key) {
-                        self.edit_key = Some(key);
-                        let text = windows::core::HSTRING::from(label);
+                    let now = Some((key, label));
+                    if self.edit_key != now {
+                        let text = windows::core::HSTRING::from(now.as_ref().map_or("", |(_, label)| label));
+                        self.edit_key = now;
                         let _ = SetWindowTextW(self.edit, &text);
                     }
                 }
@@ -201,30 +213,47 @@ impl App {
         }
     }
 
+    /// 換輸入框的底色：兩頁的輸入框畫在不同顏色的底上。
+    fn set_edit_bg(&mut self, rgb: u32) {
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(self.edit_bg.0));
+            self.edit_bg = CreateSolidBrush(colorref(rgb));
+            self.edit_rgb = rgb;
+            let _ = InvalidateRect(Some(self.edit), None, true);
+        }
+    }
+
     /// 輸入框失去焦點（點了別的地方或按 Enter）：存下內容。
     fn commit_name(&mut self) {
-        let Some(key) = self.edit_key else { return };
+        let Some((key, _)) = self.edit_key else { return };
         let mut buf = [0u16; 64];
         let n = unsafe { GetWindowTextW(self.edit, &mut buf) } as usize;
         let text = String::from_utf16_lossy(&buf[..n]);
         if self.view.commit_text(key, &text) {
             self.edit_key = None; // 重新讀取後的內容
             self.after_change();
+        } else {
+            // 沒有改（例如模式名稱不可以是空的）：輸入框放回實際的名稱，不要留著沒存的內容
+            self.edit_key = None;
+            self.place_edit();
         }
     }
 
     fn after_change(&mut self) {
+        if self.view.take_reloaded() {
+            self.edit_key = None; // 輸入框換成重新讀取後的內容，免得把舊名稱存回去
+        }
         // 主題改了：重建繪圖資源（顏色）與輸入框底色，設定視窗自己也跟著換
         let theme = self.view.theme();
         if theme != self.theme {
             self.theme = theme;
             self.target = None;
             unsafe {
-                let _ = DeleteObject(HGDIOBJ(self.edit_bg.0));
-                self.edit_bg = CreateSolidBrush(colorref(theme.surface));
                 let _ = InvalidateRect(Some(self.edit), None, true);
             }
         }
+        // 視窗變高、或內容變短：捲動位置拉回範圍內，底部才不會留下空白
+        self.view.wheel(0.0, self.size_dip());
         self.place_edit();
         self.redraw();
     }
@@ -241,6 +270,25 @@ impl App {
     fn redraw(&self) {
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
+        }
+    }
+
+    /// 捲動長頁面，`notches` 是滾輪格數（往上為正）。
+    fn scroll(&mut self, notches: f32) {
+        if self.view.wheel(notches, self.size_dip()) {
+            self.hide_tip();
+            // 瀏海頁的輸入框跟著捲動
+            self.place_edit();
+            self.redraw();
+        }
+    }
+
+    /// 放棄正在打的內容：放回實際的名稱，再讓輸入框失去焦點。
+    fn cancel_edit(&mut self) {
+        self.edit_key = None;
+        self.place_edit();
+        unsafe {
+            let _ = SetFocus(Some(self.hwnd));
         }
     }
 
@@ -294,7 +342,7 @@ impl App {
             let _ = KillTimer(Some(self.hwnd), TIMER_TIP);
             let mut pt = windows::Win32::Foundation::POINT::default();
             let _ = GetCursorPos(&mut pt);
-            self.tip.show_at(pt.x, pt.y + (22.0 * self.scale()) as i32);
+            self.tip.show_at(pt.x, pt.y + (22.0 * self.scale()) as i32, self.theme.background);
         }
     }
 
@@ -328,11 +376,25 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 (*app).resize();
                 (*app).after_change();
             }
+            WM_GETMINMAXINFO => {
+                // 系統已經填好這個螢幕放得下的大小（ptMaxSize）；螢幕比最小值還小時以螢幕為準
+                let m = &mut *(lp.0 as *mut MINMAXINFO);
+                let scale = (*app).scale();
+                m.ptMinTrackSize.x = ((MIN_WIDTH * scale) as i32).min(m.ptMaxSize.x);
+                m.ptMinTrackSize.y = ((MIN_HEIGHT * scale) as i32).min(m.ptMaxSize.y);
+            }
             WM_DPICHANGED => {
                 // 系統建議的新位置與大小（換到不同 DPI 的螢幕時）
                 let r = &*(lp.0 as *const RECT);
                 let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
                 (*app).redraw();
+            }
+            // 切回設定視窗：使用者可能剛用記事本改過設定檔
+            WM_ACTIVATE => {
+                if wp.0 & 0xFFFF != 0 && (*app).view.refresh_if_changed() {
+                    (*app).after_change();
+                }
+                return DefWindowProcW(hwnd, msg, wp, lp);
             }
             WM_LBUTTONDOWN => (*app).mouse_down(lp),
             WM_MOUSEMOVE => (*app).mouse_move(lp),
@@ -353,23 +415,29 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_LBUTTONUP => (*app).mouse_up(lp),
             WM_MOUSEWHEEL => {
-                let notches = ((wp.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0;
-                let size = (*app).size_dip();
-                if (*app).view.wheel(notches, size) {
-                    (*app).hide_tip();
-                    // 瀏海頁的輸入框跟著捲動
-                    (*app).place_edit();
-                    (*app).redraw();
+                (*app).scroll(((wp.0 >> 16) & 0xFFFF) as i16 as f32 / 120.0);
+            }
+            // 沒有滾輪時用鍵盤捲動：一格 60，一頁大約是看得到的高度
+            WM_KEYDOWN => {
+                let page = ((*app).size_dip().h / 60.0 - 3.0).max(1.0);
+                match VIRTUAL_KEY(wp.0 as u16) {
+                    VK_UP => (*app).scroll(1.0),
+                    VK_DOWN => (*app).scroll(-1.0),
+                    VK_PRIOR => (*app).scroll(page),
+                    VK_NEXT => (*app).scroll(-page),
+                    VK_HOME => (*app).scroll(1e6),
+                    VK_END => (*app).scroll(-1e6),
+                    _ => return DefWindowProcW(hwnd, msg, wp, lp),
                 }
             }
             // 輸入框失去焦點（EN_KILLFOCUS）：存下名稱
             WM_COMMAND if (wp.0 >> 16) & 0xFFFF == 0x0200 && HWND(lp.0 as _) == (*app).edit => (*app).commit_name(),
-            // 輸入框配色：和卡片一樣的深色
+            // 輸入框配色：文字用主題的顏色，底色和畫在它後面的方框一樣
             WM_CTLCOLOREDIT => {
                 let hdc = HDC(wp.0 as _);
                 let theme = (*app).view.theme();
                 SetTextColor(hdc, colorref(theme.text));
-                SetBkColor(hdc, colorref(theme.surface));
+                SetBkColor(hdc, colorref((*app).edit_rgb));
                 return LRESULT((*app).edit_bg.0 as isize);
             }
             WM_DESTROY => {
@@ -417,16 +485,20 @@ fn main() -> Result<()> {
 
         let scale = GetDpiForSystem() as f32 / 96.0;
         let (w, h) = ((WIDTH * scale) as i32, (HEIGHT * scale) as i32);
-        let sw = GetSystemMetrics(SM_CXSCREEN);
-        let sh = GetSystemMetrics(SM_CYSCREEN);
+        // 高縮放的小螢幕放不下預設大小：縮到工作區域內，標題列和底部才不會跑出螢幕
+        let mut wa = RECT::default();
+        if SystemParametersInfoW(SPI_GETWORKAREA, 0, Some((&raw mut wa).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)).is_err() {
+            wa = RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) };
+        }
+        let (w, h) = (w.min(wa.right - wa.left), h.min(wa.bottom - wa.top));
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             CLASS,
             w!("Ovelo 設定"),
             // WS_CLIPCHILDREN：Direct2D 畫整個視窗時不要蓋掉輸入框
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-            (sw - w) / 2,
-            (sh - h) / 2,
+            wa.left + (wa.right - wa.left - w) / 2,
+            wa.top + (wa.bottom - wa.top - h) / 2,
             w,
             h,
             None,
@@ -487,13 +559,14 @@ fn main() -> Result<()> {
             edit_key: None,
             font,
             edit_bg: HBRUSH::default(),
+            edit_rgb: 0,
             theme: ovelo_api::Theme::default(),
             tip: tooltip::Tooltip::new(hwnd),
             preview: preview::Preview::new(hwnd),
             tracking: false,
         }));
         (*app).theme = (*app).view.theme();
-        (*app).edit_bg = CreateSolidBrush(colorref((*app).view.theme().surface));
+        (*app).set_edit_bg((*app).view.theme().surface);
         (*app).place_edit();
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -503,6 +576,11 @@ fn main() -> Result<()> {
             // 在名稱輸入框按 Enter：讓它失去焦點，名稱就會存下
             if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_RETURN.0 as usize && msg.hwnd == edit {
                 let _ = SetFocus(Some(hwnd));
+                continue;
+            }
+            // 按 Esc：不存，放回原本的名稱
+            if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_ESCAPE.0 as usize && msg.hwnd == edit {
+                (*app).cancel_edit();
                 continue;
             }
             let _ = TranslateMessage(&msg);

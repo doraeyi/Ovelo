@@ -81,7 +81,9 @@ enum Opt {
 }
 
 /// 鬧鐘控制項分成 7 格：時 −、時、時 ＋、分 −、分、分 ＋、刪除。
-const ALARM_W: f32 = 7.0 * 28.0;
+const ALARM_W: f32 = 7.0 * 28.0 + 2.0 * ALARM_GAP;
+/// 小時、分鐘、刪除之間的空隙：不留的話，小時的「＋」和分鐘的「−」會黏成一塊。
+const ALARM_GAP: f32 = 8.0;
 const ALARM_LABELS: [&str; ovelo_alarm::logic::MAX_ALARMS] = ["鬧鐘 1", "鬧鐘 2", "鬧鐘 3", "鬧鐘 4"];
 /// 每按一下分鐘 ± 多少。
 const ALARM_MINUTE_STEP: u16 = 5;
@@ -93,6 +95,7 @@ type ModuleOptions = (&'static str, &'static [(&'static str, &'static str, Opt)]
 const MODULE_OPTIONS: &[ModuleOptions] = &[
     ("clock", &[("hour12", "12 小時制", Opt::Bool(false)), ("show_date", "顯示日期與星期", Opt::Bool(true))]),
     ("media", &[("announce", "換歌時顯示即時活動", Opt::Bool(true)), ("show_volume", "顯示音量條", Opt::Bool(true))]),
+    ("lyrics", &[("show_next", "顯示下一行歌詞", Opt::Bool(true)), ("video", "影片背景（擷取播放器畫面）", Opt::Bool(false))]),
     (
         "notifications",
         &[
@@ -102,6 +105,9 @@ const MODULE_OPTIONS: &[ModuleOptions] = &[
         ],
     ),
     ("memo", &[("rows", "一次顯示幾項", Opt::Int(4, 2, 8, 1))]),
+    ("clipboard", &[("rows", "一次顯示幾則", Opt::Int(5, 2, 8, 1)), ("persist", "加密存到磁碟", Opt::Bool(false))]),
+    ("shelf", &[("rows", "一次顯示幾個", Opt::Int(4, 2, 6, 1))]),
+    ("resume", &[("cue", "通話結束、解鎖後提醒", Opt::Bool(true)), ("rows", "一次顯示幾個", Opt::Int(4, 2, 6, 1))]),
     ("outlook", &[("rows", "顯示幾個會議", Opt::Int(3, 1, 5, 1))]),
     (
         "bluetooth",
@@ -141,6 +147,8 @@ const THEME_KEYS: [&str; 5] = ["background", "surface", "text", "text_dim", "bor
 /// 瀏海頁的卡片：標題列高度、每一列高度。
 const SEC_TITLE: f32 = 48.0;
 const ROW: f32 = 44.0;
+/// 主題那一列：上面 30 是標題，下面 2×2 的按鈕（每個 32 高、間隔 8），再留一點空隙。
+const THEMES_H: f32 = 30.0 + 2.0 * 32.0 + 8.0 + 6.0;
 
 /// 輸入框正在編輯的東西。主程式用它判斷要不要重設輸入框的內容。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -206,6 +214,8 @@ struct Draft {
     label: String,
     color: u32,
     modules: Vec<String>,
+    /// 副螢幕儀表板正在顯示這個模式。
+    dashboard: bool,
 }
 
 /// 模式頁上每樣東西的位置（繪製與點擊共用同一份計算）。
@@ -221,8 +231,43 @@ struct ModesLayout {
     editor_top: f32,
 }
 
+/// 設定檔現在的內容；不存在當成空的。
+fn read_source() -> Result<String, String> {
+    match std::fs::read_to_string(config::path()) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        r => r.map_err(|e| format!("讀不到設定檔：{e}")),
+    }
+}
+
+/// 存檔：先寫到旁邊再換過去。直接覆寫會先把檔案清空，這時當機就整份不見；
+/// 本體剛好在那一瞬間讀到的話，也會以為設定全部是預設值。
+fn save_source(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    // 設定檔可能是連結（例如放在同步資料夾）：換掉連結指到的檔案，不是連結本身
+    let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// 可不可以在 `now` 上面寫入。`seen` 是畫面顯示的那一份：不一樣就代表使用者在別的地方改過，
+/// 照畫面寫回去會蓋掉他改的；語法有錯時畫面上的內容不是檔案裡的，也不能寫。
+fn may_write(now: &str, seen: &str) -> Result<(), String> {
+    if now != seen {
+        return Err("設定檔剛在別的地方改過，已經重新讀取，請再操作一次".into());
+    }
+    match ovelo_api::config::parse(now) {
+        Ok(_) => Ok(()),
+        Err(e) => Err(format!("設定檔{e}。先用記事本修好，才能在這裡改")),
+    }
+}
+
 pub struct View {
     cfg: Config,
+    /// 畫面上這份設定是從什麼內容讀來的。
+    source: String,
+    /// 因為別的地方改過而重新讀取了：輸入框裡還是舊的文字，要重設（見 `take_reloaded`）。
+    reloaded: bool,
     /// 設定檔讀寫的問題（顯示在畫面最下面，不阻擋操作）。
     errors: Vec<String>,
     page: Page,
@@ -240,7 +285,7 @@ pub struct View {
 
 impl View {
     pub fn load() -> Self {
-        let mut v = View { cfg: Config::default(), errors: Vec::new(), page: Page::Modes, selected: 0, drag: None, monitors: 1, scroll: 0.0, autostart: crate::autostart::enabled(), claude: crate::claude_link::Status::NotConnected };
+        let mut v = View { cfg: Config::default(), source: String::new(), reloaded: false, errors: Vec::new(), page: Page::Modes, selected: 0, drag: None, monitors: 1, scroll: 0.0, autostart: crate::autostart::enabled(), claude: crate::claude_link::Status::NotConnected };
         v.reload();
         v
     }
@@ -248,6 +293,7 @@ impl View {
     fn reload(&mut self) {
         self.monitors = crate::monitors::list().len().max(1) as u32;
         self.claude = crate::claude_link::status();
+        self.source = read_source().unwrap_or_default();
         match config::load(&config::path()) {
             Ok((cfg, errors)) => {
                 self.cfg = cfg;
@@ -339,6 +385,14 @@ impl View {
                 Some((r, self.cfg.capsule.label.clone(), EditKey::CapsuleLabel))
             }
             _ => None,
+        }
+    }
+
+    /// 輸入框的底色：要和 draw 畫在它後面的方框一樣。
+    pub fn edit_background(&self, key: EditKey) -> u32 {
+        match key {
+            EditKey::ModeName(_) => self.cfg.theme.surface,
+            EditKey::CapsuleLabel => self.cfg.theme.background,
         }
     }
 
@@ -581,8 +635,7 @@ impl View {
                 let mut out = Vec::new();
                 let mut ry = y + SEC_TITLE;
                 for (label, control) in rows {
-                    // 主題要兩列（2×2 的主題按鈕）
-                    let h = if matches!(control, Control::Themes) { 2.0 * ROW } else { ROW };
+                    let h = if matches!(control, Control::Themes) { THEMES_H } else { ROW };
                     let x = area.x + col;
                     let r = match control {
                         Control::Step { .. } => Rect::new(x + col_w - 20.0 - 132.0, ry + 8.0, 132.0, 28.0),
@@ -591,7 +644,7 @@ impl View {
                         Control::ClaudeLink { .. } => Rect::new(x + col_w - 20.0 - 96.0, ry + 8.0, 96.0, 28.0),
                         Control::Alarm { .. } => Rect::new(x + col_w - 20.0 - ALARM_W, ry + 8.0, ALARM_W, 28.0),
                         Control::Text => Rect::new(x + col_w - 20.0 - 170.0, ry + 6.0, 170.0, 32.0),
-                        Control::Themes => Rect::new(x + 20.0, ry + 30.0, col_w - 40.0, h - 30.0),
+                        Control::Themes => Rect::new(x + 20.0, ry + 30.0, col_w - 40.0, h - 36.0),
                         Control::Accent => Rect::new(x + col_w - 20.0 - 8.0 * 26.0, ry + 12.0, 8.0 * 26.0, 20.0),
                     };
                     out.push((*label, *control, r));
@@ -664,9 +717,9 @@ impl View {
                     }
                     Control::Text => c.fill(*r, Color::Background, 6.0),
                     Control::Alarm { slot, times, count } => {
-                        let cell = |k: usize| Rect::new(r.x + k as f32 * 28.0, r.y, 28.0, 28.0);
+                        let cell = |k: usize| Rect::new(r.x + alarm_cell(k), r.y, 28.0, 28.0);
                         if slot >= count {
-                            let b = Rect::new(r.x + 3.0 * 28.0, r.y, 4.0 * 28.0, 28.0);
+                            let b = Rect::new(r.x + alarm_cell(3), r.y, r.w - alarm_cell(3), 28.0);
                             c.fill(b, Color::Background, 6.0);
                             c.text("＋ 新增", b, TextStyle::Body, Color::Text, Align::Center);
                         } else {
@@ -717,7 +770,7 @@ impl View {
                             // 用主題自己的卡片色、文字色畫兩個小圓點，看得出整體感覺
                             fill_rgb(c, Rect::new(b.x + 12.0, b.y + 10.0, 12.0, 12.0), colors[1], 6.0);
                             fill_rgb(c, Rect::new(b.x + 28.0, b.y + 10.0, 12.0, 12.0), colors[2], 6.0);
-                            c.text(name, Rect::new(b.x + 48.0, b.y, b.w - 56.0, b.h), TextStyle::Small, Color::Text, Align::Leading);
+                            c.text(name, Rect::new(b.x + 48.0, b.y, b.w - 56.0, b.h), TextStyle::Small, readable_on(colors[0], t.text, t.background), Align::Leading);
                         }
                     }
                     Control::Accent => {
@@ -766,14 +819,14 @@ impl View {
             }
             Control::Text => return false,
             Control::Alarm { slot, mut times, mut count } => {
-                let k = ((x - r.x) / 28.0).floor() as usize;
                 if slot >= count {
-                    if !(3..7).contains(&k) {
+                    if !alarm_add_hit(x - r.x) {
                         return false;
                     }
                     times[count] = 7 * 60;
                     count += 1;
                 } else {
+                    let Some(k) = alarm_hit(x - r.x) else { return false };
                     let Some(m) = alarm_step(times[slot], k) else {
                         if k != 6 {
                             return false;
@@ -1017,8 +1070,10 @@ impl View {
                             if !r.contains(x, y) {
                                 continue;
                             }
-                            let tip = match ((x - r.x) / 28.0).floor() as usize {
-                                _ if slot >= count => "新增一個鬧鐘（每天 07:00，再調整時間）",
+                            if slot >= count {
+                                return alarm_add_hit(x - r.x).then(|| "新增一個鬧鐘（每天 07:00，再調整時間）".into());
+                            }
+                            let tip = match alarm_hit(x - r.x)? {
                                 0 => "早一小時",
                                 2 => "晚一小時",
                                 3 => "早 5 分鐘",
@@ -1175,7 +1230,7 @@ impl View {
         if l.add.is_some_and(|r| r.contains(x, y)) {
             let mut drafts = self.drafts();
             let n = drafts.len();
-            drafts.push(Draft { label: format!("模式 {}", n + 1), color: PALETTE[n % PALETTE.len()], modules: Vec::new() });
+            drafts.push(Draft { label: format!("模式 {}", n + 1), color: PALETTE[n % PALETTE.len()], modules: Vec::new(), dashboard: false });
             self.selected = n;
             self.write_pages(&drafts);
             return true;
@@ -1245,9 +1300,45 @@ impl View {
 
     // ── 寫回設定檔 ────────────────────────────────────────
 
+    /// 回到設定視窗時呼叫：設定檔在別的地方改過（例如記事本）就重新讀取。回傳是否重讀了。
+    pub fn refresh_if_changed(&mut self) -> bool {
+        let changed = read_source().is_ok_and(|now| now != self.source);
+        if changed {
+            self.drag = None;
+            self.reload();
+            self.reloaded = true;
+        }
+        changed
+    }
+
+    pub fn take_reloaded(&mut self) -> bool {
+        std::mem::take(&mut self.reloaded)
+    }
+
+    /// 要修改的設定檔內容。不能寫的時候把原因放進 `errors`，回傳 None。
+    fn source_to_edit(&mut self) -> Option<String> {
+        self.errors.clear();
+        let checked = read_source().and_then(|now| may_write(&now, &self.source).map(|()| now));
+        match checked {
+            Ok(now) => Some(now),
+            Err(e) => {
+                self.refresh_if_changed();
+                // 呼叫端可能已經選了還沒寫進去的新模式
+                self.selected = self.selected.min(self.cfg.pages.len().saturating_sub(1));
+                self.errors = vec![e];
+                None
+            }
+        }
+    }
+
     fn drafts(&self) -> Vec<Draft> {
         (0..self.cfg.pages.len())
-            .map(|i| Draft { label: self.label(i), color: self.color(i), modules: self.cfg.pages[i].modules.clone() })
+            .map(|i| Draft {
+                label: self.label(i),
+                color: self.color(i),
+                modules: self.cfg.pages[i].modules.clone(),
+                dashboard: self.cfg.pages[i].name.as_deref() == Some(self.cfg.dashboard.mode.as_str()),
+            })
             .collect()
     }
 
@@ -1259,20 +1350,11 @@ impl View {
     }
 
     fn set_values(&mut self, values: &[(&str, &str, String)]) {
-        self.errors.clear();
-        let path = config::path();
-        let mut src = match std::fs::read_to_string(&path) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => {
-                self.errors = vec![format!("讀不到設定檔：{e}")];
-                return;
-            }
-        };
+        let Some(mut src) = self.source_to_edit() else { return };
         for (section, key, text) in values {
             src = edit::set_raw(&src, section, key, text);
         }
-        if let Err(e) = std::fs::write(&path, src) {
+        if let Err(e) = save_source(&config::path(), &src) {
             self.errors = vec![format!("存不了設定檔：{e}")];
             return;
         }
@@ -1282,20 +1364,14 @@ impl View {
     /// 把所有模式重新寫成 `[page.p1]`、`[page.p2]`…：先刪掉現有的 `[page.*]` 區段，再依序加在檔案最後。
     /// 其他設定與註解不動。寫完重新讀取，Ovelo 本體會靠檔案變更事件自己套用。
     fn write_pages(&mut self, drafts: &[Draft]) {
-        self.errors.clear();
-        let path = config::path();
-        let mut src = match std::fs::read_to_string(&path) {
-            Ok(s) => s,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(e) => {
-                self.errors = vec![format!("讀不到設定檔：{e}")];
-                return;
-            }
-        };
+        let Some(mut src) = self.source_to_edit() else { return };
         for p in &self.cfg.pages {
             if let Some(name) = &p.name {
                 src = edit::remove_section(&src, &format!("page.{name}"));
             }
+        }
+        if let Some(mode) = dashboard_mode(&self.cfg, drafts) {
+            src = edit::set_raw(&src, "dashboard", "mode", &edit::quote(&mode));
         }
         for (i, d) in drafts.iter().enumerate() {
             let entries = [
@@ -1305,12 +1381,25 @@ impl View {
             ];
             src = edit::add_section(&src, &format!("page.p{}", i + 1), &entries);
         }
-        if let Err(e) = std::fs::write(&path, src) {
+        if let Err(e) = save_source(&config::path(), &src) {
             self.errors = vec![format!("存不了設定檔：{e}")];
             return;
         }
         self.reload();
     }
+}
+
+/// 模式重新編號（`p1`、`p2`…）之後，`[dashboard] mode` 要改成什麼；None 是不用改。
+/// 儀表板用編號記住顯示哪個模式，不跟著改的話，刪掉前面的模式後會換成別的模式。
+fn dashboard_mode(cfg: &Config, drafts: &[Draft]) -> Option<String> {
+    let old = cfg.dashboard.mode.as_str();
+    // 沒指定，或指定的模式本來就不存在：照舊
+    if old.is_empty() || !cfg.pages.iter().any(|p| p.name.as_deref() == Some(old)) {
+        return None;
+    }
+    // 儀表板的模式被刪掉了：空字串是第一個模式
+    let new = drafts.iter().position(|d| d.dashboard).map_or(String::new(), |i| format!("p{}", i + 1));
+    (new != old).then_some(new)
 }
 
 /// 模組的顯示名稱（外掛區塊顯示 `widget-` 後面的名稱；設定檔裡打錯、不認得的 id 原樣顯示）。
@@ -1325,6 +1414,14 @@ fn rounded(c: &Canvas, r: Rect, radius: f32) -> D2D1_ROUNDED_RECT {
     let (ox, oy) = c.origin();
     let rect = D2D_RECT_F { left: ox + r.x, top: oy + r.y, right: ox + r.x + r.w, bottom: oy + r.y + r.h };
     D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius }
+}
+
+/// 在 `under` 這個底色上，主題的文字色和背景色哪個比較清楚。
+/// 主題按鈕的底色是固定的深色，淺色配色時文字色也是深色，會看不到。
+fn readable_on(under: u32, text: u32, background: u32) -> Color {
+    let luma = |c: u32| ((c >> 16 & 0xFF) * 299 + (c >> 8 & 0xFF) * 587 + (c & 0xFF) * 114) as i32;
+    let distance = |c: u32| (luma(c) - luma(under)).abs();
+    if distance(text) >= distance(background) { Color::Text } else { Color::Background }
 }
 
 /// 用任意顏色（0xRRGGBB）填圓角矩形。Canvas 只提供語意色，模式顏色與色票要自己建 brush。
@@ -1351,8 +1448,11 @@ fn stroke_rgb(c: &mut Canvas, r: Rect, rgb: u32, radius: f32, width: f32) {
 const SECTIONS: &[&str] = &[
     "module.clock",
     "module.media",
+    "module.lyrics",
     "module.notifications",
     "module.memo",
+    "module.clipboard",
+    "module.shelf", "module.resume",
     "module.outlook",
     "module.bluetooth",
     "module.claude",
@@ -1362,6 +1462,21 @@ const SECTIONS: &[&str] = &[
     "module.timer",
     "module.alarm",
 ];
+
+/// 鬧鐘控制項第 `k` 格的左緣：「− 時 ＋」「− 分 ＋」「刪除」三組，中間留空隙。
+fn alarm_cell(k: usize) -> f32 {
+    k as f32 * 28.0 + (k / 3) as f32 * ALARM_GAP
+}
+
+/// 離控制項左緣 `dx` 的位置在第幾格；空隙裡是 None。
+fn alarm_hit(dx: f32) -> Option<usize> {
+    (0..7).find(|&k| (alarm_cell(k)..alarm_cell(k) + 28.0).contains(&dx))
+}
+
+/// 「＋ 新增」是一整塊按鈕，蓋住「− 分 ＋」和「刪除」的位置，中間的空隙也要點得到。
+fn alarm_add_hit(dx: f32) -> bool {
+    (alarm_cell(3)..ALARM_W).contains(&dx)
+}
 
 /// 鬧鐘控制項第 `k` 格按下後的新時間（一天中的第幾分鐘）；不是 ± 格就回傳 None。
 /// 小時循環（23 → 0），分鐘以 5 分鐘為一格循環、不進位到小時。
@@ -1396,6 +1511,34 @@ fn option_comment(section: &str, key: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// 「瀏海」與「模組選項」頁：同一欄裡，控制項不可以疊到下一個（主題按鈕曾經蓋到強調色）。
+    #[test]
+    fn controls_do_not_overlap() {
+        let mut v = View::load();
+        // 不受這台電腦的設定檔影響
+        v.cfg = Config::default();
+        v.scroll = 0.0;
+        for size in [Size { w: 1000.0, h: 680.0 }, Size { w: crate::MIN_WIDTH - 16.0, h: crate::MIN_HEIGHT - 40.0 }] {
+            let area = View::area(size);
+            for l in [v.capsule_layout(area), v.options_layout(area)] {
+                for (card, title, rows) in &l.sections {
+                    for (i, (label, control, r)) in rows.iter().enumerate() {
+                        assert!(r.x >= card.x && r.x + r.w <= card.x + card.w, "{title}／{label} 超出卡片");
+                        let bottom = match control {
+                            Control::Themes => View::theme_rects(*r).iter().map(|b| b.y + b.h).fold(0.0, f32::max),
+                            _ => r.y + r.h,
+                        };
+                        let next = rows.get(i + 1).map_or(card.y + card.h, |(_, c, r)| if matches!(c, Control::Themes) { r.y - 30.0 } else { r.y });
+                        assert!(bottom + 4.0 <= next, "{title}／{label} 疊到下一列");
+                    }
+                }
+            }
+            let m = v.modes_layout(area);
+            assert!(m.swatches[7].x + m.swatches[7].w < m.pool[0].x, "色票疊到模組清單");
+            assert!(m.delete.is_none_or(|d| d.x + d.w < m.pool[0].x), "刪除按鈕疊到模組清單");
+        }
+    }
+
     /// 「模組選項」頁的預設值、範圍、說明都要和預設設定檔一致，否則畫面上看到的跟實際不同。
     #[test]
     fn module_options_match_default_config() {
@@ -1421,7 +1564,46 @@ mod tests {
     }
 
     #[test]
+    fn saving_replaces_the_file_in_one_step() {
+        let dir = std::env::temp_dir().join(format!("ovelo-save-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.toml");
+        save_source(&p, "a = 1\n").unwrap(); // 還沒有檔案
+        save_source(&p, "a = 2\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "a = 2\n");
+        {
+            // 換不過去（別的程式不讓人取代）：舊的內容完整留著，也不留下暫存檔
+            use std::os::windows::fs::OpenOptionsExt as _;
+            let _held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&p).unwrap();
+            assert!(save_source(&p, "a = 3\n").is_err());
+        }
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "a = 2\n");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn never_writes_over_changes_made_elsewhere() {
+        let seen = "[page.p1]\nname = \"工作\"\n";
+        assert!(may_write(seen, seen).is_ok());
+        assert!(may_write("", "").is_ok(), "還沒有設定檔");
+        assert!(may_write("[page.p1]\nname = \"改過\"\n", seen).is_err());
+        let broken = "[page.p1\n";
+        let msg = may_write(broken, broken).unwrap_err();
+        assert!(msg.starts_with("設定檔第 ") && msg.contains("先用記事本修好"), "{msg}");
+    }
+
+    #[test]
     fn alarm_steps_wrap() {
+        for k in 0..7 {
+            assert_eq!(alarm_hit(alarm_cell(k) + 14.0), Some(k));
+        }
+        assert_eq!(alarm_cell(6) + 28.0, ALARM_W);
+        assert_eq!(alarm_hit(3.0 * 28.0 + ALARM_GAP / 2.0), None, "小時和分鐘中間的空隙");
+        assert_eq!((alarm_hit(-1.0), alarm_hit(ALARM_W)), (None, None));
+        // 「＋ 新增」整塊都點得到，包含刪除鈕左邊的空隙
+        assert!(alarm_add_hit(alarm_cell(3)) && alarm_add_hit(alarm_cell(6) - ALARM_GAP / 2.0) && alarm_add_hit(ALARM_W - 1.0));
+        assert!(!alarm_add_hit(alarm_cell(3) - 1.0) && !alarm_add_hit(ALARM_W));
         assert_eq!(alarm_step(7 * 60 + 30, 0), Some(6 * 60 + 30));
         assert_eq!(alarm_step(30, 0), Some(23 * 60 + 30), "0 點往前是 23 點");
         assert_eq!(alarm_step(23 * 60, 2), Some(0));
@@ -1430,6 +1612,47 @@ mod tests {
         assert_eq!(alarm_step(7 * 60 + 7, 3), Some(7 * 60 + 5), "不是 5 的倍數時先對齊");
         assert_eq!(alarm_step(7 * 60 + 7, 5), Some(7 * 60 + 10));
         assert_eq!(alarm_step(7 * 60, 1), None);
+    }
+
+    /// 存模式時會重新編號，儀表板要繼續顯示同一個模式。
+    #[test]
+    fn dashboard_follows_its_mode() {
+        let view = |mode: &str, names: [&str; 3]| {
+            let mut v = View::load();
+            v.cfg = Config::default();
+            v.cfg.dashboard.mode = mode.to_owned();
+            v.cfg.pages = names
+                .map(|n| config::Page { name: Some(n.to_owned()), label: None, color: None, modules: Vec::new() })
+                .into();
+            v
+        };
+        let after = |v: &View, remove: Option<usize>| {
+            let mut d = v.drafts();
+            if let Some(i) = remove {
+                d.remove(i);
+            }
+            dashboard_mode(&v.cfg, &d)
+        };
+        let v = view("p2", ["p1", "p2", "p3"]);
+        assert_eq!(after(&v, None), None);
+        assert_eq!(after(&v, Some(0)).as_deref(), Some("p1"), "刪掉前面的模式");
+        assert_eq!(after(&v, Some(1)).as_deref(), Some(""), "刪掉儀表板的模式：改用第一個");
+        assert_eq!(after(&v, Some(2)), None, "刪掉後面的模式");
+        let v = view("work", ["home", "work", "music"]);
+        assert_eq!(after(&v, None).as_deref(), Some("p2"), "手寫的名稱");
+        assert_eq!(after(&view("", ["p1", "p2", "p3"]), Some(0)), None);
+        assert_eq!(after(&view("nosuch", ["p1", "p2", "p3"]), Some(0)), None);
+    }
+
+    #[test]
+    fn theme_names_stay_readable() {
+        let light = (0x1A1A1E, 0xF4F4F6);
+        for (name, colors) in THEMES {
+            assert_eq!(readable_on(colors[0], light.0, light.1), Color::Background, "淺色配色：{name}");
+            for (_, own) in THEMES {
+                assert_eq!(readable_on(colors[0], own[2], own[0]), Color::Text, "深色配色：{name}");
+            }
+        }
     }
 
     #[test]

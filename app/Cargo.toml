@@ -15,6 +15,7 @@ workspace = true
 ovelo-api = { path = "../crates/api" }
 ovelo-clock = { path = "../crates/clock" }
 ovelo-media = { path = "../crates/media" }
+ovelo-lyrics = { path = "../crates/lyrics" }
 ovelo-claude = { path = "../crates/claude" }
 ovelo-ime = { path = "../crates/ime" }
 ovelo-apps = { path = "../crates/apps" }
@@ -26,6 +27,11 @@ ovelo-privacy = { path = "../crates/privacy" }
 ovelo-widget = { path = "../crates/widget" }
 ovelo-timer = { path = "../crates/timer" }
 ovelo-alarm = { path = "../crates/alarm" }
+ovelo-clipboard = { path = "../crates/clipboard" }
+ovelo-shelf = { path = "../crates/shelf" }
+ovelo-resume = { path = "../crates/resume" }
+# 實作 COM 介面（IDropTarget、IDropSource）用的 #[implement] 巨集展開後會參考 windows_core；windows 本來就依賴它，執行檔不會變大
+windows-core = { version = "0.62", default-features = false }
 windows-numerics = { version = "0.3", default-features = false }
 windows = { workspace = true, features = [
     "Win32_Foundation",
@@ -42,11 +48,17 @@ windows = { workspace = true, features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_DataExchange",
     "Win32_System_IO",
     "Win32_System_Pipes",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_LibraryLoader",
+    # 檔案置物架的拖放（dragdrop.rs）
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_SystemServices",
+    "Win32_UI_Shell_Common",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_HiDpi",

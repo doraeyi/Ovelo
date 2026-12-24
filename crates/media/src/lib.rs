@@ -6,7 +6,7 @@
 //! - 面板收起時：不訂閱進度事件、播放狀態改變不喚醒；只有換歌會喚醒一次（為了即時活動）。
 //! - 進度條只在展開且正在播放時用計時器更新，對齊「下一個整秒」；位置用最後一次取樣加經過時間在本機推算。
 //! - 封面在背景執行緒用 WIC 解碼並縮到顯示大小，主執行緒用 [`Canvas::image`] 畫，裝置重建後自動重新上傳。
-//! - 系統音量（`show_volume`）：底部一列音量條，點哪裡就設成多少、點喇叭切換靜音。
+//! - 系統音量（`show_volume`）：底部一列音量條，點哪裡就設成多少、滾輪一格 2%、點喇叭切換靜音。
 //!   音量改變由系統回呼通知（見 [`worker`]），收起時不喚醒。
 //! - `draw` 不配置記憶體：所有字串在事件處理時寫好。
 //!
@@ -92,6 +92,8 @@ pub struct Media {
 
     volume: Volume,
     volume_text: String,
+    /// 滾輪還不到 1% 的部分（觸控板一次只送一小格）。
+    wheel_acc: f32,
 }
 
 impl Default for Media {
@@ -127,6 +129,7 @@ impl Media {
             activity: String::with_capacity(128),
             volume: Volume::default(),
             volume_text: String::with_capacity(8),
+            wheel_acc: 0.0,
         }
     }
 
@@ -222,7 +225,7 @@ impl Media {
                 return Some(if self.volume.muted { "取消靜音" } else { "靜音" });
             }
             if VOL_BAR_HIT.contains(x, y) {
-                return Some("點一下設定音量");
+                return Some("點一下或用滾輪調整音量");
             }
         }
         if !self.present {
@@ -258,6 +261,24 @@ impl Media {
                 self.send(cmd);
                 return;
             }
+        }
+    }
+}
+
+impl Media {
+    /// 在音量那一列上滾滾輪：調整音量。
+    fn wheel(&mut self, y: f32, notches: f32, cx: &mut dyn Context) {
+        if !self.show_volume || !self.volume.available || y < VOL_ICON_HIT.y {
+            return;
+        }
+        // 靜音時往下滾：已經沒有聲音了，不要因為調整音量而解除靜音
+        if self.volume.muted && notches < 0.0 {
+            return;
+        }
+        if let Some(level) = logic::wheel_volume(&mut self.wheel_acc, notches, self.volume.level) {
+            self.send(Cmd::SetVolume(level));
+            self.set_volume_state(Volume { available: true, level, muted: false });
+            cx.request_redraw();
         }
     }
 }
@@ -315,8 +336,8 @@ impl Module for Media {
             }
             Event::Timer(PROGRESS) => self.tick(cx),
             Event::Click { x, y } => self.click(x, y, cx),
-            Event::Wheel { .. } => {}
-            Event::Timer(_) => {}
+            Event::Wheel { y, notches, .. } => self.wheel(y, notches, cx),
+            _ => {}
         }
     }
 

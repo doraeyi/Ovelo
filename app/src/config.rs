@@ -58,9 +58,10 @@ border = "#34343E"      # 膠囊外圈細邊框，深色桌布上靠它辨識；
 
 [modules]
 # 展開面板要顯示哪些模組，依順序由左到右排列。
-# 目前可用：clock（時鐘）、media（音樂控制與音量）、claude（Claude 用量，需搭配 Claude Code 設定，見 docs/claude-code.md）、apps（程式切換，可以把工作列設成自動隱藏）、
+# 目前可用：clock（時鐘）、media（音樂控制與音量）、lyrics（同步歌詞，會連到 lrclib.net）、claude（Claude 用量，需搭配 Claude Code 設定，見 docs/claude-code.md）、apps（程式切換，可以把工作列設成自動隱藏）、
 # notifications（通知列：Windows 各程式的通知，展開面板時讀取，可清除）、
-# ime（輸入法中／英：收合膠囊右側顯示「中」「英」，切換程式或輸入框時更新；同一程式內按 Shift 要等下次切換才更新）
+# ime（輸入法中／英：收合膠囊右側顯示「中」「英」，切換程式或輸入框時更新；同一程式內按 Shift 要等下次切換才更新）、
+# clipboard（剪貼簿歷史）、shelf（檔案置物架）、resume（回到剛才：被打斷後一點就回到原本的視窗）
 enabled = ["clock", "media"]
 
 # 頁面（選用）：把模組分成幾頁，膠囊左邊會出現對應顏色的點點，點一下切換頁面。
@@ -77,7 +78,7 @@ enabled = ["clock", "media"]
 # [module.widget-sysinfo]
 # title = "系統"
 # icon = "\uE7F4"
-# command = "pythonw D:\Ovelo\scripts\plugins\sysinfo.py"
+# command = 'pythonw D:\Ovelo\scripts\plugins\sysinfo.py'   # 有反斜線的路徑用單引號
 
 [module.clock]
 hour12 = false      # true：12 小時制（下午 3:05）；false：24 小時制（15:05）
@@ -85,7 +86,15 @@ show_date = true    # 是否顯示日期與星期
 
 [module.media]
 announce = true     # 換歌時用即時活動顯示「♪ 曲名 – 歌手」
-show_volume = true  # 在音樂卡片底部顯示系統音量條：點音量條設定音量、點喇叭切換靜音
+show_volume = true  # 在音樂卡片底部顯示系統音量條：點音量條或在上面滾滾輪調整音量、點喇叭切換靜音
+
+[module.lyrics]
+# 歌詞模組預設沒有啟用：把 "lyrics" 加進上面的模組清單（或在設定視窗拖進模式）才會出現。
+# 啟用後，面板展開時會用歌手、歌名、專輯與長度向 LRCLIB（https://lrclib.net）查同步歌詞；沒加進面板就完全不連網。
+show_next = true    # 在目前這行下面顯示下一行歌詞
+# 影片背景：面板展開、正在播放時，擷取播放器視窗（例如播 YouTube 的 Chrome）的畫面放在歌詞後面；視窗最小化或找不到時改用封面。
+# 擷取期間會用到顯示卡、多用一些記憶體；收合、暫停或全螢幕時立刻停止。
+video = false
 
 [module.claude]
 alerts = true       # 5 小時用量達 80%、95%，每週用量達 90% 時用即時活動提醒
@@ -111,6 +120,20 @@ line = true         # LINE 電腦版跳出新訊息時，用即時活動提示�
 rows = 4            # 面板一次顯示幾項（2–8），更多的用滾輪捲動
 # 內容存在同一個資料夾的 memo.txt，一行一項（- [ ] 未完成、- [x] 完成），可以直接用記事本改。
 # 新增一項：ovelo-cli memo "買牛奶"
+
+[module.clipboard]
+rows = 5            # 面板一次顯示幾則（2–8），更多的用滾輪捲動
+persist = false     # true：把剪貼簿歷史加密（Windows DPAPI，只有你的帳號能解開）存到磁碟，重新啟動後還在；false：只放記憶體，結束就消失，並刪除之前存的檔案
+# 記錄最近 30 則文字（另外最多釘選 10 則），超過 64 KB 的不記錄；密碼管理員這類標示「不要記錄」的內容一律略過。沒放進任何模式就不監聽剪貼簿。
+
+[module.shelf]
+rows = 4            # 面板一次顯示幾個（2–6），更多的用滾輪捲動
+# 從檔案總管把檔案或資料夾拖到膠囊上就暫存（最多 50 個），點一下開啟，也可以拖到其他程式。只記住位置，不搬移、不複製、不刪除原檔；結束 Ovelo 就清空。
+
+[module.resume]
+cue = true          # 剛關掉一個視窗（例如通話結束）、或鎖定 3 分鐘以上回來時，如果主要在做的事不在眼前，膠囊顯示「回到 報告.docx・12 分鐘前」，點一下就回去
+rows = 4            # 面板列出最近離開的幾個視窗（2–6），點一下切過去
+# 看了 5 分鐘以上、離開 3 分鐘以上才會提醒，同一次離開只提醒一次；平常切換視窗不會提醒。只記視窗標題與時間，放在記憶體，結束就消失。
 
 [module.outlook]
 rows = 3            # 顯示今天接下來的幾個會議（1–5）
@@ -549,6 +572,28 @@ fn lower(c: u16) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 註解裡的範例拿掉「# 」就要能直接用：使用者會照著改，寫錯的話整份設定檔都不會套用。
+    #[test]
+    fn commented_examples_are_valid() {
+        let mut found = 0;
+        let src: String = DEFAULT_CONFIG
+            .lines()
+            .map(|line| {
+                let example = line.strip_prefix("# ").filter(|l| {
+                    l.starts_with('[') || l.split_once(" = ").is_some_and(|(k, _)| k.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+                });
+                found += usize::from(example.is_some());
+                format!("{}\n", example.unwrap_or(line))
+            })
+            .collect();
+        assert!(found >= 10, "只找到 {found} 行範例");
+        let root = parse(&src).unwrap_or_else(|e| panic!("{e}"));
+        let (cfg, errors) = from_table(&root);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(cfg.pages.len(), 2);
+        assert_eq!(cfg.module_table("widget-sysinfo").str("command"), Ok(Some(r"pythonw D:\Ovelo\scripts\plugins\sysinfo.py")));
+    }
 
     #[test]
     fn default_file_matches_default_struct() {

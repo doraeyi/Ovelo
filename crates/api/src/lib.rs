@@ -16,7 +16,10 @@ pub mod json;
 pub use canvas::{Align, Canvas, Color, Image, RING_SEGMENTS, Rect, Resources, Size, TextStyle, Theme, rgb};
 pub use config::{Table, Value};
 
+use std::path::PathBuf;
+
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::DirectComposition::{IDCompositionDesktopDevice, IDCompositionVisual2};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 /// 每個模組最多可用的計時器數量（id 0 ~ 15）。
@@ -38,6 +41,15 @@ pub enum Event {
     /// 滑鼠在模組範圍內滾動滾輪（只在面板展開時）。座標為模組內的 DIP。
     /// `notches`：滾了幾格，往上（遠離使用者）為正，觸控板可能有小數。
     Wheel { x: f32, y: f32, notches: f32 },
+    /// 系統剪貼簿的內容變了（只送給 [`Module::watches_clipboard`] 回傳 true 的模組，收合時也會送）。
+    /// 內容要自己在背景執行緒讀：剪貼簿可能被其他程式占用，不可以在這裡等。
+    ClipboardChanged,
+    /// 使用者正拖著檔案停在膠囊或面板上（true）／離開或放下（false）。只送給 [`Module::accepts_files`] 的模組。
+    FilesHover(bool),
+    /// 檔案放下了，用 [`Context::take_dropped_files`] 取得路徑。面板還沒展開時也可能收到。
+    FilesDropped,
+    /// 使用者點了這個模組用 [`Context::show_action`] 顯示的即時活動。
+    ActivityClicked,
 }
 
 /// 模組透過它向核心提出要求。
@@ -56,6 +68,12 @@ pub trait Context {
     /// 面板收起時也能用（這正是它的用途）。新的活動會取代正在顯示的活動。
     /// `color` 是訊息前小圓點的顏色，通常用 `Accent`（一般）或 `Danger`（警告）。
     fn show_activity(&mut self, text: &str, color: Color, duration_ms: u32);
+    /// 可以點的即時活動：樣子和 [`Context::show_activity`] 一樣，但顯示期間滑鼠移上去不會展開面板，
+    /// 點一下膠囊就收起來，並送 [`Event::ActivityClicked`] 給這個模組。
+    /// 只用在「點一下就能完成」的事；沒點的話時間到自己收掉。面板展開時只顯示文字，不能點。
+    fn show_action(&mut self, text: &str, color: Color, duration_ms: u32) {
+        self.show_activity(text, color, duration_ms);
+    }
     /// 收合膠囊右側的小標記（例如輸入法的「中」「英」），面板收起時也看得到。
     /// 最多 [`BADGE_MAX`] 位元組（UTF-8，超過會在字元邊界截斷），空字串＝不顯示。
     /// 第一個字是 Segoe Fluent Icons 的圖示字元（U+E000–U+F8FF）時，用圖示字型、警示色畫。
@@ -76,6 +94,29 @@ pub trait Context {
     /// `placement`：在膠囊往下展開（`Capsule`，上面三點），或螢幕右下角另開的卡片（`BottomRight`）。
     /// 右下角卡片面板展開中也顯示、不被新的即時活動取代、點一下就收回；全螢幕期間同樣丟棄。
     fn show_rich_activity(&mut self, duration_ms: u32, placement: Placement);
+    /// 剛放下的檔案路徑（取走後就清空），在 [`Event::FilesDropped`] 裡呼叫。
+    fn take_dropped_files(&mut self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+    /// 模組區塊底下的空 visual（在模組自己的 surface 下面、核心卡片上面），給要顯示 Direct2D 畫不出來的內容
+    /// （例如擷取的影片畫面）的模組掛自己的 DirectComposition 內容。只在面板上看得到時回傳 `Some`；
+    /// 見 [`Backdrop`]。預設沒有。
+    fn backdrop(&self) -> Option<Backdrop> {
+        None
+    }
+}
+
+/// 模組區塊的底層 visual。核心已設好位置（整張等高卡片，可能比模組高）與圓角裁切；模組只能改它的內容（`SetContent`）、
+/// 變換與效果，**不准加子 visual 以外的東西到核心的樹上**。改完要自己呼叫 `device.Commit()`。
+/// - 面板收起、模組換頁時核心不會清它；模組在 `Hidden` 時自己 `SetContent(None)` 並 Commit，閒置不留資源。
+/// - 核心重建繪圖裝置時會換一個新的 visual，舊的就不在畫面上了；模組每次 `Shown` 都重新取一次。
+#[derive(Clone)]
+pub struct Backdrop {
+    pub device: IDCompositionDesktopDevice,
+    pub visual: IDCompositionVisual2,
+    /// 區塊大小（像素）。
+    pub width: u32,
+    pub height: u32,
 }
 
 /// 大型即時活動的大小（DIP）。核心保證視窗放得下；模組在 [`Module::draw_activity`] 裡以這個大小排版。
@@ -180,9 +221,34 @@ pub trait Module {
         None
     }
 
+    /// 要收到 [`Event::ClipboardChanged`] 時回傳 true。只要有一個模組要，核心才註冊剪貼簿監聽；
+    /// 沒有就完全不註冊。只在模組清單改變時問一次。
+    fn watches_clipboard(&self) -> bool {
+        false
+    }
+
+    /// 要接收拖進來的檔案時回傳 true。只要有一個模組要，核心才初始化 OLE 並註冊拖放；沒有就完全不碰。
+    /// 有多個時交給第一個。拖著檔案停在膠囊上會自動展開到有這個模組的模式，拖曳期間面板不收合。
+    fn accepts_files(&self) -> bool {
+        false
+    }
+
+    /// 使用者從模組內 `(x, y)`（按下的位置，DIP）開始拖曳時，要拖出去的檔案。空的代表這裡不能拖。
+    /// 核心用 OLE 拖曳交給目的程式，只提供「複製」與「建立連結」，不提供「搬移」，原檔不會被移走。
+    /// 只對 [`Module::accepts_files`] 的模組、在膠囊面板上有效（副螢幕儀表板上不能拖）。
+    fn drag_files(&self, _x: f32, _y: f32) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
     /// 面板上同一列的卡片等高（取最高的模組），比較矮的模組預設在卡片裡垂直置中。
     /// 有標題列、內容往下排的模組（清單、用量）回傳 true，改成貼齊卡片上緣。
     fn anchor_top(&self) -> bool {
+        false
+    }
+
+    /// 回傳 true 時，模組的區塊撐滿整張等高卡片，而不是只有 [`Module::size`] 的高度（給有滿版背景的模組）。
+    /// 實際大小用 `Canvas::size` 取得，可能比 `size()` 高；儀表板上沒有等高卡片，照 `size()` 的大小。
+    fn fill_card(&self) -> bool {
         false
     }
 

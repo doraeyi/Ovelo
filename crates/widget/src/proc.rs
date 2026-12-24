@@ -130,6 +130,22 @@ fn deliver(shared: &Shared, waker: Waker, f: impl FnOnce(&mut Inbox)) {
     }
 }
 
+/// 丟掉到換行為止的內容。邊讀邊丟、不留在記憶體：外掛可能永遠不換行。讀到結尾時回傳 false。
+fn skip_line(reader: &mut impl BufRead) -> bool {
+    loop {
+        let Ok(buf) = reader.fill_buf() else { return false };
+        if buf.is_empty() {
+            return false;
+        }
+        let end = buf.iter().position(|&b| b == b'\n');
+        let n = end.map_or(buf.len(), |i| i + 1);
+        reader.consume(n);
+        if end.is_some() {
+            return true;
+        }
+    }
+}
+
 fn read_loop(mut child: Child, stdout: impl Read, shared: &Shared, waker: Waker) {
     let mut reader = BufReader::with_capacity(4096, stdout);
     let mut line = Vec::with_capacity(256);
@@ -140,9 +156,8 @@ fn read_loop(mut child: Child, stdout: impl Read, shared: &Shared, waker: Waker)
             Ok(0) | Err(_) => break,
             Ok(_) if line.len() > MAX_LINE => {
                 // 太長：丟掉直到換行
-                if !line.ends_with(b"\n") {
-                    let mut sink = Vec::new();
-                    let _ = reader.read_until(b'\n', &mut sink);
+                if !line.ends_with(b"\n") && !skip_line(&mut reader) {
+                    break;
                 }
             }
             Ok(_) => {
@@ -162,4 +177,20 @@ fn read_loop(mut child: Child, stdout: impl Read, shared: &Shared, waker: Waker)
         Err(_) => "外掛已結束".to_owned(),
     };
     deliver(shared, waker, |inbox| inbox.exited = Some(why));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skip_line_stops_after_newline_or_at_end() {
+        // 緩衝區很小，換行落在後面幾次讀取才出現
+        let mut r = BufReader::with_capacity(4, &b"xxxxxxxxxxxxx\nnext"[..]);
+        assert!(skip_line(&mut r));
+        let mut rest = String::new();
+        r.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "next");
+        assert!(!skip_line(&mut BufReader::with_capacity(4, &b"xxxxxxxxxxxxx"[..])));
+    }
 }

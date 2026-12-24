@@ -26,7 +26,8 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
 };
 use windows::Win32::Graphics::DirectComposition::{
-    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, DCOMPOSITION_BORDER_MODE_HARD, DCompositionCreateDevice2,
+    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, DCOMPOSITION_BORDER_MODE_HARD, DCOMPOSITION_BORDER_MODE_SOFT,
+    DCompositionCreateDevice2,
     IDCompositionAnimation, IDCompositionDesktopDevice, IDCompositionEffectGroup, IDCompositionRectangleClip,
     IDCompositionScaleTransform, IDCompositionSurface, IDCompositionSurfaceFactory, IDCompositionTarget,
     IDCompositionVisual2,
@@ -175,6 +176,9 @@ pub struct Gfx {
     activity_blink: IDCompositionAnimation,
     /// 收合膠囊右側的標記（輸入法「中／英」等）。獨立的小 surface，改變時只重畫這一塊。
     badge: SlotVisual,
+    /// 標記的水平位置（像素）：平常、即時活動顯示時。
+    badge_x: (f32, f32),
+    activity_right: f32,
     /// 大型即時活動（卡片）。只在顯示期間存在，收回後整個釋放，閒置時不佔 surface 記憶體。
     rich: Option<SlotVisual>,
     rich_layers: Vec<LayerVisual>,
@@ -232,6 +236,8 @@ pub struct Backdrop<'a> {
     pub label: &'a str,
     /// `label` 是模組提供的一行字（歌名）：避開左邊的點點與右邊的標記，用小字、靠左。
     pub caption: bool,
+    /// 目前的標記文字：標記較寬時，膠囊中間的文字要讓位（標記本身由 [`Gfx::draw_badge`] 畫）。
+    pub badge: &'a str,
     pub page: usize,
 }
 
@@ -239,6 +245,10 @@ pub struct SlotVisual {
     visual: IDCompositionVisual2,
     surface: Option<IDCompositionSurface>,
     size: Size,
+    /// 模組區塊的底層 visual（[`ovelo_api::Backdrop`]），只有模組的區塊有；沒有內容時不佔記憶體。
+    backdrop: Option<(IDCompositionVisual2, IDCompositionRectangleClip)>,
+    /// 底層 visual（整張卡片）的像素大小。
+    px: (u32, u32),
 }
 
 fn create_d3d_device(driver: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
@@ -270,13 +280,14 @@ impl Gfx {
             let root = dcomp.CreateVisual()?;
             let clip_outer = dcomp.CreateRectangleClip()?;
             root.SetClip(&clip_outer)?;
+            // 預設的圓角裁切沒有反鋸齒；子 visual 沿用這個設定
+            root.SetBorderMode(DCOMPOSITION_BORDER_MODE_SOFT)?;
 
             // 邊框：1×1 的單色 surface 用縮放鋪滿，不用配置整張圖的記憶體
             let border = dcomp.CreateVisual()?;
             let border_scale = dcomp.CreateScaleTransform()?;
             border.SetTransform(&border_scale)?;
             border.SetBitmapInterpolationMode(DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR)?;
-            border.SetBorderMode(DCOMPOSITION_BORDER_MODE_HARD)?;
             root.AddVisual(&border, false, None)?;
 
             let content = dcomp.CreateVisual()?;
@@ -285,13 +296,13 @@ impl Gfx {
             root.AddVisual(&content, true, &border)?;
             target.SetRoot(&root)?;
 
-            let activity = SlotVisual { visual: dcomp.CreateVisual()?, surface: None, size: Size::default() };
+            let activity = SlotVisual { visual: dcomp.CreateVisual()?, surface: None, size: Size::default(), backdrop: None, px: (0, 0) };
             let activity_fx = dcomp.CreateEffectGroup()?;
             activity_fx.SetOpacity2(1.0)?;
             activity.visual.SetEffect(&activity_fx)?;
             let activity_blink = dcomp.CreateAnimation()?;
             // 標記在建立時就掛上，之後才掛的活動 visual 會疊在它上面（活動拉長時蓋住標記）
-            let badge = SlotVisual { visual: dcomp.CreateVisual()?, surface: None, size: Size::default() };
+            let badge = SlotVisual { visual: dcomp.CreateVisual()?, surface: None, size: Size::default(), backdrop: None, px: (0, 0) };
             content.AddVisual(&badge.visual, true, None)?;
             let anims = [
                 dcomp.CreateAnimation()?,
@@ -323,6 +334,8 @@ impl Gfx {
                 activity_fx,
                 activity_blink,
                 badge,
+                badge_x: (0.0, 0.0),
+                activity_right: 16.0,
                 scratch: Vec::with_capacity(128),
                 rich: None,
                 rich_layers: Vec::new(),
@@ -463,16 +476,33 @@ impl Gfx {
     /// 為模組建立一個子 visual（疊在背景上面）。
     pub fn add_slot(&self) -> Result<SlotVisual> {
         unsafe {
+            // 底層 visual 放最下面，模組 visual 緊貼在它上面
+            let backdrop = self.dcomp.CreateVisual()?;
+            self.content.AddVisual(&backdrop, true, None)?;
+            let clip = self.dcomp.CreateRectangleClip()?;
+            backdrop.SetClip(&clip)?;
             let visual = self.dcomp.CreateVisual()?;
-            self.content.AddVisual(&visual, true, None)?;
-            Ok(SlotVisual { visual, surface: None, size: Size::default() })
+            self.content.AddVisual(&visual, true, &backdrop)?;
+            Ok(SlotVisual { visual, surface: None, size: Size::default(), backdrop: Some((backdrop, clip)), px: (0, 0) })
         }
     }
 
     pub fn remove_slot(&self, slot: &SlotVisual) {
         unsafe {
             let _ = self.content.RemoveVisual(&slot.visual);
+            if let Some((b, _)) = &slot.backdrop {
+                let _ = self.content.RemoveVisual(b);
+            }
         }
+    }
+
+    /// 給模組的底層 visual（區塊還沒排版時沒有）。
+    pub fn backdrop(&self, slot: &SlotVisual) -> Option<ovelo_api::Backdrop> {
+        let (visual, _) = slot.backdrop.as_ref()?;
+        if slot.px.0 == 0 {
+            return None;
+        }
+        Some(ovelo_api::Backdrop { device: self.dcomp.clone(), visual: visual.clone(), width: slot.px.0, height: slot.px.1 })
     }
 
     /// 模組不在目前的頁面：拿掉內容並釋放 surface（不佔記憶體），切回來時 `place_slot` 再建。
@@ -498,6 +528,33 @@ impl Gfx {
         Ok(())
     }
 
+    /// 把模組的底層 visual 放到它的卡片上（`card` 是整張等高卡片，可能比模組高）。
+    pub fn place_backdrop(&self, slot: &mut SlotVisual, l: &Layout, card: Rect) -> Result<()> {
+        let (x, y, w, h) = l.to_px(card);
+        unsafe {
+            if let Some((b, clip)) = &slot.backdrop {
+                b.SetOffsetX2(x)?;
+                b.SetOffsetY2(y)?;
+                // 與模組卡片同樣的圓角（14 DIP）
+                let r = 14.0 * l.scale;
+                clip.SetLeft2(0.0)?;
+                clip.SetTop2(0.0)?;
+                clip.SetRight2(w as f32)?;
+                clip.SetBottom2(h as f32)?;
+                clip.SetTopLeftRadiusX2(r)?;
+                clip.SetTopLeftRadiusY2(r)?;
+                clip.SetTopRightRadiusX2(r)?;
+                clip.SetTopRightRadiusY2(r)?;
+                clip.SetBottomLeftRadiusX2(r)?;
+                clip.SetBottomLeftRadiusY2(r)?;
+                clip.SetBottomRightRadiusX2(r)?;
+                clip.SetBottomRightRadiusY2(r)?;
+            }
+        }
+        slot.px = (w, h);
+        Ok(())
+    }
+
     /// 呼叫模組的 draw。surface 先清成透明：模組底下是背景上的等高卡片（`Layout::cards`），
     /// 模組卡片的圓角與邊緣要透出同色的卡片，不能填面板底色，否則會看到一條接縫。
     pub fn draw_slot(&mut self, slot: &SlotVisual, l: &Layout, module: &mut dyn Module) -> Result<()> {
@@ -515,7 +572,7 @@ impl Gfx {
 
     /// 依版面建立活動的 surface（內容另外畫）。
     pub fn place_activity(&mut self, l: &Layout) -> Result<()> {
-        let mut slot = SlotVisual { visual: self.activity.visual.clone(), surface: None, size: Size::default() };
+        let mut slot = SlotVisual { visual: self.activity.visual.clone(), surface: None, size: Size::default(), backdrop: None, px: (0, 0) };
         self.place_slot(&mut slot, l, l.activity_dip())?;
         self.activity = slot;
         Ok(())
@@ -528,6 +585,7 @@ impl Gfx {
             return Ok(());
         };
         let size = self.activity.size;
+        let right = self.activity_right;
         self.with_canvas(&surface, l, size, |c| {
             c.fill(Rect::new(0.0, 0.0, size.w, size.h), Color::Background, 0.0);
             if prominent {
@@ -538,7 +596,7 @@ impl Gfx {
             }
             let d = 7.0;
             c.fill(Rect::new(16.0, (size.h - d) / 2.0, d, d), dot, d / 2.0);
-            c.text(text, Rect::new(32.0, 0.0, size.w - 48.0, size.h), TextStyle::Label, Color::Text, Align::Leading);
+            c.text(text, Rect::new(32.0, 0.0, size.w - 32.0 - right, size.h), TextStyle::Label, Color::Text, Align::Leading);
         })
     }
 
@@ -571,7 +629,7 @@ impl Gfx {
             }
         }
         self.activity_attached = show;
-        Ok(())
+        self.move_badge()
     }
 
     // ── 大型即時活動（卡片）────────────────────────────────
@@ -581,7 +639,7 @@ impl Gfx {
         let first = self.rich.is_none();
         if first {
             let mut slot =
-                unsafe { SlotVisual { visual: self.dcomp.CreateVisual()?, surface: None, size: Size::default() } };
+                unsafe { SlotVisual { visual: self.dcomp.CreateVisual()?, surface: None, size: Size::default(), backdrop: None, px: (0, 0) } };
             self.place_slot(&mut slot, l, l.rich_dip())?;
             // 沒有參考 visual 時，insertAbove = false 才是放在所有兄弟之上（true 反而是最底層），
             // 卡片要蓋住面板模組與收合膠囊上的標記
@@ -616,10 +674,23 @@ impl Gfx {
 
     /// 依版面建立標記的 surface（內容另外畫）。
     pub fn place_badge(&mut self, l: &Layout) -> Result<()> {
-        let mut slot = SlotVisual { visual: self.badge.visual.clone(), surface: None, size: Size::default() };
+        let mut slot = SlotVisual { visual: self.badge.visual.clone(), surface: None, size: Size::default(), backdrop: None, px: (0, 0) };
         self.place_slot(&mut slot, l, l.badge_dip())?;
         self.badge = slot;
+        self.badge_x = (l.to_px(l.badge_dip()).0, l.to_px(l.badge_in_activity_dip()).0);
+        self.move_badge()
+    }
+
+    /// 即時活動顯示時標記在它的最右邊，其他時候在收合膠囊的右側。不提交。
+    fn move_badge(&self) -> Result<()> {
+        let x = if self.activity_attached { self.badge_x.1 } else { self.badge_x.0 };
+        unsafe { self.badge.visual.SetOffsetX2(x)? };
         Ok(())
+    }
+
+    /// 即時活動的文字右邊留給標記的寬度（DIP）。改變時活動要重畫。
+    pub fn activity_right(&self) -> f32 {
+        self.activity_right
     }
 
     /// 畫標記（不提交）。底色透明：空字串時整塊透明，等於不顯示。
@@ -628,12 +699,14 @@ impl Gfx {
         let Some(surface) = self.badge.surface.clone() else {
             return Ok(());
         };
+        self.activity_right = l.activity_right(text);
         let size = self.badge.size;
         self.with_canvas(&surface, l, size, |c| {
             unsafe { c.d2d().Clear(Some(&windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F::default())) };
             if !text.is_empty() {
                 let h = 22.0;
-                let chip = Rect::new(0.0, (size.h - h) / 2.0, size.w, h);
+                let w = l.badge_w(text);
+                let chip = Rect::new(size.w - w, (size.h - h) / 2.0, w, h);
                 c.fill(chip, Color::Surface, 8.0);
                 // Segoe Fluent Icons 的字元（私用區 U+E000–U+F8FF）：用圖示字型、紅色（隱私指示燈：麥克風／鏡頭使用中）
                 if text.chars().next().is_some_and(|ch| ('\u{E000}'..='\u{F8FF}').contains(&ch)) {
@@ -653,7 +726,7 @@ impl Gfx {
     /// 背景只在排版、固定、切換頁面時重畫（使用者操作才發生，不在每幀的路徑上），
     /// 點點顏色由設定檔決定、數量不定，所以在這裡建一支 brush 重複 SetColor，和 draw_border_color 同樣做法。
     pub fn draw_background(&mut self, l: &Layout, b: &Backdrop) -> Result<()> {
-        let Backdrop { empty, error, pinned, dots, page, label, caption } = *b;
+        let Backdrop { empty, error, pinned, dots, page, label, caption, badge } = *b;
         let surface = unsafe {
             let surface = self.r.surface(l.surf_w, l.surf_h)?;
             self.content.SetContent(&surface)?;
@@ -687,12 +760,10 @@ impl Gfx {
                     }
                 }
             }
-            if caption {
+            if !label.is_empty() {
                 let left = if dots.is_empty() { 14.0 } else { l.dot_dip(dots.len() - 1).x - cap.x + crate::layout::DOT + 8.0 };
-                let r = Rect::new(cap.x + left, cap.y, (cap.w - left - 44.0).max(0.0), cap.h);
-                c.text(label, r, TextStyle::Small, Color::Text, Align::Center);
-            } else if !label.is_empty() {
-                c.text(label, cap, TextStyle::Label, Color::Text, Align::Center);
+                let style = if caption { TextStyle::Small } else { TextStyle::Label };
+                c.text(label, l.caption_dip(left, badge, label, !caption), style, Color::Text, Align::Center);
             }
             // 模組卡片：同一列等高，模組畫在上面（顏色相同，看起來就是一張卡片）
             for &card in &l.cards {
@@ -741,6 +812,7 @@ impl Gfx {
             let r = radius * scale;
             set_clip_static(&clip, Shape { left: 0.0, right: w_px as f32, bottom: h_px as f32, radius: r }, 0.0)?;
             root.SetClip(&clip)?;
+            root.SetBorderMode(DCOMPOSITION_BORDER_MODE_SOFT)?;
             let card = self.dcomp.CreateVisual()?;
             let surface = self.r.surface(w_px as u32, h_px as u32)?;
             card.SetContent(&surface)?;

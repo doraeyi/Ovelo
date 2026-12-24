@@ -26,16 +26,31 @@ use logic::{H, PAD, W};
 /// 一天的 FILETIME 單位（100 ns）。
 const DAY_100NS: i64 = 86_400 * 10_000_000;
 
-/// 排好的鬧鐘：丟掉就設定取消事件，背景執行緒醒來、關掉自己的 handle 後結束。
+/// 最後一個使用者丟掉時才關閉的 handle。取消事件由兩邊共用：鬧鐘響過之後背景執行緒已經結束，
+/// 主執行緒才丟掉 [`Armed`]，如果執行緒自己先關掉 handle，就會去設定一個已經關閉（號碼可能已被別人拿去用）的 handle。
+struct Owned(HANDLE);
+
+// 核心物件的 handle 可以在任何執行緒使用
+unsafe impl Send for Owned {}
+unsafe impl Sync for Owned {}
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// 排好的鬧鐘：丟掉就設定取消事件，背景執行緒立刻結束。
 struct Armed {
-    cancel: usize,
+    cancel: Arc<Owned>,
 }
 
 impl Drop for Armed {
     fn drop(&mut self) {
-        // handle 由背景執行緒關；這裡設定後就不再碰它
         unsafe {
-            let _ = SetEvent(HANDLE(self.cancel as _));
+            let _ = SetEvent(self.cancel.0);
         }
     }
 }
@@ -119,7 +134,8 @@ impl Alarm {
     fn ring(&mut self, cx: &mut dyn Context) {
         let Some(minute) = self.pending else { return };
         self.activity.clear();
-        self.activity.push_str("⏰ 鬧鐘 ");
+        // U+FE0E：這是介面圖示，和其他圖示一樣用單色，不用彩色表情符號
+        self.activity.push_str("⏰\u{FE0E} 鬧鐘 ");
         logic::write_hhmm(minute, &mut self.activity);
         // 停留到使用者展開面板看過為止，不會錯過
         cx.show_activity(&self.activity, Color::Accent, 0);
@@ -165,32 +181,22 @@ fn ft_to_i64(ft: FILETIME) -> i64 {
 /// 建立 waitable timer 設到 `due`（UTC FILETIME，正數＝絕對時間），開一條小執行緒等它或取消事件。
 fn arm(due: i64, waker: Waker, fired: Arc<AtomicBool>) -> Option<Armed> {
     unsafe {
-        let timer = CreateWaitableTimerW(None, true, PCWSTR::null()).ok()?;
-        let Ok(cancel) = CreateEventW(None, true, false, PCWSTR::null()) else {
-            let _ = CloseHandle(timer);
-            return None;
-        };
-        if SetWaitableTimer(timer, &due, 0, None, None, false).is_err() {
-            let _ = CloseHandle(timer);
-            let _ = CloseHandle(cancel);
-            return None;
-        }
-        let (t, c) = (timer.0 as usize, cancel.0 as usize);
-        let spawned = std::thread::Builder::new().stack_size(32 * 1024).spawn(move || {
-            let handles = [HANDLE(t as _), HANDLE(c as _)];
-            if WaitForMultipleObjects(&handles, false, INFINITE) == WAIT_OBJECT_0 {
-                fired.store(true, Ordering::Relaxed);
-                waker.wake();
-            }
-            let _ = CloseHandle(handles[0]);
-            let _ = CloseHandle(handles[1]);
-        });
-        if spawned.is_err() {
-            let _ = CloseHandle(timer);
-            let _ = CloseHandle(cancel);
-            return None;
-        }
-        Some(Armed { cancel: c })
+        let timer = Owned(CreateWaitableTimerW(None, true, PCWSTR::null()).ok()?);
+        let cancel = Arc::new(Owned(CreateEventW(None, true, false, PCWSTR::null()).ok()?));
+        SetWaitableTimer(timer.0, &due, 0, None, None, false).ok()?;
+        let theirs = cancel.clone();
+        std::thread::Builder::new()
+            .stack_size(32 * 1024)
+            .spawn(move || {
+                // 整個搬進來，執行緒結束時才關閉
+                let (timer, cancel) = (timer, theirs);
+                if WaitForMultipleObjects(&[timer.0, cancel.0], false, INFINITE) == WAIT_OBJECT_0 {
+                    fired.store(true, Ordering::Relaxed);
+                    waker.wake();
+                }
+            })
+            .ok()?;
+        Some(Armed { cancel })
     }
 }
 
@@ -282,5 +288,22 @@ mod tests {
         let now_utc = ft_to_i64(unsafe { windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime() });
         let tomorrow = due_utc(&now, 0, true).unwrap();
         assert!(tomorrow > now_utc && tomorrow - now_utc <= DAY_100NS + 3600 * 10_000_000);
+    }
+
+    /// 鬧鐘響過、背景執行緒結束之後，主執行緒才丟掉 Armed：那時取消事件必須還是有效的 handle。
+    #[test]
+    fn cancel_handle_outlives_the_thread() {
+        let waker = Waker::new(windows::Win32::Foundation::HWND::default(), 0, 0);
+        let fired = Arc::new(AtomicBool::new(false));
+        let past = ft_to_i64(unsafe { windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime() }) - 1;
+        let armed = arm(past, waker, fired.clone()).unwrap();
+        // 執行緒結束時會放掉它那一份
+        let start = std::time::Instant::now();
+        while Arc::strong_count(&armed.cancel) > 1 {
+            assert!(start.elapsed().as_secs() < 10, "執行緒沒有結束");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(fired.load(Ordering::Relaxed));
+        assert!(unsafe { SetEvent(armed.cancel.0) }.is_ok());
     }
 }

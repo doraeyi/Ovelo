@@ -56,6 +56,13 @@ struct AlertState {
     cycle: Option<i64>,
 }
 
+impl Window {
+    /// 重置時間已經過了：這個百分比是上一個週期的，不能再當成現在的用量。
+    fn expired(&self, now: i64) -> bool {
+        self.resets_at.is_some_and(|t| t <= now)
+    }
+}
+
 impl AlertState {
     /// 越過新的等級時回傳 true。重置時間改變代表新週期，重新計算。
     fn cross(&mut self, w: Window, levels: &[f64]) -> bool {
@@ -151,6 +158,10 @@ impl ClaudeUsage {
     /// 套用一筆新的用量（來自 status line 或探測），必要時提醒。
     fn apply(&mut self, five: Option<Window>, week: Option<Window>, at: i64, cx: &mut dyn Context) {
         // 只更新有送來的窗口：Claude Code 會在窗口重置後暫時不送那個窗口
+        // 別的 Claude Code 視窗可能還拿著上一個週期的數字，不要蓋掉新的
+        let now = now_unix();
+        let five = five.filter(|w| !w.expired(now));
+        let week = week.filter(|w| !w.expired(now));
         if five.is_some() {
             self.five = five;
         }
@@ -162,7 +173,7 @@ impl ClaudeUsage {
         if let Some(msg) = self.check_alerts() {
             cx.show_activity(&msg, Color::Danger, 6000);
         }
-        self.refresh(now_unix());
+        self.refresh(now);
         cx.request_redraw();
     }
 
@@ -243,6 +254,9 @@ impl ClaudeUsage {
 
     /// 依目前時間重寫顯示字串。
     fn refresh(&mut self, now: i64) {
+        // 重置後還沒有新數字：顯示「—」，不要停在上一個週期的百分比
+        self.five = self.five.filter(|w| !w.expired(now));
+        self.week = self.week.filter(|w| !w.expired(now));
         self.five_text.clear();
         self.week_text.clear();
         self.header.clear();
@@ -480,6 +494,8 @@ mod tests {
         m.sent_at = 10_000;
         m.refresh(20_000);
         assert_eq!(m.header, "更新於 2 小時 46 分前");
+        assert_eq!((m.five, m.five_text.as_str()), (None, ""), "上一個週期的數字不再顯示");
+        assert_eq!(m.week_text, "41%", "不知道重置時間的照舊");
         m.status = Status::NeedsLogin;
         m.refresh(20_000);
         assert!(m.header.contains("claude /login"));

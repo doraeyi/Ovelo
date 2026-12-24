@@ -3,16 +3,16 @@
 //!
 //! 效能重點：
 //! - 收合時不逐秒更新：膠囊右側標記只顯示「⏱15:30」（結束的時刻），開始、暫停、結束時各改一次。
-//! - 時間到的提醒由一條背景執行緒等到那一刻（`recv_timeout` 一次等完，不是輪詢）；停止或暫停時丟掉
-//!   傳送端，執行緒立刻結束。沒在計時時沒有任何執行緒。
+//! - 時間到的提醒由一條背景執行緒等到那一刻（一次等完，不是輪詢；睡眠的時間也算，見 `wait`）；停止或暫停時
+//!   執行緒立刻結束。沒在計時時沒有任何執行緒。
 //! - 面板展開時才每秒重畫一次剩餘時間（核心在收合時自動停掉計時器）。
 
 pub mod logic;
+mod wait;
 
 use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use ovelo_api::{Align, Canvas, Color, Context, Event, Module, Rect, Size, Table, TextStyle};
@@ -33,7 +33,7 @@ enum State {
 pub struct Timer {
     state: State,
     /// 丟掉就取消背景的鬧鐘。
-    alarm: Option<Sender<()>>,
+    alarm: Option<wait::Alarm>,
     /// 背景執行緒在時間到時設為 true。
     fired: Arc<AtomicBool>,
     remaining: String,
@@ -99,17 +99,15 @@ impl Timer {
 
     /// 開始（或繼續）等 `ms` 毫秒：背景執行緒等到時間到就叫醒模組。
     fn arm(&mut self, ms: u64, cx: &mut dyn Context) {
-        let (tx, rx) = channel::<()>();
+        // 先取消舊的，再清掉它可能剛設好的「時間到」
+        self.alarm = None;
+        self.fired.store(false, Ordering::Relaxed);
         let fired = self.fired.clone();
         let waker = cx.waker();
-        fired.store(false, Ordering::Relaxed);
-        let spawned = std::thread::Builder::new().stack_size(32 * 1024).spawn(move || {
-            if let Err(RecvTimeoutError::Timeout) = rx.recv_timeout(Duration::from_millis(ms)) {
-                fired.store(true, Ordering::Relaxed);
-                waker.wake();
-            }
+        self.alarm = wait::Alarm::start(ms, move || {
+            fired.store(true, Ordering::Relaxed);
+            waker.wake();
         });
-        self.alarm = spawned.ok().map(|_| tx);
         // 標記：結束的時刻
         let now = unsafe { GetLocalTime() };
         let end_min = (u32::from(now.wHour) * 60 + u32::from(now.wMinute)) as u64 * 60_000
@@ -208,7 +206,7 @@ impl Timer {
         if self.announce {
             // 停留到使用者展開面板看過為止，不會錯過
             self.activity.clear();
-            let _ = write!(self.activity, "⏱ 時間到・{} 分鐘", total.div_ceil(60_000));
+            let _ = write!(self.activity, "⏱\u{FE0E} 時間到・{} 分鐘", total.div_ceil(60_000));
             cx.show_activity(&self.activity, Color::Accent, 0);
         }
         if self.sound {
@@ -255,7 +253,8 @@ impl Module for Timer {
                 self.schedule_tick(cx);
             }
             Event::Wake => {
-                if self.fired.swap(false, Ordering::Relaxed) {
+                // 剛好在時間到的瞬間按了 ±1 分鐘時，舊的通知可能晚到：確認真的到了才提醒
+                if self.fired.swap(false, Ordering::Relaxed) && self.left_ms() == 0 {
                     self.finish(cx);
                 }
             }

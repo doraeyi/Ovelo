@@ -51,6 +51,7 @@
 | `notify` | 字串 | 用即時活動提醒一句話（每個外掛最快 3 秒一則，多的丟掉） |
 
 - 編碼 UTF-8；每行最多 4 KB，每個欄位最多 120 個字。不是 JSON 物件的行直接略過（可以拿來印除錯訊息，但最好別印）。
+- **Python 印中文前先設編碼**：`sys.stdout.reconfigure(encoding="utf-8")`。Python 輸出到 pipe 時預設用系統的編碼（繁體中文 Windows 是 Big5），不是 UTF-8 的行會被略過，畫面一直停在「等待外掛輸出…」。
 - **記得 flush**：Python 用 `print(..., flush=True)` 或 `python -u`；Node 的 `console.log` 本來就會送出。
 - 外掛一次印很多行時，Ovelo 只取合併後的最新狀態，而且只在面板展開時才重畫。
 
@@ -70,7 +71,7 @@
 
 標準輸入關閉代表 Ovelo 要你結束。就算外掛不理會，Ovelo 也會把它放在 Job object 裡，Ovelo 結束時系統會連同子行程一起關掉，不會留下孤兒行程。
 
-外掛自己結束時，區塊會顯示「外掛已結束（代碼 N）」，點一下重新啟動。Ovelo 不會自動一直重啟壞掉的外掛。
+外掛自己結束時，區塊會顯示「外掛已結束（代碼 N）」，點一下重新啟動；它在膠囊上的標記會收掉。Ovelo 不會自動一直重啟壞掉的外掛。
 
 ## 不常駐的外掛：ovelo-cli widget
 
@@ -83,6 +84,7 @@ ovelo-cli widget backup --value 0.42 --sub "備份中 42%"
 ```
 
 選項：`--title`、`--text`、`--sub`、`--value <0~1>`、`--badge`、`--notify`、`--danger`。
+`--danger` 只對這一次的內容有效：下次送新的 `--text` 時沒加 `--danger`，就回到一般顏色；只更新 `--value`、`--sub` 等欄位時顏色不變。
 設定檔只要有 `[module.widget-build]`（可以是空的）並放進某個模式就會顯示。
 
 直接串 named pipe 的程式送 `cmd = "send"`、`module = "widget-<名稱>"`，欄位同上（見 [local-api.md](local-api.md)）。

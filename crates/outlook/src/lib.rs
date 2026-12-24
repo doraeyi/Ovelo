@@ -34,6 +34,8 @@ struct Row {
     title: String,
     /// 提示文字：主旨與地點的全文。
     tip: String,
+    /// 正在進行中，左邊的直線用強調色。
+    current: bool,
 }
 
 pub struct Outlook {
@@ -95,7 +97,7 @@ impl Outlook {
             logic::write_range(m, &mut range);
             let title = if m.subject.is_empty() { "（沒有主旨）".to_owned() } else { m.subject.clone() };
             let tip = if m.location.is_empty() { title.clone() } else { format!("{title}\n地點：{}", m.location) };
-            self.lines.push(Row { range, title, tip });
+            self.lines.push(Row { range, title, tip, current: logic::is_current(m, now) });
         }
         cx.request_redraw();
         // 下一個整分（多 1 秒，確保分鐘數已經換了）
@@ -225,8 +227,7 @@ impl Module for Outlook {
         }
         for (i, l) in self.lines.iter().enumerate() {
             let y = HEADER_H + i as f32 * ROW_H;
-            let now = i == 0 && self.header.starts_with("進行中");
-            c.fill(Rect::new(PAD, y + 4.0, 3.0, ROW_H - 8.0), if now { Color::Accent } else { Color::TextDim }, 1.5);
+            c.fill(Rect::new(PAD, y + 4.0, 3.0, ROW_H - 8.0), if l.current { Color::Accent } else { Color::TextDim }, 1.5);
             c.text(&l.range, Rect::new(PAD + 10.0, y, TIME_W, ROW_H), TextStyle::Small, Color::TextDim, Align::Leading);
             c.text(&l.title, Rect::new(PAD + 10.0 + TIME_W, y, w - 2.0 * PAD - 10.0 - TIME_W, ROW_H), TextStyle::Body, Color::Text, Align::Leading);
         }

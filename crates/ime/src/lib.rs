@@ -192,6 +192,8 @@ pub struct Ime {
     /// 背景執行緒的 id（0 = 還沒啟動），結束時用來送 WM_QUIT。
     thread_id: Arc<AtomicU32>,
     started: bool,
+    /// 改設定時用來叫醒自己，讓標記馬上更新。
+    waker: Option<Waker>,
     mode: Mode,
 }
 
@@ -208,6 +210,7 @@ impl Ime {
             shared: Arc::new(AtomicU8::new(Mode::Unknown as u8)),
             thread_id: Arc::new(AtomicU32::new(0)),
             started: false,
+            waker: None,
             mode: Mode::Unknown,
         }
     }
@@ -217,6 +220,7 @@ impl Ime {
             return;
         }
         self.started = true;
+        self.waker = Some(cx.waker());
         let (shared, tid, waker) = (self.shared.clone(), self.thread_id.clone(), cx.waker());
         let _ = std::thread::Builder::new()
             .name("ovelo-ime".into())
@@ -251,7 +255,13 @@ impl Module for Ime {
 
     fn configure(&mut self, table: &Table) -> Result<(), String> {
         let badge = table.bool("badge")?.unwrap_or(true);
-        self.badge = badge;
+        if badge != self.badge {
+            self.badge = badge;
+            // 這裡不能改標記：醒來時再套用
+            if let Some(w) = self.waker {
+                w.wake();
+            }
+        }
         Ok(())
     }
 

@@ -52,6 +52,11 @@ pub fn write_header(meetings: &[Meeting], now: f64, out: &mut String) {
     }
 }
 
+/// 正在開的會。全天行程不算：它整天都在，標起來反而看不出現在該在哪裡。
+pub fn is_current(m: &Meeting, now: f64) -> bool {
+    !m.all_day && m.start <= now && now < m.end
+}
+
 fn duration(min: i64) -> String {
     if min < 60 {
         format!("{min} 分鐘")
@@ -65,6 +70,16 @@ fn duration(min: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn highlights_the_meeting_not_the_all_day_event() {
+        let m = |start: f64, end: f64, all_day| Meeting { subject: String::new(), location: String::new(), start, end, all_day };
+        let now = 100.5;
+        assert!(!is_current(&m(100.0, 101.0, true), now), "全天行程");
+        assert!(is_current(&m(100.4, 100.6, false), now));
+        assert!(!is_current(&m(100.6, 100.7, false), now), "還沒開始");
+        assert!(!is_current(&m(100.4, 100.5, false), now), "剛結束");
+    }
 
     /// 2026/11/30 的 OLE 日期整數部分（隨便挑一天，計算只用小數）。
     const DAY: f64 = 46356.0;

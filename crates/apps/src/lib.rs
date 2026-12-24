@@ -40,6 +40,8 @@ pub struct Apps {
     foreground: isize,
     page: usize,
     page_label: String,
+    /// 滾輪累積的格數（觸控板一次只送一小格）。
+    wheel_acc: f32,
     /// 列舉用的暫存，重複使用。
     scratch: Vec<isize>,
     pending: Vec<isize>,
@@ -67,6 +69,7 @@ impl Apps {
             foreground: 0,
             page: 0,
             page_label: String::with_capacity(8),
+            wheel_acc: 0.0,
             scratch: Vec::with_capacity(64),
             pending: Vec::with_capacity(64),
         }
@@ -157,6 +160,17 @@ impl Apps {
         }
     }
 
+    /// 滾輪翻頁：往下是下一頁。和箭頭不同，到頭就停，不會繞回去。
+    fn wheel(&mut self, notches: f32, cx: &mut dyn Context) {
+        let next = logic::wheel_page(&mut self.wheel_acc, notches, self.page, logic::page_count(self.entries.len()));
+        if next > self.page {
+            self.turn(next - self.page, cx);
+        } else if next < self.page {
+            self.page = next;
+            self.turn(0, cx);
+        }
+    }
+
     /// 往後翻 `by` 頁（循環）。
     fn turn(&mut self, by: usize, cx: &mut dyn Context) {
         let pages = logic::page_count(self.entries.len());
@@ -204,8 +218,8 @@ impl Module for Apps {
             }
             Event::Wake => self.update(cx),
             Event::Click { x, y } => self.click(x, y, cx),
-            Event::Wheel { .. } => {}
-            Event::Timer(_) => {}
+            Event::Wheel { notches, .. } => self.wheel(notches, cx),
+            _ => {}
         }
     }
 

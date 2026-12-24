@@ -11,7 +11,10 @@ use windows::Win32::System::LibraryLoader::LoadLibraryW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CW_USEDEFAULT, CreateWindowExW, DestroyWindow, SendMessageW, WINDOW_STYLE, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::core::{PWSTR, w};
+use windows::core::{HRESULT, PCWSTR, PWSTR, w};
+
+// uxtheme.h；windows crate 要開 Win32_UI_Controls 才有，這裡只用這一個函式
+windows::core::link!("uxtheme.dll" "system" fn SetWindowTheme(hwnd: HWND, app: PCWSTR, ids: PCWSTR) -> HRESULT);
 
 /// 停留多久才顯示。
 pub const DELAY_MS: u32 = 450;
@@ -49,11 +52,19 @@ pub struct Tooltip {
     text: String,
     wide: Vec<u16>,
     visible: bool,
+    /// 目前套用深色還是淺色；None = 還沒套用。
+    dark: Option<bool>,
+}
+
+/// 底色（0xRRGGBB）是不是深色：用相對亮度的加權平均判斷。
+fn is_dark(rgb: u32) -> bool {
+    let [_, r, g, b] = rgb.to_be_bytes().map(u32::from);
+    r * 299 + g * 587 + b * 114 < 128_000
 }
 
 impl Tooltip {
     pub fn new(owner: HWND) -> Self {
-        Tooltip { owner, hwnd: None, text: String::new(), wide: Vec::new(), visible: false }
+        Tooltip { owner, hwnd: None, text: String::new(), wide: Vec::new(), visible: false, dark: None }
     }
 
     /// 滑鼠停在 `text` 上（None = 沒停在按鈕上）。文字變了回傳 true：呼叫端要重設計時器
@@ -77,12 +88,21 @@ impl Tooltip {
         !self.text.is_empty()
     }
 
-    /// 在螢幕座標 `(x, y)`（通常是游標下方）顯示目前的文字。
-    pub fn show_at(&mut self, x: i32, y: i32) {
+    /// 在螢幕座標 `(x, y)`（通常是游標下方）顯示目前的文字。`background` 是面板底色，提示跟著用深色或淺色。
+    pub fn show_at(&mut self, x: i32, y: i32, background: u32) {
         if self.text.is_empty() {
             return;
         }
         let Some(hwnd) = self.ensure() else { return };
+        let dark = is_dark(background);
+        if self.dark != Some(dark) {
+            // Windows 內建的深色樣式；舊版 Windows 10 沒有時維持原本的白色
+            let theme = if dark { w!("DarkMode_Explorer") } else { w!("Explorer") };
+            unsafe {
+                let _ = SetWindowTheme(hwnd, theme, PCWSTR::null());
+            }
+            self.dark = Some(dark);
+        }
         self.wide.clear();
         self.wide.extend(self.text.encode_utf16());
         self.wide.push(0);
@@ -166,5 +186,19 @@ impl Drop for Tooltip {
                 let _ = DestroyWindow(hwnd);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_dark;
+
+    #[test]
+    fn dark_and_light_backgrounds() {
+        assert!(is_dark(0x0E0E12));
+        assert!(is_dark(0x0000FF));
+        assert!(!is_dark(0xFFFFFF));
+        assert!(!is_dark(0xF4F4F6));
+        assert!(!is_dark(0xFFFF00));
     }
 }

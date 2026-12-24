@@ -78,6 +78,8 @@ pub struct Notifications {
     rows: usize,
     announce: bool,
     line: bool,
+    /// 正在監看 LINE；丟掉就停止。
+    watch: Option<line::Watch>,
     /// 上次處理過的 LINE 偵測次數。
     line_seen: u32,
     /// 清單裡那則 LINE 通知累積了幾次。
@@ -113,6 +115,7 @@ impl Notifications {
             rows: DEFAULT_ROWS,
             announce: true,
             line: true,
+            watch: None,
             line_seen: 0,
             line_unread: 0,
             scroll: 0,
@@ -396,13 +399,18 @@ impl Module for Notifications {
         self.rows = rows;
         self.announce = announce;
         self.line = line;
+        if !line {
+            self.watch = None;
+        }
         Ok(())
     }
 
     fn event(&mut self, event: Event, cx: &mut dyn Context) {
         // 第一個事件（啟動時的 Hidden）就開始監看 LINE：收合時也要能提示
-        if self.line {
-            line::start(cx.waker());
+        if self.line && self.watch.is_none() {
+            // 之前（別的通知列模組、或關掉期間）偵測到的不算新訊息
+            self.line_seen = line::count();
+            self.watch = Some(line::start(cx.waker()));
         }
         match event {
             Event::Shown => {
