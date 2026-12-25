@@ -5,7 +5,7 @@
 //!
 //! 「模式」頁：
 //! - 左邊是模式卡片，卡片裡的小膠囊是放在那個模式的模組，可以拖曳排序、拖到別的模式、拖出卡片移除。
-//! - 右邊是支援的模組，拖進卡片就加入。
+//! - 右邊是支援的模組，點一下加入選取的模式（已經在裡面就移出），也可以拖進卡片。
 //! - 點卡片選取，下方可以改名稱、選顏色、刪除；「新增模式」最多 4 個。
 //! - 每次修改都把所有 `[page.*]` 區段重新寫一次（`p1`、`p2`…，顯示名稱放在 `name`），
 //!   其他設定與註解不動。
@@ -474,7 +474,7 @@ impl View {
     }
 
     fn draw_modes(&self, c: &mut Canvas, area: Rect) {
-        Self::header(c, area, "模式", "點卡片選取並編輯。把右邊的模組拖進模式（每個模式最多 4 個）；拖動小膠囊可以排序、換模式，拖出卡片就移除。");
+        Self::header(c, area, "模式", "點卡片選取，再點右邊的模組加入（最多 4 個），也可以拖進去；拖動小膠囊可以排序、換模式，拖出卡片就移除。");
         let l = self.modes_layout(area);
         let dragging = self.drag.as_ref().filter(|d| d.moved);
         let target = dragging.and_then(|d| l.cards.iter().position(|r| r.contains(d.at.0, d.at.1)));
@@ -1053,9 +1053,11 @@ impl View {
                 if let Some(k) = l.pool.iter().position(|r| r.contains(x, y)) {
                     let id = self.pool_ids()[k];
                     let used = if self.cfg.enabled.iter().any(|e| e == id) { "（使用中）" } else { "" };
+                    let inside = self.cfg.pages.get(self.selected).is_some_and(|p| p.modules.iter().any(|m| m == id));
+                    let how = if inside { "點一下從選取的模式移除" } else { "點一下加入選取的模式，或拖進左邊的模式" };
                     return Some(match modules::INFO.iter().find(|(i, _, _)| *i == id) {
-                        Some((_, name, desc)) => format!("{name}{used}：{desc}\n拖進左邊的模式"),
-                        None => format!("外掛區塊 {id}{used}（設定檔的 [module.{id}]，見 docs/plugins.md）\n拖進左邊的模式"),
+                        Some((_, name, desc)) => format!("{name}{used}：{desc}\n{how}"),
+                        None => format!("外掛區塊 {id}{used}（設定檔的 [module.{id}]，見 docs/plugins.md）\n{how}"),
                     });
                 }
                 for (page, row) in l.chips.iter().enumerate() {
@@ -1250,6 +1252,9 @@ impl View {
 
     fn click_modes(&mut self, x: f32, y: f32, area: Rect) -> bool {
         let l = self.modes_layout(area);
+        if let Some(k) = l.pool.iter().position(|r| r.contains(x, y)) {
+            return self.toggle_module(k) == focus::Did::Changed;
+        }
         if let Some(i) = l.cards.iter().position(|r| r.contains(x, y)) {
             let changed = i != self.selected;
             self.selected = i;
