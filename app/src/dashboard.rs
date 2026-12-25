@@ -9,13 +9,17 @@
 use ovelo_api::{Rect, Size};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetWindowLongPtrW, HWND_BOTTOM, IDC_ARROW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetMessageExtraInfo, GetWindowLongPtrW, HWND_BOTTOM, IDC_ARROW,
     LoadCursorW, MA_NOACTIVATE, PostMessageW, RegisterClassExW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEWHEEL, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    SetWindowPos, ShowWindow, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WNDCLASSEXW, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{Result, w};
+
+// winuser.h；windows crate 把它放在 Win32_UI_Controls
+const WM_MOUSELEAVE: u32 = 0x02A3;
 
 /// 模組之間、與螢幕邊緣的最小間距（放大前的 DIP）。
 const GAP: f32 = 16.0;
@@ -122,10 +126,13 @@ pub fn register() -> Result<()> {
 
 static CLICK_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static WHEEL_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static HOVER_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// 正在等 WM_MOUSELEAVE。
+static TRACKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 建立儀表板視窗並放在 `area`（像素）。點擊時對 `owner` 送 `click_msg`（lParam 是視窗內座標），
-/// 滾輪送 `wheel_msg`（wParam、lParam 原封不動）。
-pub fn create(area: RECT, owner: HWND, click_msg: u32, wheel_msg: u32) -> Result<HWND> {
+/// 滾輪送 `wheel_msg`（wParam、lParam 原封不動），滑鼠移動送 `hover_msg`（wParam 1，離開視窗時是 0）。
+pub fn create(area: RECT, owner: HWND, click_msg: u32, wheel_msg: u32, hover_msg: u32) -> Result<HWND> {
     unsafe {
         let instance = GetModuleHandleW(None)?;
         let hwnd = CreateWindowExW(
@@ -145,11 +152,18 @@ pub fn create(area: RECT, owner: HWND, click_msg: u32, wheel_msg: u32) -> Result
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, owner.0 as isize);
         CLICK_MSG.store(click_msg, std::sync::atomic::Ordering::Relaxed);
         WHEEL_MSG.store(wheel_msg, std::sync::atomic::Ordering::Relaxed);
+        HOVER_MSG.store(hover_msg, std::sync::atomic::Ordering::Relaxed);
+        TRACKING.store(false, std::sync::atomic::Ordering::Relaxed);
         // 放在其他視窗下面、桌面上面：像桌面小工具，不會蓋住使用者拖過去的視窗
         let _ = SetWindowPos(hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOACTIVATE | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE);
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         Ok(hwnd)
     }
+}
+
+/// 這則滑鼠訊息是觸控或觸控筆轉換來的（微軟文件「Distinguishing Pen Input from Mouse and Touch」）。
+fn from_touch(extra: isize) -> bool {
+    extra as u32 & 0xFFFF_FF00 == 0xFF51_5700
 }
 
 pub fn destroy(hwnd: HWND) {
@@ -175,6 +189,25 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             WM_MOUSEWHEEL => {
                 forward(&WHEEL_MSG, wp, lp);
+                LRESULT(0)
+            }
+            // 給按鈕提示用。手指點一下也會產生移動，那時不要跳提示
+            WM_MOUSEMOVE if !from_touch(GetMessageExtraInfo().0) => {
+                if !TRACKING.load(std::sync::atomic::Ordering::Relaxed) {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TRACKING.store(TrackMouseEvent(&mut tme).is_ok(), std::sync::atomic::Ordering::Relaxed);
+                }
+                forward(&HOVER_MSG, WPARAM(1), lp);
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                TRACKING.store(false, std::sync::atomic::Ordering::Relaxed);
+                forward(&HOVER_MSG, WPARAM(0), lp);
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
@@ -244,6 +277,13 @@ mod tests {
                 assert_fits(&plan(w, h, 96, &[MEDIA, CLOCK, MEMO, MEDIA][..n]), w as f32, h as f32);
             }
         }
+    }
+
+    #[test]
+    fn touch_is_told_apart_from_the_mouse() {
+        assert!(!from_touch(0));
+        assert!(from_touch(0xFF51_5780u32 as i32 as isize), "觸控");
+        assert!(from_touch(0xFF51_5702), "觸控筆");
     }
 
     #[test]

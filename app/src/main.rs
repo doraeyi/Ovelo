@@ -90,6 +90,8 @@ const WM_APP_TRAY: u32 = WM_APP + 8;
 const WM_APP_DASH_CLICK: u32 = WM_APP + 9;
 /// 儀表板視窗收到滾輪（wParam、lParam 同 WM_MOUSEWHEEL）。
 const WM_APP_DASH_WHEEL: u32 = WM_APP + 10;
+/// 滑鼠在儀表板視窗裡移動（wParam 1，lParam 是視窗內座標）或離開（wParam 0）。
+const WM_APP_DASH_HOVER: u32 = WM_APP + 11;
 /// 檔案拖進來（wParam 是 dragdrop::ENTER／LEAVE／DROP）。用 SendMessage 送，回傳非 0 代表接受。
 const WM_APP_DRAG: u32 = WM_APP + 20;
 /// 檔案總管重新啟動時系統廣播的訊息 id（執行時才知道），收到要重新註冊 AppBar。
@@ -843,7 +845,7 @@ impl App {
         };
         let (w, h) = (key.1.right - key.1.left, key.1.bottom - key.1.top);
         let plan = dashboard::plan(w, h, key.2, &key.0);
-        let hwnd = dashboard::create(key.1, self.hwnd, WM_APP_DASH_CLICK, WM_APP_DASH_WHEEL)?;
+        let hwnd = dashboard::create(key.1, self.hwnd, WM_APP_DASH_CLICK, WM_APP_DASH_WHEEL, WM_APP_DASH_HOVER)?;
         if let Err(e) = self.gfx.open_dash(hwnd, (w, h), key.3.background, plan.dpi, &plan.rects) {
             dashboard::destroy(hwnd);
             return Err(e);
@@ -869,6 +871,7 @@ impl App {
         let Some(d) = self.dash.take() else {
             return Vec::new();
         };
+        self.clear_tip();
         self.gfx.close_dash();
         let _ = self.gfx.commit();
         dashboard::destroy(d.hwnd);
@@ -891,6 +894,28 @@ impl App {
     }
 
     /// 儀表板上的點擊（`lp` 是儀表板視窗內的像素座標）或滾輪（`wheel` 有值，`lp` 是螢幕座標）。
+    /// 儀表板視窗內的座標（像素）落在哪個模組上：回傳 slots 的索引與模組內的座標（DIP）。
+    fn dash_hit(&self, x: i32, y: i32) -> Option<(usize, f32, f32)> {
+        let d = self.dash.as_ref()?;
+        let s = d.dpi as f32 / 96.0;
+        let (x, y) = (x as f32 / s, y as f32 / s);
+        let k = d.rects.iter().position(|r| r.contains(x, y))?;
+        let i = self.slots.iter().position(|s| s.token == d.tokens[k])?;
+        Some((i, x - d.rects[k].x, y - d.rects[k].y))
+    }
+
+    /// 滑鼠在儀表板上移動：停在按鈕上就顯示和面板一樣的提示。
+    fn on_dash_hover(&mut self, inside: bool, lp: LPARAM) {
+        let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
+        let hit = if inside { self.dash_hit(x, y) } else { None };
+        let text = hit.and_then(|(i, x, y)| self.slots[i].module.tooltip(x, y)).unwrap_or("");
+        // 大部分的滑鼠移動文字都沒變，不做事也不配置記憶體
+        if text != self.tip.current() {
+            let text = text.to_owned();
+            self.set_tip(&text);
+        }
+    }
+
     fn on_dash_input(&mut self, lp: LPARAM, wheel: Option<f32>) -> Result<()> {
         let Some(d) = &self.dash else {
             return Ok(());
@@ -901,18 +926,13 @@ impl App {
                 let _ = ScreenToClient(d.hwnd, &mut pt);
             }
         }
-        let s = d.dpi as f32 / 96.0;
-        let (x, y) = (pt.x as f32 / s, pt.y as f32 / s);
-        let Some(k) = d.rects.iter().position(|r| r.contains(x, y)) else {
-            return Ok(());
-        };
-        let (r, token) = (d.rects[k], d.tokens[k]);
-        let Some(i) = self.slots.iter().position(|s| s.token == token) else {
+        self.clear_tip();
+        let Some((i, x, y)) = self.dash_hit(pt.x, pt.y) else {
             return Ok(());
         };
         let event = match wheel {
-            Some(notches) => Event::Wheel { x: x - r.x, y: y - r.y, notches },
-            None => Event::Click { x: x - r.x, y: y - r.y },
+            Some(notches) => Event::Wheel { x, y, notches },
+            None => Event::Click { x, y },
         };
         self.dispatch(i, event);
         self.flush()
@@ -1519,8 +1539,13 @@ impl App {
         if self.tip_at(x, y).unwrap_or("") == self.tip.current() {
             return;
         }
-        let text = self.tip_at(x, y).map(str::to_owned);
-        if self.tip.hover(text.as_deref()) {
+        let text = self.tip_at(x, y).unwrap_or("").to_owned();
+        self.set_tip(&text);
+    }
+
+    /// 換成新的提示文字並重新計時；空字串代表沒停在按鈕上。
+    fn set_tip(&mut self, text: &str) {
+        if self.tip.hover(Some(text)) {
             if self.tip.pending() {
                 unsafe { SetTimer(Some(self.hwnd), TIMER_TOOLTIP, tooltip::DELAY_MS, None) };
             } else {
@@ -1666,6 +1691,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 SetTimer(Some(hwnd), TIMER_CONFIG, CONFIG_DEBOUNCE_MS, None);
             }
             WM_APP_RELAYOUT => check(hwnd, (*app).relayout().and_then(|()| (*app).sync_dash())),
+            WM_APP_DASH_HOVER => (*app).on_dash_hover(wp.0 != 0, lp),
             WM_APP_DASH_CLICK => check(hwnd, (*app).on_dash_input(lp, None)),
             WM_APP_DASH_WHEEL => {
                 let notches = f32::from(((wp.0 >> 16) & 0xFFFF) as i16) / WHEEL_DELTA as f32;
