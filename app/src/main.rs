@@ -783,9 +783,10 @@ impl App {
     fn draw_dirty(&mut self) -> Result<bool> {
         let mut drawn = false;
         if self.visible {
-            for &i in &self.shown {
+            for (n, &i) in self.shown.iter().enumerate() {
                 let slot = &mut self.slots[i];
                 if slot.dirty {
+                    slot.module.set_height(self.layout.slots[n].h);
                     self.gfx.draw_slot(&slot.visual, &self.layout, slot.module.as_mut())?;
                     slot.dirty = false;
                     drawn = true;
@@ -798,6 +799,7 @@ impl App {
                 if let Some(slot) = self.slots.iter_mut().find(|s| s.token == *token)
                     && slot.dash_dirty
                 {
+                    slot.module.set_height(d.rects[k].h);
                     self.gfx.draw_dash(k, slot.module.as_mut())?;
                     slot.dash_dirty = false;
                     drawn = true;
@@ -914,6 +916,7 @@ impl App {
             Some(notches) => Event::Wheel { x: x - r.x, y: y - r.y, notches },
             None => Event::Click { x: x - r.x, y: y - r.y },
         };
+        self.slots[i].module.set_height(r.h);
         self.dispatch(i, event);
         self.flush()
     }
@@ -1028,8 +1031,17 @@ impl App {
         Ok(())
     }
 
-    /// 點擊：模組上交給模組；其他地方（瀏海、面板空白處）切換「固定」。
     /// 收合時點一下：立刻展開並固定；固定時再點一下：收回瀏海。
+    /// 面板上 `(x, y)`（visual 座標，DIP）是第幾個模組、它的範圍。順便告訴模組它在面板上多高，
+    /// 之後的點擊、滾輪、提示、拖曳才會對到畫面上的那一列（儀表板上的高度可能不同）。
+    pub(crate) fn panel_slot_at(&mut self, x: f32, y: f32) -> Option<(usize, ovelo_api::Rect)> {
+        let n = self.layout.slots.iter().position(|r| r.contains(x, y))?;
+        let r = self.layout.slots[n];
+        self.slots[self.shown[n]].module.set_height(r.h);
+        Some((n, r))
+    }
+
+    /// 點擊：模組上交給模組；其他地方（瀏海、面板空白處）切換「固定」。
     fn on_click(&mut self, lp: LPARAM) -> Result<()> {
         self.clear_tip();
         let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
@@ -1059,8 +1071,7 @@ impl App {
             tray::open_settings();
             return Ok(());
         }
-        if let Some(n) = self.layout.slots.iter().position(|r| r.contains(x, y)) {
-            let r = self.layout.slots[n];
+        if let Some((n, r)) = self.panel_slot_at(x, y) {
             self.dispatch(self.shown[n], Event::Click { x: x - r.x, y: y - r.y });
             return self.flush();
         }
@@ -1085,8 +1096,7 @@ impl App {
         }
         let (x, y) = self.layout.client_to_dip(pt.x, pt.y);
         let delta = ((wp.0 >> 16) & 0xFFFF) as i16;
-        if let Some(n) = self.layout.slots.iter().position(|r| r.contains(x, y)) {
-            let r = self.layout.slots[n];
+        if let Some((n, r)) = self.panel_slot_at(x, y) {
             self.dispatch(self.shown[n], Event::Wheel { x: x - r.x, y: y - r.y, notches: f32::from(delta) / WHEEL_DELTA as f32 });
             return self.flush();
         }
@@ -1507,14 +1517,16 @@ impl App {
         if self.layout.gear_dip().contains(x, y) {
             return Some("設定");
         }
-        let n = self.layout.slots.iter().position(|r| r.contains(x, y))?;
-        let r = self.layout.slots[n];
+        let (n, r) = self.layout.slots.iter().enumerate().find(|(_, r)| r.contains(x, y))?;
         self.slots[self.shown[n]].module.tooltip(x - r.x, y - r.y)
     }
 
     fn update_tip(&mut self, lp: LPARAM) {
         let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
         let (x, y) = self.layout.client_to_dip(x, y);
+        if self.target == Target::Expanded {
+            self.panel_slot_at(x, y);
+        }
         // 文字沒變（大部分的滑鼠移動）就什麼都不做；變了才複製一份（tip_at 借用了 self）
         if self.tip_at(x, y).unwrap_or("") == self.tip.current() {
             return;

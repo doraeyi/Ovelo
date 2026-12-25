@@ -23,7 +23,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::mpsc::{Receiver, Sender};
 
-use ovelo_api::{Align, Canvas, Color, Context, Event, Image, Module, Rect, Size, Table, TextStyle};
+use ovelo_api::{Align, Canvas, Color, Context, Event, Image, ListView, Module, Rect, Size, Table, TextStyle};
 use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTimeAsFileTime};
 
 use logic::{CLEAR_ALL_W, CLOSE_W, HEADER_H, Hit, ICON, PAD, ROW_H, Stamp, W, format_when, hit, one_line, row_top};
@@ -75,7 +75,7 @@ enum Status {
 }
 
 pub struct Notifications {
-    rows: usize,
+    view: ListView,
     announce: bool,
     line: bool,
     /// 正在監看 LINE；丟掉就停止。
@@ -84,10 +84,6 @@ pub struct Notifications {
     line_seen: u32,
     /// 清單裡那則 LINE 通知累積了幾次。
     line_unread: u32,
-    /// 捲動：清單從第幾則開始畫。
-    scroll: usize,
-    /// 觸控板會送小數格，累積到一整格才捲一則。
-    wheel_acc: f32,
 
     tx: Option<Sender<Cmd>>,
     rx: Option<Receiver<Out>>,
@@ -112,14 +108,12 @@ impl Default for Notifications {
 impl Notifications {
     pub fn new() -> Self {
         Notifications {
-            rows: DEFAULT_ROWS,
+            view: ListView::new(DEFAULT_ROWS),
             announce: true,
             line: true,
             watch: None,
             line_seen: 0,
             line_unread: 0,
-            scroll: 0,
-            wheel_acc: 0.0,
             tx: None,
             rx: None,
             pending: false,
@@ -194,7 +188,7 @@ impl Notifications {
 
     /// 排序、重寫時間與標題列文字。只在資料改變時呼叫，`draw` 不再配置記憶體。
     fn relayout(&mut self) {
-        self.scroll = self.scroll.min(logic::max_scroll(self.items.len(), self.rows));
+        self.view.clamp(self.items.len());
         self.items.sort_by_key(|i| std::cmp::Reverse(i.sort));
         let now = unsafe { GetLocalTime() };
         let now = Stamp { year: now.wYear, month: now.wMonth, day: now.wDay, hour: now.wHour, minute: now.wMinute };
@@ -221,8 +215,8 @@ impl Notifications {
     }
 
     fn click(&mut self, x: f32, y: f32, cx: &mut dyn Context) {
-        let shown = self.items.len().saturating_sub(self.scroll).min(self.rows);
-        match hit(x, y, shown) {
+        let first = self.view.first(self.items.len());
+        match hit(x, y, self.view.visible(self.items.len())) {
             Some(Hit::ClearAll) => {
                 let ids = self
                     .items
@@ -237,7 +231,7 @@ impl Notifications {
                 self.remove_windows(ids);
             }
             Some(Hit::Dismiss(i)) => {
-                let item = self.items.remove(self.scroll + i);
+                let item = self.items.remove(first + i);
                 match item.key {
                     Key::Windows(id) => self.remove_windows(vec![id]),
                     Key::Line => self.line_unread = 0,
@@ -245,7 +239,7 @@ impl Notifications {
                 }
             }
             Some(Hit::Open(i)) => {
-                let item = &self.items[self.scroll + i];
+                let item = &self.items[first + i];
                 match item.key {
                     Key::Windows(_) if !item.aumid.is_empty() => {
                         worker::open(format!("shell:AppsFolder\\{}", item.aumid));
@@ -306,22 +300,6 @@ impl Notifications {
         cx.request_redraw();
     }
 
-    /// 滾輪往下（notches < 0）看較舊的通知，一格一則。
-    fn wheel(&mut self, notches: f32, cx: &mut dyn Context) {
-        self.wheel_acc += notches;
-        let steps = self.wheel_acc.trunc();
-        if steps == 0.0 {
-            return;
-        }
-        self.wheel_acc -= steps;
-        let max = logic::max_scroll(self.items.len(), self.rows);
-        let next = (self.scroll as i64 - steps as i64).clamp(0, max as i64) as usize;
-        if next != self.scroll {
-            self.scroll = next;
-            cx.request_redraw();
-        }
-    }
-
     fn push_own(&mut self, title: &str, body: &str) {
         let sort = now_filetime();
         self.next_own = self.next_own.wrapping_add(1);
@@ -350,8 +328,8 @@ impl Notifications {
         self.relayout();
     }
 
-    fn draw_row(&mut self, c: &mut Canvas, i: usize) {
-        let n = self.scroll + i;
+    /// 第 `n` 則畫在第 `i` 列。
+    fn draw_row(&mut self, c: &mut Canvas, n: usize, i: usize) {
         // 沒有圖示時的替代字形：LINE 用對話框，其他用鈴鐺
         let glyph = if self.items[n].key == Key::Line { ICON_CHAT } else { ICON_BELL };
         let top = row_top(i);
@@ -380,12 +358,17 @@ impl Module for Notifications {
         "notifications"
     }
 
-    fn anchor_top(&self) -> bool {
+    /// 隔壁的模組比較高時撐滿卡片，多顯示幾列。
+    fn fill_card(&self) -> bool {
         true
     }
 
+    fn set_height(&mut self, height: f32) {
+        self.view.fit(height - logic::height(0), ROW_H);
+    }
+
     fn size(&self) -> Size {
-        Size { w: W, h: logic::height(self.rows) }
+        Size { w: W, h: logic::height(self.view.rows()) }
     }
 
     fn configure(&mut self, table: &Table) -> Result<(), String> {
@@ -396,7 +379,7 @@ impl Module for Notifications {
         };
         let announce = table.bool("announce")?.unwrap_or(true);
         let line = table.bool("line")?.unwrap_or(true);
-        self.rows = rows;
+        self.view.set_rows(rows);
         self.announce = announce;
         self.line = line;
         if !line {
@@ -415,8 +398,7 @@ impl Module for Notifications {
         match event {
             Event::Shown => {
                 // 每次展開從最新的開始看
-                self.scroll = 0;
-                self.wheel_acc = 0.0;
+                self.view.reset();
                 // 先用手上的資料更新時間（「昨天」可能已經變了），再去讀最新清單
                 self.relayout();
                 cx.request_redraw();
@@ -433,7 +415,13 @@ impl Module for Notifications {
                 self.take_results(cx);
             }
             Event::Click { x, y } => self.click(x, y, cx),
-            Event::Wheel { notches, .. } => self.wheel(notches, cx),
+            // 滾輪往下看較舊的通知
+            Event::Wheel { notches, .. } => {
+                let moved = self.view.wheel(notches, self.items.len());
+                if moved {
+                    cx.request_redraw();
+                }
+            }
             _ => {}
         }
     }
@@ -454,8 +442,7 @@ impl Module for Notifications {
     }
 
     fn tooltip(&self, x: f32, y: f32) -> Option<&str> {
-        let shown = self.items.len().saturating_sub(self.scroll).min(self.rows);
-        match hit(x, y, shown)? {
+        match hit(x, y, self.view.visible(self.items.len()))? {
             Hit::ClearAll => Some("全部清除"),
             Hit::Dismiss(_) => Some("清除這則通知"),
             Hit::Open(_) => Some("開啟這個程式"),
@@ -480,13 +467,14 @@ impl Module for Notifications {
         }
         let clear = Rect::new(W - PAD - CLEAR_ALL_W, 8.0, CLEAR_ALL_W, 22.0);
         c.text(CLEAR_ALL, clear, TextStyle::Small, Color::Accent, Align::Trailing);
-        for i in 0..self.items.len().saturating_sub(self.scroll).min(self.rows) {
-            self.draw_row(c, i);
+        let (len, first) = (self.items.len(), self.view.first(self.items.len()));
+        for i in 0..self.view.visible(len) {
+            self.draw_row(c, first + i, i);
         }
         // 放不下時在右緣畫細捲軸，看得出還有多少、現在在哪
-        if let Some((top, len)) = logic::scrollbar(self.items.len(), self.rows, self.scroll) {
+        if let Some((top, h)) = logic::scrollbar(len, self.view.capacity(), first) {
             let x = W - 5.0;
-            c.fill(Rect::new(x, top, 3.0, len), Color::TextDim, 1.5);
+            c.fill(Rect::new(x, top, 3.0, h), Color::TextDim, 1.5);
         }
     }
 }
@@ -505,13 +493,13 @@ mod tests {
     fn configure_accepts_valid_and_rejects_bad_values() {
         let mut m = Notifications::new();
         assert!(m.configure(&parse("rows = 3\nannounce = false").unwrap()).is_ok());
-        assert_eq!(m.rows, 3);
+        assert_eq!(m.view.rows(), 3);
         assert!(!m.announce);
         assert!(m.configure(&parse("rows = 9").unwrap()).is_err());
         assert!(m.configure(&parse("announce = \"yes\"").unwrap()).is_err());
-        assert_eq!(m.rows, 3, "錯誤時保留原本的設定");
+        assert_eq!(m.view.rows(), 3, "錯誤時保留原本的設定");
         assert!(m.configure(&Table::new("module.notifications")).is_ok());
-        assert_eq!(m.rows, DEFAULT_ROWS);
+        assert_eq!(m.view.rows(), DEFAULT_ROWS);
     }
 
     #[test]
@@ -523,5 +511,19 @@ mod tests {
         assert_eq!(m.items.len(), MAX_OWN);
         assert!(m.items.windows(2).all(|w| w[0].sort >= w[1].sort));
         assert_eq!(m.header, format!("通知 · {MAX_OWN}"));
+    }
+
+    #[test]
+    fn a_taller_card_shows_and_hits_more_rows() {
+        let mut m = Notifications::new();
+        for n in 0..10 {
+            m.push_own(&format!("第 {n} 則"), "");
+        }
+        m.set_height(m.size().h);
+        assert_eq!(m.tooltip(60.0, row_top(DEFAULT_ROWS) + 5.0), None, "自己的高度就是設定的列數");
+        m.set_height(logic::height(6));
+        assert!(m.tooltip(60.0, row_top(5) + 5.0).is_some());
+        assert_eq!(m.tooltip(60.0, row_top(6) + 5.0), None);
+        assert_eq!(m.size().h, logic::height(DEFAULT_ROWS), "不會把面板越撐越高");
     }
 }

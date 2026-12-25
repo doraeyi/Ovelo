@@ -16,7 +16,7 @@ pub mod worker;
 use std::fmt::Write as _;
 use std::sync::mpsc::{Receiver, Sender};
 
-use ovelo_api::{Align, Canvas, Color, Context, Event, Module, Rect, Size, Table, TextStyle};
+use ovelo_api::{Align, Canvas, Color, Context, Event, ListView, Module, Rect, Size, Table, TextStyle};
 
 use logic::{HEADER_H, History, Hit, MAX_PINNED, PAD, ROW_H, W, clear_button, hit, row};
 use worker::{Cmd, Out};
@@ -45,13 +45,11 @@ enum Disk {
 
 pub struct Clipboard {
     history: History,
-    rows: usize,
+    view: ListView,
     persist: bool,
     /// 設定成功套用過。設定有錯時 `persist` 只是預設值，不能照它去刪使用者的存檔。
     configured: bool,
     disk: Disk,
-    scroll: usize,
-    wheel_acc: f32,
     header: String,
     tx: Option<Sender<Cmd>>,
     rx: Option<Receiver<Out>>,
@@ -67,12 +65,10 @@ impl Clipboard {
     pub fn new() -> Self {
         let mut c = Clipboard {
             history: History::default(),
-            rows: DEFAULT_ROWS,
+            view: ListView::new(DEFAULT_ROWS),
             persist: false,
             configured: false,
             disk: Disk::Unknown,
-            scroll: 0,
-            wheel_acc: 0.0,
             header: String::with_capacity(32),
             tx: None,
             rx: None,
@@ -116,7 +112,7 @@ impl Clipboard {
     }
 
     fn refresh(&mut self) {
-        self.scroll = self.scroll.min(self.max_scroll());
+        self.view.clamp(self.history.items().len());
         self.header.clear();
         self.header.push_str("剪貼簿");
         let n = self.history.items().len();
@@ -125,12 +121,13 @@ impl Clipboard {
         }
     }
 
-    fn max_scroll(&self) -> usize {
-        self.history.items().len().saturating_sub(self.rows)
+    /// 畫面上第一列是第幾則。
+    fn first(&self) -> usize {
+        self.view.first(self.history.items().len())
     }
 
     fn visible(&self) -> usize {
-        self.history.items().len().saturating_sub(self.scroll).min(self.rows)
+        self.view.visible(self.history.items().len())
     }
 
     fn take_results(&mut self, cx: &mut dyn Context) {
@@ -167,6 +164,7 @@ impl Clipboard {
     }
 
     fn click(&mut self, x: f32, y: f32, cx: &mut dyn Context) {
+        let first = self.first();
         match hit(x, y, self.visible()) {
             Some(Hit::Clear) => {
                 if !self.history.has_unpinned() {
@@ -175,18 +173,18 @@ impl Clipboard {
                 self.history.clear_unpinned();
             }
             Some(Hit::Copy(r)) => {
-                let i = self.scroll + r;
+                let i = first + r;
                 let Some(text) = self.history.items().get(i).map(|e| e.text.clone()) else { return };
                 self.send(Cmd::Write(text));
                 self.history.touch(i);
             }
             Some(Hit::Pin(r)) => {
-                if !self.history.toggle_pin(self.scroll + r) {
+                if !self.history.toggle_pin(first + r) {
                     cx.show_activity(&format!("最多釘選 {MAX_PINNED} 則"), Color::Danger, 2500);
                     return;
                 }
             }
-            Some(Hit::Delete(r)) => self.history.remove(self.scroll + r),
+            Some(Hit::Delete(r)) => self.history.remove(first + r),
             None => return,
         }
         self.changed(cx);
@@ -198,8 +196,13 @@ impl Module for Clipboard {
         "clipboard"
     }
 
-    fn anchor_top(&self) -> bool {
+    /// 隔壁的模組比較高時撐滿卡片，多顯示幾列。
+    fn fill_card(&self) -> bool {
         true
+    }
+
+    fn set_height(&mut self, height: f32) {
+        self.view.fit(height - logic::height(0), ROW_H);
     }
 
     fn watches_clipboard(&self) -> bool {
@@ -207,7 +210,7 @@ impl Module for Clipboard {
     }
 
     fn size(&self) -> Size {
-        Size { w: W, h: logic::height(self.rows) }
+        Size { w: W, h: logic::height(self.view.rows()) }
     }
 
     fn configure(&mut self, table: &Table) -> Result<(), String> {
@@ -216,7 +219,7 @@ impl Module for Clipboard {
             return Err(format!("[module.clipboard] rows = {rows} 超出範圍，請填 2 到 8"));
         }
         let persist = table.bool("persist")?.unwrap_or(false);
-        self.rows = rows as usize;
+        self.view.set_rows(rows as usize);
         self.persist = persist;
         self.configured = true;
         self.refresh();
@@ -236,18 +239,15 @@ impl Module for Clipboard {
             Event::ClipboardChanged => self.send(Cmd::Read),
             Event::Wake => self.take_results(cx),
             // 每次展開從最新的開始看
-            Event::Shown if self.scroll != 0 => {
-                self.scroll = 0;
-                cx.request_redraw();
+            Event::Shown => {
+                if self.view.reset() {
+                    cx.request_redraw();
+                }
             }
             Event::Click { x, y } => self.click(x, y, cx),
             Event::Wheel { notches, .. } => {
-                self.wheel_acc += notches;
-                let steps = self.wheel_acc.trunc();
-                self.wheel_acc -= steps;
-                let next = (self.scroll as i64 - steps as i64).clamp(0, self.max_scroll() as i64) as usize;
-                if next != self.scroll {
-                    self.scroll = next;
+                let moved = self.view.wheel(notches, self.history.items().len());
+                if moved {
                     cx.request_redraw();
                 }
             }
@@ -256,7 +256,7 @@ impl Module for Clipboard {
     }
 
     fn tooltip(&self, x: f32, y: f32) -> Option<&str> {
-        let entry = |r: usize| self.history.items().get(self.scroll + r);
+        let entry = |r: usize| self.history.items().get(self.first() + r);
         match hit(x, y, self.visible())? {
             Hit::Clear => self.history.has_unpinned().then_some("全部清除（保留釘選的）"),
             Hit::Copy(r) => entry(r).map(|e| e.preview.as_str()),
@@ -278,17 +278,19 @@ impl Module for Clipboard {
         if self.history.has_unpinned() {
             c.text(ICON_CLEAR, clear_button(), TextStyle::Icon, Color::TextDim, Align::Center);
         }
-        for (r, e) in items.iter().skip(self.scroll).take(self.rows).enumerate() {
+        let (first, max) = (self.view.first(items.len()), self.view.max_first(items.len()));
+        for (r, e) in items.iter().skip(first).take(self.view.capacity()).enumerate() {
             let (text, pin, del) = row(r);
             c.text(&e.preview, text, TextStyle::Body, Color::Text, Align::Leading);
             let (icon, color) = if e.pinned { (ICON_PINNED, Color::Accent) } else { (ICON_PIN, Color::TextDim) };
             c.text(icon, pin, TextStyle::Icon, color, Align::Center);
             c.text(ICON_DELETE, del, TextStyle::Icon, Color::TextDim, Align::Center);
         }
-        if self.max_scroll() > 0 {
-            let track = ROW_H * self.rows as f32;
-            let thumb = (track * self.rows as f32 / items.len() as f32).max(12.0);
-            let top = HEADER_H + (track - thumb) * self.scroll as f32 / self.max_scroll() as f32;
+        if max > 0 {
+            let rows = self.view.capacity() as f32;
+            let track = ROW_H * rows;
+            let thumb = (track * rows / items.len() as f32).max(12.0);
+            let top = HEADER_H + (track - thumb) * first as f32 / max as f32;
             c.fill(Rect::new(w - 5.0, top, 3.0, thumb), Color::TextDim, 1.5);
         }
     }
@@ -304,12 +306,12 @@ mod tests {
         let mut m = Clipboard::new();
         assert!(!m.persist, "預設不存磁碟");
         assert!(m.configure(&parse("rows = 3\npersist = true").unwrap()).is_ok());
-        assert_eq!((m.rows, m.persist), (3, true));
+        assert_eq!((m.view.rows(), m.persist), (3, true));
         assert!(m.configure(&parse("rows = 9\npersist = false").unwrap()).is_err());
         assert!(m.configure(&parse("rows = 4\npersist = \"yes\"").unwrap()).is_err());
-        assert_eq!((m.rows, m.persist), (3, true), "錯誤時保留原本的設定");
+        assert_eq!((m.view.rows(), m.persist), (3, true), "錯誤時保留原本的設定");
         assert!(m.configure(&Table::new("module.clipboard")).is_ok());
-        assert_eq!((m.rows, m.persist), (DEFAULT_ROWS, false));
+        assert_eq!((m.view.rows(), m.persist), (DEFAULT_ROWS, false));
     }
 
     #[test]
@@ -326,5 +328,20 @@ mod tests {
         // 使用者真的關掉才刪除
         assert!(m.configure(&parse("persist = false").unwrap()).is_ok());
         assert!(matches!(sent.try_recv(), Ok(Cmd::Delete)));
+    }
+
+    #[test]
+    fn a_taller_card_shows_and_hits_more_rows() {
+        let mut m = Clipboard::new();
+        for n in 0..12 {
+            m.history.add(format!("第 {n} 則"));
+        }
+        let y = |r: usize| logic::HEADER_H + r as f32 * ROW_H + 5.0;
+        m.set_height(m.size().h);
+        assert_eq!(m.tooltip(60.0, y(DEFAULT_ROWS)), None, "自己的高度就是設定的列數");
+        m.set_height(logic::height(8));
+        assert_eq!(m.tooltip(60.0, y(7)), Some("第 4 則"), "最新的在最上面");
+        assert_eq!(m.tooltip(60.0, y(8)), None);
+        assert_eq!(m.size().h, logic::height(DEFAULT_ROWS), "不會把面板越撐越高");
     }
 }

@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use ovelo_api::{Align, Canvas, Color, Context, Event, Module, Rect, Size, Table, TextStyle};
+use ovelo_api::{Align, Canvas, Color, Context, Event, ListView, Module, Rect, Size, Table, TextStyle};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::core::{HSTRING, PCWSTR, w};
@@ -41,9 +41,7 @@ struct Jobs {
 
 pub struct Memo {
     items: Vec<Item>,
-    rows: usize,
-    scroll: usize,
-    wheel_acc: f32,
+    view: ListView,
     /// 「3 項待辦」這類標題文字。
     header: String,
     loading: Option<Receiver<std::io::Result<Vec<Item>>>>,
@@ -95,9 +93,7 @@ impl Memo {
     pub fn new() -> Self {
         Memo {
             items: Vec::new(),
-            rows: 4,
-            scroll: 0,
-            wheel_acc: 0.0,
+            view: ListView::new(4),
             header: String::with_capacity(32),
             loading: None,
             jobs: Arc::default(),
@@ -142,24 +138,20 @@ impl Memo {
         }
     }
 
-    fn max_scroll(&self) -> usize {
-        self.items.len().saturating_sub(self.rows)
-    }
-
     fn click(&mut self, x: f32, y: f32, cx: &mut dyn Context) {
         match hit(x, y, W, self.visible()) {
             Some(Hit::Edit) => open_in_notepad(),
             Some(Hit::ClearDone) => {
                 if self.items.iter().any(|i| i.done) {
                     self.items.retain(|i| !i.done);
-                    self.scroll = self.scroll.min(self.max_scroll());
+                    self.view.clamp(self.items.len());
                     self.run(Some(Change::ClearDone), cx);
                     self.refresh_header();
                     cx.request_redraw();
                 }
             }
             Some(Hit::Row(r)) => {
-                let index = self.scroll + r;
+                let index = self.view.first(self.items.len()) + r;
                 if let Some(item) = self.items.get_mut(index) {
                     item.done = !item.done;
                     let change = Change::SetDone { index, text: item.text.clone(), done: item.done };
@@ -173,7 +165,7 @@ impl Memo {
     }
 
     fn visible(&self) -> usize {
-        self.items.len().saturating_sub(self.scroll).min(self.rows)
+        self.view.visible(self.items.len())
     }
 }
 
@@ -196,12 +188,17 @@ impl Module for Memo {
         "memo"
     }
 
-    fn anchor_top(&self) -> bool {
+    /// 隔壁的模組比較高時撐滿卡片，多顯示幾列。
+    fn fill_card(&self) -> bool {
         true
     }
 
+    fn set_height(&mut self, height: f32) {
+        self.view.fit(height - HEADER_H - PAD, ROW_H);
+    }
+
     fn size(&self) -> Size {
-        Size { w: W, h: HEADER_H + ROW_H * self.rows as f32 + PAD }
+        Size { w: W, h: HEADER_H + ROW_H * self.view.rows() as f32 + PAD }
     }
 
     fn configure(&mut self, table: &Table) -> Result<(), String> {
@@ -209,8 +206,8 @@ impl Module for Memo {
         if !(2..=8).contains(&rows) {
             return Err(format!("[module.memo] rows = {rows} 超出範圍，請填 2 到 8"));
         }
-        self.rows = rows as usize;
-        self.scroll = self.scroll.min(self.max_scroll());
+        self.view.set_rows(rows as usize);
+        self.view.clamp(self.items.len());
         Ok(())
     }
 
@@ -229,22 +226,16 @@ impl Module for Memo {
                         // 常見原因：記事本存成了 UTF-16 之類的編碼
                         Err(_) => cx.show_activity("備忘錄讀寫失敗，檔案要存成 UTF-8", Color::Danger, 3000),
                     }
-                    self.scroll = self.scroll.min(self.max_scroll());
+                    self.view.clamp(self.items.len());
                     self.refresh_header();
                     cx.request_redraw();
                 }
             }
             Event::Click { x, y } => self.click(x, y, cx),
             Event::Wheel { notches, .. } => {
-                self.wheel_acc += notches;
-                let steps = self.wheel_acc.trunc();
-                if steps != 0.0 {
-                    self.wheel_acc -= steps;
-                    let next = (self.scroll as i64 - steps as i64).clamp(0, self.max_scroll() as i64) as usize;
-                    if next != self.scroll {
-                        self.scroll = next;
-                        cx.request_redraw();
-                    }
+                let moved = self.view.wheel(notches, self.items.len());
+                if moved {
+                    cx.request_redraw();
                 }
             }
             _ => {}
@@ -263,7 +254,7 @@ impl Module for Memo {
             Hit::Edit => Some("用記事本編輯備忘錄"),
             Hit::ClearDone => Some("清除已完成的項目"),
             Hit::Row(r) => {
-                let item = self.items.get(self.scroll + r)?;
+                let item = self.items.get(self.view.first(self.items.len()) + r)?;
                 if x < PAD + CHECK_W {
                     Some(if item.done { "標成未完成" } else { "標成完成" })
                 } else {
@@ -292,7 +283,8 @@ impl Module for Memo {
             c.text("沒有待辦。點右上角的筆新增", r, TextStyle::Small, Color::TextDim, Align::Center);
             return;
         }
-        for (r, item) in self.items.iter().skip(self.scroll).take(self.rows).enumerate() {
+        let (first, max) = (self.view.first(self.items.len()), self.view.max_first(self.items.len()));
+        for (r, item) in self.items.iter().skip(first).take(self.view.capacity()).enumerate() {
             let y = HEADER_H + r as f32 * ROW_H;
             // Segoe Fluent Icons：CheckboxCompositeReversed（打勾）、CircleRing（未完成）
             let (icon, color) = if item.done { ("\u{E73D}", Color::Accent) } else { ("\u{EA3A}", Color::TextDim) };
@@ -300,11 +292,12 @@ impl Module for Memo {
             let text_color = if item.done { Color::TextDim } else { Color::Text };
             c.text(&item.text, Rect::new(PAD + CHECK_W + 6.0, y, w - 2.0 * PAD - CHECK_W - 6.0, ROW_H), TextStyle::Body, text_color, Align::Leading);
         }
-        if self.max_scroll() > 0 {
+        if max > 0 {
             // 右側細捲軸：看得出還有更多
-            let track = ROW_H * self.rows as f32;
-            let thumb = (track * self.rows as f32 / self.items.len() as f32).max(12.0);
-            let top = HEADER_H + (track - thumb) * self.scroll as f32 / self.max_scroll() as f32;
+            let rows = self.view.capacity() as f32;
+            let track = ROW_H * rows;
+            let thumb = (track * rows / self.items.len() as f32).max(12.0);
+            let top = HEADER_H + (track - thumb) * first as f32 / max as f32;
             c.fill(Rect::new(w - 5.0, top, 3.0, thumb), Color::TextDim, 1.5);
         }
     }
