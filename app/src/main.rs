@@ -1034,9 +1034,7 @@ impl App {
         self.clear_tip();
         let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
         let (x, y) = self.layout.client_to_dip(x, y);
-        // 頁面點點：只有一頁時不算（那顆就是品牌綠點，點了照舊固定／收合）
-        let pages = self.config.pages.len();
-        let dot = if pages > 1 && self.config.capsule.dots { (0..pages).find(|&i| self.layout.dot_hit(i, x, y)) } else { None };
+        let dot = self.dot_at(x, y);
         if self.target != Target::Expanded {
             self.expand_pending = false;
             self.kill_timer(TIMER_EXPAND);
@@ -1492,15 +1490,21 @@ impl App {
     // ── 滑鼠 ──────────────────────────────────────────────
 
     /// 滑鼠底下的按鈕提示：模式點點是模式名稱、齒輪是「設定」，模組範圍內問模組。只在面板展開時有。
+    /// 這個位置是第幾個頁面點點。只有一頁時不算（那顆就是品牌綠點，點了照舊固定／收合）；
+    /// 有即時活動時點點被文字蓋住，也不算：點通知不可以順便換了模式。
+    fn dot_at(&self, x: f32, y: f32) -> Option<usize> {
+        let pages = self.config.pages.len();
+        if pages < 2 || !self.config.capsule.dots || self.activity.is_some() {
+            return None;
+        }
+        (0..pages).find(|&i| self.layout.dot_hit(i, x, y))
+    }
+
     fn tip_at(&self, x: f32, y: f32) -> Option<&str> {
         if self.target != Target::Expanded {
             return None;
         }
-        let pages = self.config.pages.len();
-        if pages > 1
-            && self.config.capsule.dots
-            && let Some(i) = (0..pages).find(|&i| self.layout.dot_hit(i, x, y))
-        {
+        if let Some(i) = self.dot_at(x, y) {
             let p = &self.config.pages[i];
             return Some(p.label.as_deref().or(p.name.as_deref()).unwrap_or("模式"));
         }
