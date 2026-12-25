@@ -564,7 +564,8 @@ impl View {
                         Control::Step {
                             section: "capsule",
                             key: "monitor",
-                            value: cfg.capsule.monitor.min(self.monitors),
+                            // 選的螢幕沒接上時膠囊會在主螢幕（見 monitors::pick），照實顯示
+                            value: if cfg.capsule.monitor > self.monitors { 0 } else { cfg.capsule.monitor },
                             step: 1,
                             lo: 0,
                             hi: self.monitors.min(CAPSULE_MONITOR.1),
@@ -581,7 +582,8 @@ impl View {
                         Control::Step {
                             section: "dashboard",
                             key: "monitor",
-                            value: cfg.dashboard.monitor.clamp(DASHBOARD_MONITOR.0, self.monitors.max(1)),
+                            // 可能比 hi 大：螢幕沒接上，儀表板不會出現
+                            value: cfg.dashboard.monitor,
                             step: 1,
                             lo: DASHBOARD_MONITOR.0,
                             hi: self.monitors.clamp(DASHBOARD_MONITOR.0, DASHBOARD_MONITOR.1),
@@ -694,7 +696,7 @@ impl View {
                 let label_h = if matches!(control, Control::Themes) { 30.0 } else { ROW };
                 c.text(label, Rect::new(card.x + 20.0, row_y, card.w - 40.0, label_h), TextStyle::Body, Color::Text, Align::Leading);
                 match *control {
-                    Control::Step { value, key, .. } => {
+                    Control::Step { value, key, hi, .. } => {
                         let minus = Rect::new(r.x, r.y, 28.0, 28.0);
                         let plus = Rect::new(r.x + r.w - 28.0, r.y, 28.0, 28.0);
                         c.fill(minus, Color::Background, 6.0);
@@ -703,6 +705,7 @@ impl View {
                         c.text("＋", plus, TextStyle::Body, Color::Text, Align::Center);
                         let text = match key {
                             "monitor" if value == 0 => "主螢幕".to_owned(),
+                            "monitor" if value > hi => "未接上".to_owned(),
                             "monitor" => format!("螢幕 {value}"),
                             k if k.ends_with("_ms") => format!("{value} ms"),
                             _ => value.to_string(),
@@ -797,7 +800,7 @@ impl View {
         let Some((control, r)) = hit else { return false };
         match control {
             Control::Step { section, key, value, step, lo, hi } => {
-                let next = if x < r.x + r.w / 2.0 { value.saturating_sub(step).max(lo) } else { (value + step).min(hi) };
+                let next = if x < r.x + r.w / 2.0 { value.saturating_sub(step) } else { value + step }.clamp(lo, hi);
                 if next == value {
                     return false;
                 }
@@ -1660,5 +1663,27 @@ mod tests {
         for (v, _) in HOTKEYS {
             assert!(crate::hotkey::parse(v).is_ok(), "{v}");
         }
+    }
+
+    /// 設定裡的螢幕沒接上：膠囊其實在主螢幕、儀表板不會出現，不可以顯示成最後一個螢幕。
+    #[test]
+    fn missing_monitors_are_not_shown_as_the_last_one() {
+        let mut v = View::load();
+        v.cfg = Config::default();
+        v.monitors = 2;
+        let mut shown = |capsule, dashboard| {
+            v.cfg.capsule.monitor = capsule;
+            v.cfg.dashboard.monitor = dashboard;
+            let l = v.capsule_layout(View::area(Size { w: 1000.0, h: 680.0 }));
+            let mut found = l.sections.iter().flat_map(|(_, _, rows)| rows).filter_map(|(_, c, _)| match *c {
+                Control::Step { key: "monitor", value, hi, .. } => Some((value, hi)),
+                _ => None,
+            });
+            (found.next().unwrap(), found.next().unwrap())
+        };
+        assert_eq!(shown(2, 2), ((2, 2), (2, 2)));
+        let (capsule, (value, hi)) = shown(5, 6);
+        assert_eq!(capsule, (0, 2));
+        assert!(value > hi, "畫成「未接上」");
     }
 }
