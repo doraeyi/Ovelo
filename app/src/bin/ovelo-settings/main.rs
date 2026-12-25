@@ -459,6 +459,12 @@ fn colorref(rgb: u32) -> COLORREF {
 fn main() -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // 連點兩下會同時啟動兩個，這時都還沒有視窗：排隊，等前一個的視窗出現再往下（最多等 5 秒）
+        use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+        let turn = CreateMutexW(None, false, w!("Local\\OveloSettings")).ok();
+        if let Some(turn) = turn {
+            WaitForSingleObject(turn, 5000);
+        }
         // 已經開著：叫到前面就好，不要開第二個
         if let Ok(existing) = FindWindowW(CLASS, None) {
             if IsIconic(existing).as_bool() {
@@ -570,6 +576,9 @@ fn main() -> Result<()> {
         (*app).place_edit();
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);
         let _ = ShowWindow(hwnd, SW_SHOW);
+        if let Some(turn) = turn {
+            let _ = ReleaseMutex(turn);
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
