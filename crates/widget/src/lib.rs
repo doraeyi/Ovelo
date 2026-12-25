@@ -51,6 +51,8 @@ pub struct Widget {
     value: f32,
     danger: bool,
     status: String,
+    /// 有 `status` 時的提示：原因常常比一行長，畫面上會被截斷，滑上去要看得到全文。
+    status_tip: String,
 
     shared: Arc<proc::Shared>,
     plugin: Option<proc::Plugin>,
@@ -80,6 +82,7 @@ impl Widget {
             value: -1.0,
             danger: false,
             status: String::new(),
+            status_tip: String::new(),
             shared: new_shared(),
             plugin: None,
             started: false,
@@ -121,7 +124,7 @@ impl Widget {
         }
         match proc::Plugin::spawn(&self.command, &Self::dir(), self.shared.clone(), waker) {
             Ok(p) => self.plugin = Some(p),
-            Err(e) => self.status = e,
+            Err(e) => self.stopped(e),
         }
     }
 
@@ -166,6 +169,12 @@ impl Widget {
         if changed {
             cx.request_redraw();
         }
+    }
+
+    /// 外掛沒在執行：記下原因。
+    fn stopped(&mut self, why: String) {
+        self.status_tip = format!("{why}\n點一下重新啟動外掛");
+        self.status = why;
     }
 
     fn send_event(&self, line: String) {
@@ -266,7 +275,7 @@ impl Module for Widget {
                     && self.plugin.is_some()
                 {
                     self.plugin = None;
-                    self.status = why;
+                    self.stopped(why);
                     // 不會再更新了：收掉它在膠囊上的標記，免得一直顯示舊的數字
                     cx.set_badge("");
                     cx.request_redraw();
@@ -303,7 +312,7 @@ impl Module for Widget {
 
     fn tooltip(&self, _x: f32, _y: f32) -> Option<&str> {
         if !self.status.is_empty() && !self.command.is_empty() {
-            Some("點一下重新啟動外掛")
+            Some(&self.status_tip)
         } else if !self.on_click.is_empty() {
             Some(self.on_click.as_str())
         } else if !self.sub.is_empty() {
@@ -347,5 +356,19 @@ impl Module for Widget {
                 c.fill(Rect::new(bar.x, bar.y, bar.w * f, bar.h), accent, 2.0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tooltip_shows_the_whole_reason_and_what_to_do() {
+        let mut m = Widget::new("widget-x");
+        m.configure(&ovelo_api::config::parse("command = 'C:\\nope.exe'").unwrap()).unwrap();
+        assert_eq!(m.tooltip(5.0, 5.0), None);
+        m.stopped("找不到程式：C:\\nope.exe".into());
+        assert_eq!(m.tooltip(5.0, 5.0), Some("找不到程式：C:\\nope.exe\n點一下重新啟動外掛"));
     }
 }

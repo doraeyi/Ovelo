@@ -6,7 +6,7 @@
 //!   而且同一時間最多一則喚醒訊息在主執行緒排隊（`queued`），外掛狂印也不會塞爆訊息佇列。
 //! - 寫入在另一條執行緒：外掛不讀標準輸入時，卡住的是那條執行緒，不是 UI；佇列滿了就丟掉事件。
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
@@ -23,6 +23,8 @@ use windows::Win32::System::JobObjects::{
 
 use crate::logic::{self, MAX_LINE, Update};
 
+/// winerror.h：檔案存在但不是執行檔，例如直接寫 .py。
+const ERROR_BAD_EXE_FORMAT: i32 = 193;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// 寫給外掛的事件最多排幾則（外掛不讀時就丟掉後面的）。
 const OUTBOX: usize = 16;
@@ -61,7 +63,11 @@ impl Plugin {
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
-            .map_err(|e| format!("無法啟動「{prog}」：{e}"))?;
+            .map_err(|e| match e.raw_os_error() {
+                _ if e.kind() == ErrorKind::NotFound => format!("找不到程式：{prog}"),
+                Some(ERROR_BAD_EXE_FORMAT) => format!("這不是執行檔：{prog}\n腳本前面要加上執行它的程式，例如 pythonw"),
+                _ => format!("無法啟動：{e}（{prog}）"),
+            })?;
         let job = unsafe { make_job(&child) };
         let stdout = child.stdout.take().expect("已設定 piped");
         let mut stdin = child.stdin.take().expect("已設定 piped");
@@ -182,6 +188,21 @@ fn read_loop(mut child: Child, stdout: impl Read, shared: &Shared, waker: Waker)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_failure_says_what_to_fix() {
+        let dir = std::env::temp_dir();
+        let start = |command: &str| {
+            let shared = Arc::new(Shared { inbox: Mutex::default(), queued: AtomicBool::new(false) });
+            Plugin::spawn(command, &dir, shared, Waker::new(Default::default(), 0, 0)).err().unwrap()
+        };
+        assert_eq!(start(r"C:\ovelo-no-such\a.exe --x"), r"找不到程式：C:\ovelo-no-such\a.exe");
+        let script = dir.join(format!("ovelo-plugin-{}.py", std::process::id()));
+        std::fs::write(&script, "print(1)").unwrap();
+        let why = start(&format!("\"{}\"", script.display()));
+        std::fs::remove_file(&script).unwrap();
+        assert!(why.starts_with("這不是執行檔") && why.contains("pythonw"), "{why}");
+    }
 
     #[test]
     fn skip_line_stops_after_newline_or_at_end() {
