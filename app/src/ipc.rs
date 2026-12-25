@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use ovelo_api::config::parse;
-use ovelo_api::{Table, Value};
+use ovelo_api::{Table, Value, one_line};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ,
     GENERIC_WRITE, HANDLE, WAIT_OBJECT_0,
@@ -82,7 +82,7 @@ pub fn parse_request(src: &str) -> Result<Request, String> {
     match t.str("cmd")? {
         Some("ping") => Ok(Request::Ping),
         Some("notify") => {
-            let text = t.str("text")?.unwrap_or("").trim();
+            let text = one_line(t.str("text")?.unwrap_or(""));
             if text.is_empty() {
                 return Err("notify 需要 text".into());
             }
@@ -384,10 +384,18 @@ mod tests {
         for req in [
             Request::Ping,
             notice("Claude 任務完成", false, 3000),
-            notice("路徑 C:\\Users\\me 有 \"引號\"\n和換行", true, 500),
+            notice("路徑 C:\\Users\\me 有 \"引號\"", true, 500),
         ] {
             assert_eq!(parse_request(&encode(&req)), Ok(req));
         }
+    }
+
+    /// 膠囊只有一行：換行換成空白，第二行以後才看得到。
+    #[test]
+    fn lines_are_joined() {
+        let lines = parse_request("cmd = \"notify\"\ntext = \"建置失敗\\r\\n3 個錯誤\\n\"");
+        assert_eq!(lines, Ok(notice("建置失敗 3 個錯誤", false, DEFAULT_DURATION_MS)));
+        assert!(parse_request("cmd = \"notify\"\ntext = \" \\n \"").is_err());
     }
 
     #[test]
