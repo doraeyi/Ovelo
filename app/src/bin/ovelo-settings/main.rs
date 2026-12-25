@@ -52,8 +52,8 @@ use windows::Win32::Graphics::Gdi::{
     PAINTSTRUCT, SetBkColor, SetTextColor,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_DOWN,
-    VK_END, VK_ESCAPE, VK_HOME, VK_NEXT, VK_PRIOR, VK_RETURN, VK_UP,
+    GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_CONTROL,
+    VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
@@ -293,8 +293,43 @@ impl App {
         }
     }
 
+    /// 鍵盤操作（規則見 view/focus.rs）。回傳有沒有用到這個鍵。
+    fn key(&mut self, key: view::Key) -> bool {
+        let did = self.view.key(key, self.size_dip());
+        if did == view::Did::Nothing {
+            return false;
+        }
+        self.hide_tip();
+        unsafe {
+            // 離開輸入框：失去焦點時會存下內容。要在擺輸入框之前，捲到外面時它會被藏起來、內容就丟了
+            if did != view::Did::Edit && GetFocus() == self.edit {
+                let _ = SetFocus(Some(self.hwnd));
+            }
+        }
+        if did == view::Did::Changed {
+            self.after_change();
+        } else {
+            // 焦點可能讓頁面捲動，輸入框跟著移動
+            self.place_edit();
+            self.redraw();
+        }
+        if did == view::Did::Edit {
+            // EM_SETSEL（winuser.h；windows crate 放在 Win32_UI_Controls）
+            const EM_SETSEL: u32 = 0x00B1;
+            unsafe {
+                let _ = SetFocus(Some(self.edit));
+                // 和 Windows 的對話框一樣，移進來就全選，可以直接打新的
+                SendMessageW(self.edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
+            }
+        }
+        true
+    }
+
     fn mouse_down(&mut self, lp: LPARAM) {
         self.hide_tip();
+        if self.view.clear_focus() {
+            self.redraw();
+        }
         // 點到輸入框以外的地方：讓輸入框失去焦點，名稱就會存下
         unsafe {
             let _ = SetFocus(Some(self.hwnd));
@@ -420,8 +455,27 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             // 沒有滾輪時用鍵盤捲動：一格 60，一頁大約是看得到的高度
             WM_KEYDOWN => {
+                use view::Key;
                 let page = ((*app).size_dip().h / 60.0 - 3.0).max(1.0);
-                match VIRTUAL_KEY(wp.0 as u16) {
+                let vk = VIRTUAL_KEY(wp.0 as u16);
+                let ctrl = GetKeyState(VK_CONTROL.0.into()) < 0;
+                let key = match vk {
+                    VK_TAB if ctrl => None,
+                    VK_TAB if GetKeyState(VK_SHIFT.0.into()) < 0 => Some(Key::BackTab),
+                    VK_TAB => Some(Key::Tab),
+                    VK_LEFT => Some(if ctrl { Key::MoveLeft } else { Key::Left }),
+                    VK_RIGHT => Some(if ctrl { Key::MoveRight } else { Key::Right }),
+                    VK_UP => Some(Key::Up),
+                    VK_DOWN => Some(Key::Down),
+                    // 按住不放只算一次，開關才不會一直跳
+                    VK_RETURN | VK_SPACE if lp.0 & (1 << 30) == 0 => Some(Key::Press),
+                    VK_DELETE if lp.0 & (1 << 30) == 0 => Some(Key::Delete),
+                    _ => None,
+                };
+                if key.is_some_and(|k| (*app).key(k)) {
+                    return LRESULT(0);
+                }
+                match vk {
                     VK_UP => (*app).scroll(1.0),
                     VK_DOWN => (*app).scroll(-1.0),
                     VK_PRIOR => (*app).scroll(page),
@@ -583,6 +637,13 @@ fn main() -> Result<()> {
             // 在名稱輸入框按 Enter：讓它失去焦點，名稱就會存下
             if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_RETURN.0 as usize && msg.hwnd == edit {
                 let _ = SetFocus(Some(hwnd));
+                continue;
+            }
+            // Tab：離開輸入框，移到下一個控制項（單行輸入框本身用不到 Tab）
+            if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_TAB.0 as usize && msg.hwnd == edit {
+                (*app).view.focus_edit();
+                let back = GetKeyState(VK_SHIFT.0.into()) < 0;
+                (*app).key(if back { view::Key::BackTab } else { view::Key::Tab });
                 continue;
             }
             // 按 Esc：不存，放回原本的名稱
