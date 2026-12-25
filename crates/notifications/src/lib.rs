@@ -461,7 +461,7 @@ impl Module for Notifications {
                 Status::Denied => "Windows 不允許讀取通知：設定 → 隱私權與安全性 → 通知",
                 Status::Failed => "讀不到通知",
             };
-            let r = Rect::new(PAD, HEADER_H, W - 2.0 * PAD, ROW_H);
+            let r = Rect::new(PAD, HEADER_H, W - 2.0 * PAD, c.size().h - HEADER_H - PAD);
             c.text(msg, r, TextStyle::Body, Color::TextDim, Align::Center);
             return;
         }

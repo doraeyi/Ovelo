@@ -279,7 +279,7 @@ impl Module for Memo {
             c.text("\u{E8E6}", clear, TextStyle::Icon, Color::TextDim, Align::Center);
         }
         if self.loaded && self.items.is_empty() {
-            let r = Rect::new(PAD, HEADER_H, w - 2.0 * PAD, ROW_H * 2.0);
+            let r = Rect::new(PAD, HEADER_H, w - 2.0 * PAD, h - HEADER_H - PAD);
             c.text("沒有待辦。點右上角的筆新增", r, TextStyle::Small, Color::TextDim, Align::Center);
             return;
         }

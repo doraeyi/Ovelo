@@ -244,7 +244,7 @@ impl Module for Shelf {
         c.text(title, Rect::new(PAD, 6.0, w - 2.0 * PAD - 40.0, HEADER_H - 8.0), TextStyle::Label, color, Align::Leading);
         let items = self.list.items();
         if items.is_empty() {
-            let r = Rect::new(PAD, HEADER_H, w - 2.0 * PAD, ROW_H * 2.0);
+            let r = Rect::new(PAD, HEADER_H, w - 2.0 * PAD, h - HEADER_H - PAD);
             c.text("把檔案拖到膠囊或這裡暫存", r, TextStyle::Small, Color::TextDim, Align::Center);
             return;
         }

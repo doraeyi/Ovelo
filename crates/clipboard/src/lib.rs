@@ -271,7 +271,7 @@ impl Module for Clipboard {
         c.text(&self.header, Rect::new(PAD, 6.0, w - 2.0 * PAD - 40.0, HEADER_H - 8.0), TextStyle::Label, Color::Text, Align::Leading);
         let items = self.history.items();
         if items.is_empty() {
-            let r = Rect::new(PAD, HEADER_H, w - 2.0 * PAD, ROW_H * 2.0);
+            let r = Rect::new(PAD, HEADER_H, w - 2.0 * PAD, h - HEADER_H - PAD);
             c.text("複製文字後會出現在這裡", r, TextStyle::Small, Color::TextDim, Align::Center);
             return;
         }
