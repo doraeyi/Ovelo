@@ -30,6 +30,8 @@ const POOL_W: f32 = 280.0;
 /// 右邊模組清單每一格的高度與間距。
 const POOL_H: f32 = 40.0;
 const POOL_GAP: f32 = 8.0;
+/// 模組很多時每列最少佔多高（格子加間距）。
+const POOL_MIN_PITCH: f32 = 26.0;
 const CARD_H: f32 = 84.0;
 const CARD_GAP: f32 = 10.0;
 /// 小膠囊最寬多少；卡片太窄時依上限平均分配，4 個一定放得下。
@@ -360,9 +362,12 @@ impl View {
         let px = area.x + area.w - POOL_W;
         // 兩欄、只放名稱（說明在提示裡）：模組加上外掛區塊也放得下
         let pw = (POOL_W - POOL_GAP) / 2.0;
-        let pool = (0..self.pool_ids().len())
-            .map(|k| Rect::new(px + (k % 2) as f32 * (pw + POOL_GAP), area.y + 98.0 + (k / 2) as f32 * (POOL_H + POOL_GAP), pw, POOL_H))
-            .collect();
+        // 外掛區塊很多時每列縮矮一點，全部都要看得到、拖得到（這一頁不能捲動）
+        let count = self.pool_ids().len();
+        let top = area.y + 98.0;
+        let pitch = ((area.y + area.h - top) / count.div_ceil(2) as f32).clamp(POOL_MIN_PITCH, POOL_H + POOL_GAP);
+        let h = (pitch - POOL_GAP).max(pitch * 0.8);
+        let pool = (0..count).map(|k| Rect::new(px + (k % 2) as f32 * (pw + POOL_GAP), top + (k / 2) as f32 * pitch, pw, h)).collect();
         ModesLayout { cards, chips, add, pool, name, swatches, delete, editor_top }
     }
 
@@ -1536,6 +1541,13 @@ mod tests {
             let m = v.modes_layout(area);
             assert!(m.swatches[7].x + m.swatches[7].w < m.pool[0].x, "色票疊到模組清單");
             assert!(m.delete.is_none_or(|d| d.x + d.w < m.pool[0].x), "刪除按鈕疊到模組清單");
+            let widgets: String = (0..12).map(|i| format!("[module.widget-p{i}]\n")).collect();
+            v.cfg = config::from_table(&ovelo_api::config::parse(&widgets).unwrap()).0;
+            let pool = v.modes_layout(area).pool;
+            assert_eq!(pool.len(), modules::INFO.len() + 12);
+            assert!(pool.iter().all(|r| r.y + r.h <= size.h && r.h >= 20.0), "外掛很多時清單超出視窗：{}", size.h);
+            assert!(pool.windows(3).all(|r| r[0].y + r[0].h < r[2].y), "清單上下重疊");
+            v.cfg = Config::default();
         }
     }
 
