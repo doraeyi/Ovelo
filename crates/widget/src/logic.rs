@@ -1,6 +1,6 @@
 //! 純邏輯（可單元測試）：解析外掛送來的更新、合併、拆指令列。
 
-use ovelo_api::Table;
+use ovelo_api::{Table, one_line};
 use ovelo_api::json::Json;
 
 /// 一行最多幾個位元組；超過的整行丟掉（外掛寫錯時不會吃掉記憶體）。
@@ -46,7 +46,7 @@ impl Update {
 }
 
 fn clip(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).take(MAX_FIELD).collect()
+    one_line(s).chars().filter(|c| !c.is_control()).take(MAX_FIELD).collect()
 }
 
 fn color_is_danger(s: &str) -> Option<bool> {
@@ -154,6 +154,8 @@ mod tests {
         let t = u.text.unwrap();
         assert_eq!(t.chars().count(), MAX_FIELD);
         assert!(!t.contains('\n'));
+        // 換行變成空白，前後的字不會黏在一起
+        assert_eq!(from_json(r#"{"sub": "3 passed\n1 failed"}"#).unwrap().sub.as_deref(), Some("3 passed 1 failed"));
     }
 
     #[test]
