@@ -34,8 +34,9 @@ enum View {
     Line(Option<usize>),
 }
 
-/// 影片背景上的暗化遮罩透明度：歌詞要看得清楚，影片也要看得出來。
-const DIM: f32 = 0.5;
+/// 影片、封面背景上的遮罩透明度：歌詞要看得清楚，影片也要看得出來。
+/// 0.6 時，畫面全白（深色主題）或全黑（淺色主題）主要文字的對比也有 4.5。
+const DIM: f32 = 0.6;
 
 /// 歌詞一行放得下幾個字級寬：（卡片 320 − 左右各 16）÷ 標題字級 16。
 const LINE_EM: f32 = 18.0;
@@ -333,7 +334,9 @@ impl Module for LyricsModule {
         } else if self.show_next {
             c.text(cur, Rect::new(16.0, 14.0, w - 32.0, 28.0), TextStyle::Title, Color::Text, Align::Center);
             if let Some(n) = next {
-                c.text(n, Rect::new(16.0, 46.0, w - 32.0, 22.0), TextStyle::Body, Color::TextDim, Align::Center);
+                // 有背景時次要文字的灰色會融進畫面裡，改用主要文字的顏色；字比較小、比較細，還是分得出主次
+                let color = if self.bg == Bg::None { Color::TextDim } else { Color::Text };
+                c.text(n, Rect::new(16.0, 46.0, w - 32.0, 22.0), TextStyle::Body, color, Align::Center);
             }
         } else {
             c.text(cur, Rect::new(16.0, 0.0, w - 32.0, h), TextStyle::Title, Color::Text, Align::Center);
