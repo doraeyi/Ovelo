@@ -294,8 +294,8 @@ impl Module for Memo {
         }
         for (r, item) in self.items.iter().skip(self.scroll).take(self.rows).enumerate() {
             let y = HEADER_H + r as f32 * ROW_H;
-            // Segoe Fluent Icons：CheckboxCompositeReversed（打勾）、CircleRing（未完成）
-            let (icon, color) = if item.done { ("\u{E73D}", Color::Accent) } else { ("\u{EA3A}", Color::TextDim) };
+            // Segoe Fluent Icons：CompletedSolid（打勾的圓）、CircleRing（未完成的圓）
+            let (icon, color) = if item.done { ("\u{EC61}", Color::Accent) } else { ("\u{EA3A}", Color::TextDim) };
             c.text(icon, Rect::new(PAD, y, CHECK_W, ROW_H), TextStyle::Icon, color, Align::Center);
             let text_color = if item.done { Color::TextDim } else { Color::Text };
             c.text(&item.text, Rect::new(PAD + CHECK_W + 6.0, y, w - 2.0 * PAD - CHECK_W - 6.0, ROW_H), TextStyle::Body, text_color, Align::Leading);
