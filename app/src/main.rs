@@ -1692,7 +1692,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 check(hwnd, (*app).on_fullscreen_notice(lp.0 != 0));
             }
             // 檔案總管重新啟動後，AppBar 註冊會消失，要重新註冊
-            WM_APP_TRAY => match tray::on_event(hwnd, (lp.0 & 0xFFFF) as u32) {
+            WM_APP_TRAY => match tray::on_event(hwnd, (lp.0 & 0xFFFF) as u32, wp.0) {
                 Some(tray::Command::Settings) => tray::open_settings(),
                 Some(tray::Command::OpenConfig) => tray::open_config(),
                 Some(tray::Command::Reload) => check(hwnd, (*app).reload_config()),
