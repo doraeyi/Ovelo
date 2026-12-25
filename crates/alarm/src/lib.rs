@@ -251,8 +251,10 @@ impl Module for Alarm {
         let Size { w, h } = c.size();
         c.fill(Rect::new(0.0, 0.0, w, h), Color::Surface, 14.0);
         let style = if self.next_index.is_some() { TextStyle::Display } else { TextStyle::Title };
-        c.text(&self.big, Rect::new(PAD, 4.0, w - 2.0 * PAD, 50.0), style, Color::Text, Align::Center);
-        c.text(&self.status, Rect::new(PAD, 50.0, w - 2.0 * PAD, 18.0), TextStyle::Small, Color::TextDim, Align::Center);
+        // 沒設時間時下面沒有時間標籤，兩行字往下移到正中間
+        let top = if self.chips.is_empty() { 17.0 } else { 0.0 };
+        c.text(&self.big, Rect::new(PAD, 4.0 + top, w - 2.0 * PAD, 50.0), style, Color::Text, Align::Center);
+        c.text(&self.status, Rect::new(PAD, 50.0 + top, w - 2.0 * PAD, 18.0), TextStyle::Small, Color::TextDim, Align::Center);
         let n = self.chips.len();
         for (i, s) in self.chips.iter().enumerate() {
             let r = logic::chip(i, n);
