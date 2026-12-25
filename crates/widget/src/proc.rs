@@ -190,6 +190,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn skip_line_stops_after_newline_or_at_end() {
+        // 緩衝區很小，換行落在後面幾次讀取才出現
+        let mut r = BufReader::with_capacity(4, &b"xxxxxxxxxxxxx\nnext"[..]);
+        assert!(skip_line(&mut r));
+        let mut rest = String::new();
+        r.read_to_string(&mut rest).unwrap();
+        assert_eq!(rest, "next");
+        assert!(!skip_line(&mut BufReader::with_capacity(4, &b"xxxxxxxxxxxxx"[..])));
+    }
+
+    #[test]
     fn start_failure_says_what_to_fix() {
         let dir = std::env::temp_dir();
         let start = |command: &str| {
@@ -202,16 +213,5 @@ mod tests {
         let why = start(&format!("\"{}\"", script.display()));
         std::fs::remove_file(&script).unwrap();
         assert!(why.starts_with("這不是執行檔") && why.contains("pythonw"), "{why}");
-    }
-
-    #[test]
-    fn skip_line_stops_after_newline_or_at_end() {
-        // 緩衝區很小，換行落在後面幾次讀取才出現
-        let mut r = BufReader::with_capacity(4, &b"xxxxxxxxxxxxx\nnext"[..]);
-        assert!(skip_line(&mut r));
-        let mut rest = String::new();
-        r.read_to_string(&mut rest).unwrap();
-        assert_eq!(rest, "next");
-        assert!(!skip_line(&mut BufReader::with_capacity(4, &b"xxxxxxxxxxxxx"[..])));
     }
 }
