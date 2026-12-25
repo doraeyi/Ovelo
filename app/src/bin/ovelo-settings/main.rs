@@ -357,6 +357,15 @@ impl App {
     }
 }
 
+/// 讓 DWM 不顯示（或恢復顯示）視窗；藏著時照樣能繪製和取得焦點。
+fn cloak(hwnd: HWND, on: bool) {
+    use windows::Win32::Graphics::Dwm::DWMWA_CLOAK;
+    let on = i32::from(on);
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, (&raw const on).cast(), size_of::<i32>() as u32);
+    }
+}
+
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
@@ -568,10 +577,14 @@ fn main() -> Result<()> {
         (*app).theme = (*app).view.theme();
         (*app).set_edit_bg((*app).view.theme().surface);
         (*app).place_edit();
+        // 先讓 DWM 藏著：剛顯示的視窗是一片白，等內容畫好再露出來
+        cloak(hwnd, true);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);
         let _ = ShowWindow(hwnd, SW_SHOW);
 
         let mut msg = MSG::default();
+        let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd);
+        cloak(hwnd, false);
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             // 在名稱輸入框按 Enter：讓它失去焦點，名稱就會存下
             if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_RETURN.0 as usize && msg.hwnd == edit {
