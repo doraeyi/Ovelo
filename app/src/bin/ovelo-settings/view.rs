@@ -356,7 +356,9 @@ impl View {
         let editor_top = y + 48.0;
         let name = Rect::new(area.x, editor_top + 22.0, 220.0, 32.0);
         let swatches = std::array::from_fn(|k| Rect::new(area.x + k as f32 * (SWATCH + 10.0), editor_top + 66.0, SWATCH, SWATCH));
-        let delete = (self.cfg.pages.len() > 1).then(|| Rect::new(area.x + 232.0, editor_top + 22.0, 120.0, 32.0));
+        // 視窗縮小時輸入框讓出寬度，刪除按鈕才不會超出左邊這一欄
+        let name = Rect { w: name.w.min(left_w - 132.0), ..name };
+        let delete = (self.cfg.pages.len() > 1).then(|| Rect::new(name.x + name.w + 12.0, name.y, 120.0, 32.0));
         let px = area.x + area.w - POOL_W;
         // 兩欄、只放名稱（說明在提示裡）：模組加上外掛區塊也放得下
         let pw = (POOL_W - POOL_GAP) / 2.0;
@@ -749,7 +751,7 @@ impl View {
                         c.text("›", next, TextStyle::Body, Color::Text, Align::Center);
                         let custom = if key == "hotkey" { self.cfg.hotkey.as_str() } else { "" };
                         let text = index.map_or(custom, |i| options[i].1);
-                        c.text(text, Rect::new(r.x + 28.0, r.y, r.w - 56.0, r.h), TextStyle::Body, Color::Text, Align::Center);
+                        c.text(text, Rect::new(r.x + 34.0, r.y, r.w - 68.0, r.h), TextStyle::Body, Color::Text, Align::Center);
                     }
                     Control::DashMode { index } => {
                         let prev = Rect::new(r.x, r.y, 28.0, 28.0);
@@ -759,7 +761,7 @@ impl View {
                         c.text("‹", prev, TextStyle::Body, Color::Text, Align::Center);
                         c.text("›", next, TextStyle::Body, Color::Text, Align::Center);
                         let name = if index < self.cfg.pages.len() { self.label(index) } else { String::new() };
-                        c.text(&name, Rect::new(r.x + 28.0, r.y, r.w - 56.0, r.h), TextStyle::Body, Color::Text, Align::Center);
+                        c.text(&name, Rect::new(r.x + 34.0, r.y, r.w - 68.0, r.h), TextStyle::Body, Color::Text, Align::Center);
                     }
                     Control::Themes => {
                         for (k, b) in Self::theme_rects(*r).iter().enumerate() {
@@ -1510,6 +1512,19 @@ fn option_comment(section: &str, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delete_button_stays_inside_the_mode_column() {
+        let mut v = View::load();
+        v.cfg = Config::default();
+        v.cfg.pages = vec![v.cfg.pages[0].clone(); 2];
+        for w in [crate::MIN_WIDTH - 16.0, 960.0, 1000.0, 1600.0] {
+            let m = v.modes_layout(View::area(Size { w, h: 680.0 }));
+            let (card, delete) = (m.cards[0], m.delete.unwrap());
+            assert!(delete.x + delete.w <= card.x + card.w + 0.01, "寬度 {w}：超出模式卡片的右緣");
+            assert!(m.name.w >= 180.0 && m.name.x + m.name.w < delete.x);
+        }
+    }
 
     /// 「瀏海」與「模組選項」頁：同一欄裡，控制項不可以疊到下一個（主題按鈕曾經蓋到強調色）。
     #[test]
