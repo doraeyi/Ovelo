@@ -83,6 +83,9 @@ Ovelo 會在你展開面板、或 Claude 剛回應完時，執行 `claude -p` �
 }
 ```
 
+路徑有空白時要加引號，在 JSON 裡寫成 `"\"D:/My Apps/Ovelo/ovelo-cli.exe\" statusline"`。
+沒有安裝 Git Bash 時，Claude Code 改用 PowerShell 執行，引號前面還要加 `& `。
+
 Claude Code 底部會顯示 `Opus · 5h 23% · 本週 41%`，同時把用量送給 Ovelo。
 
 ## 安全與相容性
