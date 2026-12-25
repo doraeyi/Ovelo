@@ -40,7 +40,7 @@ Ovelo 在螢幕上方放一顆小膠囊，平常安靜地待著，有事情時�
 
 - **幾乎不佔資源**：閒置約 10 MB 記憶體、0% CPU（不輪詢，全部靠系統事件喚醒），執行檔約 2 MB。
 - **快**：約 0.1 秒出現；展開／收合動畫交給 Windows 的合成器（DWM）用 GPU 跑，不掉幀。
-- **不打擾**：全螢幕（看影片、簡報、遊戲）時自動隱藏，期間的通知等你離開全螢幕再整合成一則摘要。
+- **不打擾**：全螢幕（看影片、簡報、遊戲）時自動隱藏，期間的通知等你離開全螢幕再整合成一則摘要。Windows 關掉「動畫效果」時，Ovelo 也不播動畫。
 - **原生**：Rust + Direct2D + DirectComposition，不用網頁引擎、不用 GUI 框架。
 
 想知道和岛仔、Fuyu、Atoll 差在哪，看[和其他 Windows 動態島比較](docs/comparison.md)。
@@ -165,7 +165,7 @@ cargo build --release       # 產出 target\release\ovelo.exe、ovelo-cli.exe、
 
 - **Tiny footprint** – about 10 MB of RAM and 0% CPU when idle (event-driven, no polling); the executable is about 2 MB.
 - **Fast and smooth** – appears in about 0.1 s; expand/collapse animations run on the GPU through DirectComposition and DWM.
-- **Stays out of the way** – hides automatically in full-screen apps, games and presentations, and summarizes notifications afterwards.
+- **Stays out of the way** – hides automatically in full-screen apps, games and presentations, and summarizes notifications afterwards. No animations when Windows "Animation effects" is off.
 - **Native** – Rust, Win32, Direct2D and DirectComposition. No Electron, no webview, no GUI framework.
 
 **Modules**: clock · music / media controls for Spotify, YouTube Music and any SMTC player · synced lyrics from LRCLIB (opt-in, the only module that goes online) · Claude Code usage and completion alerts · notification center (Outlook, Teams, LINE, browsers) · Outlook meetings · to-do memo · clipboard history (text, pinning, skips password-manager content) · file shelf (drag files onto the capsule, drag them out later) · back to it (when a call window closes or you unlock, one click returns you to what you were working on) · countdown timer · alarms · Bluetooth battery levels including AirPods (left, right and case) · window switcher · input-method (IME) indicator · microphone / camera privacy indicator · custom widgets from your own scripts · second-screen dashboard.

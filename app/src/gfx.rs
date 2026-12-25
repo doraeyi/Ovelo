@@ -600,8 +600,11 @@ impl Gfx {
         })
     }
 
-    /// 活動閃兩下（透明度 0.2 ↔ 1），約 0.6 秒，由 DWM 執行。不提交。
+    /// 活動閃兩下（透明度 0.2 ↔ 1），約 0.6 秒，由 DWM 執行。不提交。系統關掉動畫效果時不閃。
     pub fn blink_activity(&self) -> Result<()> {
+        if !crate::spring::motion_on() {
+            return Ok(());
+        }
         let a = &self.activity_blink;
         let (lo, hi, step) = (0.2f32, 1.0f32, 0.15f64);
         let slope = (hi - lo) / step as f32;
@@ -869,6 +872,9 @@ impl Gfx {
         module: &mut dyn Module,
         spring: Option<Spring>,
     ) -> Result<Vec<LayerVisual>> {
+        // 系統關掉動畫效果：零件直接停在動畫結束的樣子，重複播放的（例如旋轉的耳機）也停住
+        let motion = crate::spring::motion_on();
+        let spring = spring.filter(|_| motion);
         let scale = dpi as f32 / 96.0;
         let specs = module.activity_layers().to_vec();
         let mut out = Vec::with_capacity(specs.len());
@@ -885,7 +891,7 @@ impl Gfx {
                     i,
                     (x, y, w, h),
                     frames,
-                    spring.is_some() || looping,
+                    spring.is_some() || (looping && motion),
                 )?);
                 continue;
             }
@@ -1061,6 +1067,7 @@ impl Gfx {
             return Ok(0.0);
         };
         let (from, to) = if show { (c.height_px, 0.0) } else { (0.0, c.height_px) };
+        let spring = if crate::spring::motion_on() { spring } else { Spring::jump() };
         let track = Track { from, to, delay: 0.0, spring };
         track.write_to(&c.slide, 0.0)?;
         let (o0, o1, t) = if show { (0.0f32, 1.0f32, 0.15f64) } else { (1.0, 0.0, 0.2) };
