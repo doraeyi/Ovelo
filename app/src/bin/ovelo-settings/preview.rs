@@ -5,7 +5,7 @@
 //! - 即時活動、標記、卡片都忽略：那些是膠囊上的東西，預覽只畫面板。
 //! - 面板外框與品牌列用和本體相同的 `Layout` 計算位置。
 
-use ovelo_api::{Align, Canvas, Color, Context, Event, Module, Placement, Rect, Resources, Size, TextStyle, Waker};
+use ovelo_api::{Align, Canvas, Color, Context, Event, Module, Placement, Rect, Resources, Size, Table, TextStyle, Value, Waker};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{D2D1_ROUNDED_RECT, ID2D1DeviceContext};
@@ -29,6 +29,8 @@ struct Slot {
 pub struct Preview {
     hwnd: HWND,
     slots: Vec<Slot>,
+    /// 模組目前用的設定；不一樣了就重新套用。
+    applied: Option<Config>,
 }
 
 struct Cx {
@@ -57,9 +59,31 @@ impl Context for Cx {
     fn show_rich_activity(&mut self, _duration_ms: u32, _placement: Placement) {}
 }
 
+/// 模組的設定，但關掉畫面以外的動作：Ovelo 本體已經在做，預覽再做一次就重複了。
+fn quiet_table(cfg: &Config, id: &str) -> Table {
+    let mut t = cfg.module_table(id);
+    let off: &[&str] = match id {
+        // 主動查用量會花額度
+        "claude" => &["probe", "alerts"],
+        // 時間到只由本體響
+        "alarm" => &["sound"],
+        // 不要跟本體搶著連線、暫停音樂或占住音訊通道
+        "bluetooth" => &["auto_connect", "ear_detection", "low_latency"],
+        _ => &[],
+    };
+    for key in off {
+        t.set(key, Value::Bool(false));
+    }
+    // 外掛區塊：只看樣子，不真的啟動外掛程式
+    if id.starts_with("widget-") {
+        t.set("command", Value::Str(String::new()));
+    }
+    t
+}
+
 impl Preview {
     pub fn new(hwnd: HWND) -> Self {
-        Preview { hwnd, slots: Vec::new() }
+        Preview { hwnd, slots: Vec::new(), applied: None }
     }
 
     fn dispatch(&mut self, i: usize, event: Event) -> bool {
@@ -70,25 +94,25 @@ impl Preview {
     }
 
     /// 建立模式裡用到、還沒建立的模組，套用設定並送 `Shown`。
+    /// 設定改過（例如在「模組選項」頁）就重新套用到已經建立的模組。每次繪製都會呼叫，沒改時只比較一次。
     pub fn ensure(&mut self, cfg: &Config) {
+        if self.applied.as_ref() == Some(cfg) {
+            return;
+        }
+        for i in 0..self.slots.len() {
+            let module = &mut self.slots[i].module;
+            let table = quiet_table(cfg, module.id());
+            let _ = module.configure(&table);
+            self.dispatch(i, Event::Shown);
+        }
+        self.applied = Some(cfg.clone());
         for page in &cfg.pages {
             for id in &page.modules {
                 if self.slots.iter().any(|s| s.module.id() == id) {
                     continue;
                 }
                 let Some(mut module) = modules::create(id) else { continue };
-                let table = if id == "claude" {
-                    // 預覽不要主動查用量（會花額度）、不要提醒
-                    ovelo_api::config::parse("probe = false\nalerts = false\n").unwrap_or_else(|_| cfg.module_table(id))
-                } else if id.starts_with("widget-") {
-                    // 外掛區塊：預覽只看樣子，不真的啟動外掛程式（Ovelo 本體已經在跑一份）
-                    let mut t = cfg.module_table(id);
-                    t.set("command", ovelo_api::Value::Str(String::new()));
-                    t
-                } else {
-                    cfg.module_table(id)
-                };
-                let _ = module.configure(&table);
+                let _ = module.configure(&quiet_table(cfg, id));
                 self.slots.push(Slot { module });
                 let i = self.slots.len() - 1;
                 self.dispatch(i, Event::Shown);
@@ -182,5 +206,28 @@ impl Preview {
             }
             dc.SetTransform(&old);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_modules_do_not_act_on_their_own() {
+        let root = ovelo_api::config::parse(
+            "[module.alarm]\ntimes = [\"07:30\"]\nsound = true\n[module.bluetooth]\nauto_connect = true\nlow_battery = 30\n[module.claude]\nprobe = true\n[module.widget-a]\ntitle = \"A\"\ncommand = \"a.exe\"\n",
+        )
+        .unwrap();
+        let cfg = crate::config::from_table(&root).0;
+        let alarm = quiet_table(&cfg, "alarm");
+        assert_eq!(alarm.bool("sound"), Ok(Some(false)));
+        assert_eq!(alarm.str_array("times"), Ok(Some(vec!["07:30"])), "其他設定照舊");
+        let bluetooth = quiet_table(&cfg, "bluetooth");
+        assert_eq!((bluetooth.bool("auto_connect"), bluetooth.int("low_battery")), (Ok(Some(false)), Ok(Some(30))));
+        assert_eq!(bluetooth.bool("low_latency"), Ok(Some(false)), "沒寫在設定檔裡的也要關");
+        assert_eq!(quiet_table(&cfg, "claude").bool("probe"), Ok(Some(false)));
+        let widget = quiet_table(&cfg, "widget-a");
+        assert_eq!((widget.str("title"), widget.str("command")), (Ok(Some("A")), Ok(Some(""))));
     }
 }
