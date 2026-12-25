@@ -128,6 +128,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn output_in_the_system_encoding_is_accepted() {
+        use crate::proc::decode;
+        assert_eq!(decode("晴".as_bytes()).as_deref(), Some("晴"));
+        // 「功」「許」的 Big5 第二個位元組和 `\` 一樣，要先轉碼再解析 JSON
+        if unsafe { windows::Win32::Globalization::GetACP() } == 950 {
+            let line = decode(b"{\"text\": \"\xA5\\\xAF\xE0\xB3\\\xA5i\"}").unwrap();
+            assert_eq!(from_json(&line).unwrap().text.as_deref(), Some("功能許可"));
+        }
+    }
+
+    #[test]
     fn json_line_becomes_partial_update() {
         let u = from_json(r#"{"text": "23°C", "value": 0.4, "color": "danger"}"#).unwrap();
         assert_eq!(u.text.as_deref(), Some("23°C"));
