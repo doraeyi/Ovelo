@@ -10,6 +10,10 @@
 //! - 每次修改都把所有 `[page.*]` 區段重新寫一次（`p1`、`p2`…，顯示名稱放在 `name`），
 //!   其他設定與註解不動。
 
+mod focus;
+
+pub use focus::{Did, Key};
+
 use ovelo_api::{Align, Canvas, Color, Rect, Size, TextStyle, Theme};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::D2D1_ROUNDED_RECT;
@@ -43,7 +47,7 @@ const DRAG_SLOP: f32 = 4.0;
 /// 新模式依序使用的顏色。
 const PALETTE: [u32; 8] = [0x34D399, 0x60A5FA, 0xF472B6, 0xFBBF24, 0xA78BFA, 0xF87171, 0x2DD4BF, 0xE5E7EB];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Page {
     Modes,
     Preview,
@@ -265,6 +269,8 @@ fn may_write(now: &str, seen: &str) -> Result<(), String> {
 }
 
 pub struct View {
+    /// 鍵盤焦點停在什麼上面、當時是第幾個；None = 正在用滑鼠，不畫焦點框（見 focus.rs）。
+    focus: Option<(focus::Stop, usize)>,
     cfg: Config,
     /// 畫面上這份設定是從什麼內容讀來的。
     source: String,
@@ -287,7 +293,7 @@ pub struct View {
 
 impl View {
     pub fn load() -> Self {
-        let mut v = View { cfg: Config::default(), source: String::new(), reloaded: false, errors: Vec::new(), page: Page::Modes, selected: 0, drag: None, monitors: 1, scroll: 0.0, autostart: crate::autostart::enabled(), claude: crate::claude_link::Status::NotConnected };
+        let mut v = View { focus: None, cfg: Config::default(), source: String::new(), reloaded: false, errors: Vec::new(), page: Page::Modes, selected: 0, drag: None, monitors: 1, scroll: 0.0, autostart: crate::autostart::enabled(), claude: crate::claude_link::Status::NotConnected };
         v.reload();
         v
     }
@@ -437,9 +443,13 @@ impl View {
             Page::Capsule => self.draw_capsule(c, area),
             Page::About => self.draw_about(c, area),
         }
+        let bottom = Rect::new(area.x, h - 28.0, area.w, 20.0);
         if let Some(e) = self.errors.first() {
-            c.text(e, Rect::new(area.x, h - 28.0, area.w, 20.0), TextStyle::Small, Color::Danger, Align::Leading);
+            c.text(e, bottom, TextStyle::Small, Color::Danger, Align::Leading);
+        } else if let Some(hint) = self.key_hint() {
+            c.text(hint, bottom, TextStyle::Small, Color::TextDim, Align::Leading);
         }
+        self.draw_focus(c);
     }
 
     fn draw_sidebar(&self, c: &mut Canvas, h: f32) {
@@ -670,7 +680,7 @@ impl View {
         CapsuleLayout { sections }
     }
 
-    /// 主題按鈕（2×2）。
+    /// 主題按鈕（兩欄三列）。
     fn theme_rects(r: Rect) -> [Rect; 6] {
         let w = (r.w - 10.0) / 2.0;
         std::array::from_fn(|k| Rect::new(r.x + (k % 2) as f32 * (w + 10.0), r.y + (k / 2) as f32 * 40.0, w, 32.0))
@@ -964,6 +974,11 @@ impl View {
         self.scroll != old
     }
 
+    /// 會捲動的頁面看得到的上下範圍；捲到外面的東西不畫也不接受點擊。
+    fn scroll_range(area: Rect) -> (f32, f32) {
+        (area.y + 60.0, area.y + area.h)
+    }
+
     fn tab_rects(&self, area: Rect) -> Vec<Rect> {
         (0..self.cfg.pages.len()).map(|i| Rect::new(area.x + i as f32 * (TAB_W + 8.0), area.y + 64.0, TAB_W, TAB_H)).collect()
     }
@@ -1195,6 +1210,10 @@ impl View {
             return false;
         }
         let area = Self::area(size);
+        let (top, bottom) = Self::scroll_range(area);
+        if matches!(self.page, Page::Capsule | Page::Options) && !(top..bottom).contains(&y) {
+            return false;
+        }
         match self.page {
             Page::About => {
                 if Self::autostart_rect(area).contains(x, y) {
@@ -1215,9 +1234,6 @@ impl View {
             }
             Page::Capsule => self.click_capsule(x, y, area),
             Page::Options => {
-                if y < area.y + 60.0 {
-                    return false;
-                }
                 let l = self.options_layout(area);
                 self.click_cards(x, y, &l)
             }
@@ -1275,6 +1291,10 @@ impl View {
         true
     }
 
+    fn full_message(&self, page: usize) -> String {
+        format!("「{}」已經有 {MAX_MODULES} 個模組，先移除一個再加入", self.label(page))
+    }
+
     fn drop_item(&mut self, item: Item, x: f32, y: f32, size: Size) {
         let l = self.modes_layout(Self::area(size));
         let target = l.cards.iter().position(|r| r.contains(x, y));
@@ -1294,7 +1314,7 @@ impl View {
             list.retain(|m| *m != id);
             if list.len() >= MAX_MODULES {
                 // 已經滿了：不加入（從別的模式拖來的也放回原處，不寫檔）
-                self.errors = vec![format!("「{}」已經有 {MAX_MODULES} 個模組，先移除一個再加入", self.label(t))];
+                self.errors = vec![self.full_message(t)];
                 return;
             }
             // 依游標位置插入：數有幾個小膠囊的中心在游標左邊
