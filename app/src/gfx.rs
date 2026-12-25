@@ -37,7 +37,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::core::{Interface, Result};
 
-use crate::layout::{Layout, Shape};
+use crate::layout::{Layout, NOTICE_PAD, Shape};
 use crate::spring::{Spring, Track};
 use crate::trace;
 
@@ -586,18 +586,25 @@ impl Gfx {
         };
         let size = self.activity.size;
         let right = self.activity_right;
+        let inset = if prominent { l.notice_inset() } else { 0.0 };
         self.with_canvas(&surface, l, size, |c| {
-            c.fill(Rect::new(0.0, 0.0, size.w, size.h), Color::Background, 0.0);
+            // 右邊讓出來的地方保持透明，才看得到底下的圖釘
+            unsafe { c.d2d().Clear(Some(&windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F::default())) };
+            let cover = if inset > 0.0 { size.w - inset - NOTICE_PAD } else { size.w };
+            c.fill(Rect::new(0.0, 0.0, cover, size.h), Color::Background, 0.0);
             if prominent {
-                let (x, y, h) = (6.0, 4.0, size.h - 8.0);
-                let w = size.w - 12.0;
+                let (x, y, h) = (NOTICE_PAD + inset, 4.0, size.h - 8.0);
+                let w = size.w - 2.0 * x;
                 c.fill(Rect::new(x, y, w, h), dot, h / 2.0);
                 c.fill(Rect::new(x + 1.5, y + 1.5, w - 3.0, h - 3.0), Color::Surface, (h - 3.0) / 2.0);
             }
             let d = 7.0;
-            c.fill(Rect::new(16.0, (size.h - d) / 2.0, d, d), dot, d / 2.0);
-            c.text(text, Rect::new(32.0, 0.0, size.w - 32.0 - right, size.h), TextStyle::Label, Color::Text, Align::Leading);
-        })
+            c.fill(Rect::new(16.0 + inset, (size.h - d) / 2.0, d, d), dot, d / 2.0);
+            let w = size.w - 2.0 * inset - 32.0 - right;
+            c.text(text, Rect::new(32.0 + inset, 0.0, w, size.h), TextStyle::Label, Color::Text, Align::Leading);
+        })?;
+        self.badge_x.1 = l.to_px(l.badge_in_activity_dip()).0 - (inset * l.scale).round();
+        self.move_badge()
     }
 
     /// 活動閃兩下（透明度 0.2 ↔ 1），約 0.6 秒，由 DWM 執行。不提交。
