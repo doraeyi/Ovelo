@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 
 use ovelo_api::Waker;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Globalization::{CP_ACP, MB_ERR_INVALID_CHARS, MultiByteToWideChar};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JobObjectExtendedLimitInformation, SetInformationJobObject,
@@ -130,6 +131,18 @@ fn deliver(shared: &Shared, waker: Waker, f: impl FnOnce(&mut Inbox)) {
     }
 }
 
+/// 一行輸出的文字。不是 UTF-8 時用系統的編碼（繁體中文 Windows 是 Big5）讀：
+/// Python 印到 pipe 時預設就是系統的編碼，不處理的話中文外掛會一直停在「等待外掛輸出…」。
+pub fn decode(line: &[u8]) -> Option<std::borrow::Cow<'_, str>> {
+    if let Ok(s) = std::str::from_utf8(line) {
+        return Some(s.into());
+    }
+    // 每個位元組最多變成一個 UTF-16 單元
+    let mut wide = vec![0u16; line.len()];
+    let n = unsafe { MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, line, Some(&mut wide)) };
+    (n > 0).then(|| String::from_utf16_lossy(&wide[..n as usize]).into())
+}
+
 /// 丟掉到換行為止的內容。邊讀邊丟、不留在記憶體：外掛可能永遠不換行。讀到結尾時回傳 false。
 fn skip_line(reader: &mut impl BufRead) -> bool {
     loop {
@@ -161,8 +174,8 @@ fn read_loop(mut child: Child, stdout: impl Read, shared: &Shared, waker: Waker)
                 }
             }
             Ok(_) => {
-                let Ok(text) = std::str::from_utf8(&line) else { continue };
-                if let Some(u) = logic::from_json(text).filter(|u| !u.is_empty()) {
+                let Some(text) = decode(&line) else { continue };
+                if let Some(u) = logic::from_json(&text).filter(|u| !u.is_empty()) {
                     deliver(shared, waker, |inbox| inbox.update.merge(u));
                 }
             }
