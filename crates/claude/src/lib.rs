@@ -268,7 +268,7 @@ impl ClaudeUsage {
         }
         match self.status {
             Status::NeedsLogin => {
-                self.header.push_str("請在終端機執行 claude /login");
+                self.header.push_str("終端機執行 claude /login");
                 return;
             }
             Status::Failed => {
@@ -385,7 +385,7 @@ impl Module for ClaudeUsage {
             c.text(msg, Rect::new(14.0, 40.0, w - 28.0, 24.0), TextStyle::Small, header_color, Align::Leading);
             return;
         }
-        c.text(&self.header, Rect::new(84.0, 8.0, w - 98.0, 22.0), TextStyle::Small, header_color, Align::Trailing);
+        c.text(&self.header, Rect::new(64.0, 8.0, w - 78.0, 22.0), TextStyle::Small, header_color, Align::Trailing);
         Self::row(c, 36.0, "5 小時", self.five, &self.five_text, FIVE_ALERTS[0]);
         Self::row(c, 62.0, "本週", self.week, &self.week_text, WEEK_ALERTS[0]);
     }
