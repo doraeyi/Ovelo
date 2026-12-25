@@ -137,18 +137,20 @@ const TAB_W: f32 = 140.0;
 const TAB_H: f32 = 34.0;
 
 /// 瀏海頁：主題（背景、卡片、文字、次要文字、邊框）；強調色另外選。
-const THEMES: [(&str, [u32; 5]); 4] = [
+const THEMES: [(&str, [u32; 5]); 6] = [
     ("預設", [0x0E0E12, 0x1C1C22, 0xF4F4F6, 0x9A9AA6, 0x34343E]),
     ("純黑", [0x000000, 0x141416, 0xF4F4F6, 0x8E8E96, 0x2A2A2E]),
     ("石墨", [0x1A1B1E, 0x26282C, 0xEDEDF0, 0xA0A2A8, 0x3A3C42]),
     ("午夜藍", [0x0B1220, 0x16213A, 0xE8EEF8, 0x93A3BF, 0x2A3A5C]),
+    ("亮白", [0xF0F0F3, 0xFFFFFF, 0x1C1C21, 0x5C5C68, 0xCFCFD6]),
+    ("米白", [0xEFEAE0, 0xFBF8F2, 0x2B261F, 0x665D50, 0xD3CABA]),
 ];
 const THEME_KEYS: [&str; 5] = ["background", "surface", "text", "text_dim", "border"];
 /// 瀏海頁的卡片：標題列高度、每一列高度。
 const SEC_TITLE: f32 = 48.0;
 const ROW: f32 = 44.0;
-/// 主題那一列：上面 30 是標題，下面 2×2 的按鈕（每個 32 高、間隔 8），再留一點空隙。
-const THEMES_H: f32 = 30.0 + 2.0 * 32.0 + 8.0 + 6.0;
+/// 主題那一列：上面 30 是標題，下面兩欄三列的按鈕（每個 32 高、間隔 8），再留一點空隙。前四個深色、最後一列淺色。
+const THEMES_H: f32 = 30.0 + 3.0 * 32.0 + 2.0 * 8.0 + 6.0;
 
 /// 輸入框正在編輯的東西。主程式用它判斷要不要重設輸入框的內容。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -334,6 +336,16 @@ impl View {
         self.cfg.pages[i].color.unwrap_or(self.cfg.theme.accent)
     }
 
+    /// 畫在畫面上的模式顏色：和本體的點點一樣，淺色主題時調暗。
+    fn shown_color(&self, i: usize) -> u32 {
+        self.cfg.theme.readable(self.color(i))
+    }
+
+    /// 選取外框的顏色，和 `Color::Accent` 畫出來的一樣。
+    fn accent(&self) -> u32 {
+        self.cfg.theme.readable(self.cfg.theme.accent)
+    }
+
     // ── 版面 ──────────────────────────────────────────────
 
     fn modes_layout(&self, area: Rect) -> ModesLayout {
@@ -460,9 +472,9 @@ impl View {
         for (i, card) in l.cards.iter().enumerate() {
             c.fill(*card, Color::Surface, 12.0);
             if i == self.selected || target == Some(i) {
-                stroke_rgb(c, *card, self.cfg.theme.accent, 12.0, if target == Some(i) { 2.0 } else { 1.0 });
+                stroke_rgb(c, *card, self.accent(), 12.0, if target == Some(i) { 2.0 } else { 1.0 });
             }
-            fill_rgb(c, Rect::new(card.x + 18.0, card.y + 17.0, 12.0, 12.0), self.color(i), 6.0);
+            fill_rgb(c, Rect::new(card.x + 18.0, card.y + 17.0, 12.0, 12.0), self.shown_color(i), 6.0);
             let label = self.label(i);
             c.text(&label, Rect::new(card.x + 40.0, card.y + 10.0, card.w - 110.0, 24.0), TextStyle::Label, Color::Text, Align::Leading);
             let modules = &self.cfg.pages[i].modules;
@@ -491,7 +503,7 @@ impl View {
             c.fill(l.name, Color::Surface, 6.0);
             let current = self.color(self.selected);
             for (k, r) in l.swatches.iter().enumerate() {
-                fill_rgb(c, *r, PALETTE[k], SWATCH / 2.0);
+                swatch(c, *r, PALETTE[k], self.cfg.theme.background, self.cfg.theme.border);
                 if PALETTE[k] == current {
                     stroke_rgb(c, Rect::new(r.x - 3.0, r.y - 3.0, r.w + 6.0, r.h + 6.0), self.cfg.theme.text, (SWATCH + 6.0) / 2.0, 1.5);
                 }
@@ -659,7 +671,7 @@ impl View {
     }
 
     /// 主題按鈕（2×2）。
-    fn theme_rects(r: Rect) -> [Rect; 4] {
+    fn theme_rects(r: Rect) -> [Rect; 6] {
         let w = (r.w - 10.0) / 2.0;
         std::array::from_fn(|k| Rect::new(r.x + (k % 2) as f32 * (w + 10.0), r.y + (k / 2) as f32 * 40.0, w, 32.0))
     }
@@ -766,7 +778,7 @@ impl View {
                             let (name, colors) = THEMES[k];
                             fill_rgb(c, *b, colors[0], 8.0);
                             let selected = colors[0] == t.background && colors[1] == t.surface;
-                            stroke_rgb(c, *b, if selected { t.accent } else { colors[4] }, 8.0, if selected { 2.0 } else { 1.0 });
+                            stroke_rgb(c, *b, if selected { self.accent() } else { colors[4] }, 8.0, if selected { 2.0 } else { 1.0 });
                             // 用主題自己的卡片色、文字色畫兩個小圓點，看得出整體感覺
                             fill_rgb(c, Rect::new(b.x + 12.0, b.y + 10.0, 12.0, 12.0), colors[1], 6.0);
                             fill_rgb(c, Rect::new(b.x + 28.0, b.y + 10.0, 12.0, 12.0), colors[2], 6.0);
@@ -776,7 +788,7 @@ impl View {
                     Control::Accent => {
                         for (k, color) in PALETTE.iter().enumerate() {
                             let s = Rect::new(r.x + k as f32 * 26.0, r.y, 20.0, 20.0);
-                            fill_rgb(c, s, *color, 10.0);
+                            swatch(c, s, *color, t.surface, t.border);
                             if *color == t.accent {
                                 stroke_rgb(c, Rect::new(s.x - 3.0, s.y - 3.0, 26.0, 26.0), t.text, 13.0, 1.5);
                             }
@@ -963,9 +975,9 @@ impl View {
             let selected = i == self.selected;
             c.fill(r, if selected { Color::Surface } else { Color::Background }, 8.0);
             if selected {
-                stroke_rgb(c, r, self.cfg.theme.accent, 8.0, 1.0);
+                stroke_rgb(c, r, self.accent(), 8.0, 1.0);
             }
-            fill_rgb(c, Rect::new(r.x + 14.0, r.y + (r.h - 10.0) / 2.0, 10.0, 10.0), self.color(i), 5.0);
+            fill_rgb(c, Rect::new(r.x + 14.0, r.y + (r.h - 10.0) / 2.0, 10.0, 10.0), self.shown_color(i), 5.0);
             let label = self.label(i);
             let color = if selected { Color::Text } else { Color::TextDim };
             c.text(&label, Rect::new(r.x + 32.0, r.y, r.w - 40.0, r.h), TextStyle::Body, color, Align::Leading);
@@ -1434,6 +1446,14 @@ fn fill_rgb(c: &mut Canvas, r: Rect, rgb: u32, radius: f32) {
     }
 }
 
+/// 圓形色票。顏色和底色太接近（淺灰放在白底上）時加一圈細框，才看得到。
+fn swatch(c: &mut Canvas, r: Rect, rgb: u32, under: u32, border: u32) {
+    fill_rgb(c, r, rgb, r.w / 2.0);
+    if ovelo_api::contrast(rgb, under) < 1.3 {
+        stroke_rgb(c, r, border, r.w / 2.0, 1.0);
+    }
+}
+
 /// 圓角矩形外框。
 fn stroke_rgb(c: &mut Canvas, r: Rect, rgb: u32, radius: f32, width: f32) {
     let rr = rounded(c, Rect::new(r.x + width / 2.0, r.y + width / 2.0, r.w - width, r.h - width), radius);
@@ -1646,11 +1666,25 @@ mod tests {
 
     #[test]
     fn theme_names_stay_readable() {
-        let light = (0x1A1A1E, 0xF4F4F6);
         for (name, colors) in THEMES {
-            assert_eq!(readable_on(colors[0], light.0, light.1), Color::Background, "淺色配色：{name}");
-            for (_, own) in THEMES {
-                assert_eq!(readable_on(colors[0], own[2], own[0]), Color::Text, "深色配色：{name}");
+            for (own_name, own) in THEMES {
+                let picked = if readable_on(colors[0], own[2], own[0]) == Color::Text { own[2] } else { own[0] };
+                assert!(ovelo_api::contrast(picked, colors[0]) >= 4.5, "目前是「{own_name}」時，看不清楚「{name}」");
+            }
+        }
+    }
+
+    #[test]
+    fn every_theme_is_readable_with_every_accent() {
+        for (name, [background, surface, text, text_dim, border]) in THEMES {
+            let t = Theme { background, surface, text, text_dim, border, ..Theme::default() };
+            let least = |c: u32| ovelo_api::contrast(c, background).min(ovelo_api::contrast(c, surface));
+            assert!(least(text) >= 7.0 && least(text_dim) >= 4.5, "{name}：文字");
+            for c in PALETTE.into_iter().chain([t.danger]) {
+                assert!(least(t.readable(c)) >= 4.5, "{name}：{c:06X} 變成 {:06X}", t.readable(c));
+                if !t.is_light() {
+                    assert_eq!(t.readable(c), c, "{name}：深色主題不改顏色");
+                }
             }
         }
     }

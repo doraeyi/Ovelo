@@ -155,7 +155,7 @@ impl Preview {
                 let n = cfg.pages.len().clamp(1, crate::config::MAX_PAGES);
                 for i in 0..n {
                     let d = l.dot_dip(i);
-                    let mut rgba = ovelo_api::rgb(cfg.pages.get(i).and_then(|p| p.color).unwrap_or(cfg.theme.accent));
+                    let mut rgba = ovelo_api::rgb(cfg.theme.readable(cfg.pages.get(i).and_then(|p| p.color).unwrap_or(cfg.theme.accent)));
                     if i != page {
                         rgba.a = 0.35;
                     }
