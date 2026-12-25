@@ -778,7 +778,7 @@ impl Gfx {
             }
             if empty {
                 c.text(
-                    "沒有啟用任何模組：在設定檔的 [modules] enabled 加入模組",
+                    "這個模式還沒有模組：按右上角的齒輪，把模組拖進來",
                     content,
                     TextStyle::Small,
                     Color::TextDim,
