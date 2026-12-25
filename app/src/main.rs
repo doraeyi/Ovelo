@@ -842,13 +842,20 @@ impl App {
             return self.flush();
         };
         let (w, h) = (key.1.right - key.1.left, key.1.bottom - key.1.top);
-        let plan = dashboard::plan(w, h, key.2, &key.0);
+        // 模式裡沒有模組：整個螢幕只有底色會像壞掉，在中間說明怎麼加
+        let empty = tokens.is_empty();
+        let plan = dashboard::plan(w, h, key.2, if empty { &[dashboard::HINT] } else { &key.0 });
         let hwnd = dashboard::create(key.1, self.hwnd, WM_APP_DASH_CLICK, WM_APP_DASH_WHEEL)?;
         if let Err(e) = self.gfx.open_dash(hwnd, (w, h), key.3.background, plan.dpi, &plan.rects) {
             dashboard::destroy(hwnd);
             return Err(e);
         }
-        self.dash = Some(Dash { hwnd, dpi: plan.dpi, rects: plan.rects, tokens: tokens.clone(), key });
+        // 說明文字不能點：`rects` 要和 `tokens` 一一對應
+        let rects = if empty { Vec::new() } else { plan.rects };
+        self.dash = Some(Dash { hwnd, dpi: plan.dpi, rects, tokens: tokens.clone(), key });
+        if empty {
+            self.gfx.draw_dash_hint()?;
+        }
         self.release_dash_modules(&old_tokens, &tokens);
         for t in &tokens {
             if let Some(i) = self.slots.iter().position(|s| s.token == *t) {

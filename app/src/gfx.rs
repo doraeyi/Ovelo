@@ -1159,6 +1159,18 @@ impl Gfx {
         })
     }
 
+    /// 儀表板的模式裡沒有模組時的說明（畫在唯一的一塊 surface 上，不提交）。
+    pub fn draw_dash_hint(&mut self) -> Result<()> {
+        let Some((surface, size, dpi)) = self.dash.as_ref().and_then(|d| d.slots.first().map(|(s, z)| (s.clone(), *z, d.dpi))) else {
+            return Ok(());
+        };
+        self.with_canvas_dpi(&surface, dpi, size, |c| {
+            let all = Rect::new(0.0, 0.0, size.w, size.h);
+            c.fill(all, Color::Background, 0.0);
+            c.text("這個模式還沒有模組：到設定視窗的「模式」頁，把模組拖進來", all, TextStyle::Body, Color::TextDim, Align::Center);
+        })
+    }
+
     /// 拿掉儀表板的合成內容並釋放 surface（不提交；之後由呼叫端銷毀視窗）。
     pub fn close_dash(&mut self) {
         if let Some(d) = self.dash.take() {
