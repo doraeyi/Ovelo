@@ -123,6 +123,9 @@ pub const fn rgb(c: u32) -> D2D1_COLOR_F {
 /// [`Canvas::ring`] 一整圈分成幾段。64 段在 40 DIP 的圓環上看不出折角。
 pub const RING_SEGMENTS: u32 = 64;
 
+/// 一行文字最多畫前面幾個 UTF-16 單元；最寬的面板用最小的字也放不下這麼多。
+const MAX_TEXT: usize = 1024;
+
 /// 核心預先建立的繪圖資源。文字樣式以 DIP 定義，與 DPI 無關，只建一次；brush 隨主題重建。
 pub struct Resources {
     brushes: [ID2D1SolidColorBrush; 6],
@@ -261,7 +264,8 @@ impl<'a> Canvas<'a> {
     /// 文字裡有 U+FE0E（文字樣式選擇符）時整行用單色，介面自己的圖示（例如計時器的 ⏱）才會和其他圖示一致。
     pub fn text(&mut self, s: &str, r: Rect, style: TextStyle, color: Color, align: Align) {
         self.scratch.clear();
-        self.scratch.extend(s.encode_utf16());
+        // 只有一行，後面的看不到；整段都排版的話，貼上一萬字就要十幾毫秒
+        self.scratch.extend(s.encode_utf16().take(MAX_TEXT));
         // 字型本身不理會 U+FE0E，要自己關掉彩色
         let options = if self.scratch.contains(&0xFE0E) {
             D2D1_DRAW_TEXT_OPTIONS_CLIP

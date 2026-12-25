@@ -19,6 +19,9 @@ windows::core::link!("uxtheme.dll" "system" fn SetWindowTheme(hwnd: HWND, app: P
 /// 停留多久才顯示。
 pub const DELAY_MS: u32 = 450;
 
+/// 最多顯示幾個字：再長會蓋住一大片畫面，幾千字時 Windows 乾脆不顯示。
+const MAX_CHARS: usize = 300;
+
 // commctrl.h；windows crate 要開 Win32_UI_Controls 才有，這裡只用到幾個
 const TTS_ALWAYSTIP: u32 = 0x01;
 const TTS_NOPREFIX: u32 = 0x02;
@@ -71,12 +74,17 @@ impl Tooltip {
     /// （有文字就 [`DELAY_MS`] 後呼叫 [`Tooltip::show_at`]，沒有就停掉計時器）。
     pub fn hover(&mut self, text: Option<&str>) -> bool {
         let text = text.unwrap_or("");
-        if text == self.text {
+        let (text, more) = match text.char_indices().nth(MAX_CHARS) {
+            Some((end, _)) => (&text[..end], "…"),
+            None => (text, ""),
+        };
+        if self.text.strip_suffix(more) == Some(text) {
             return false;
         }
         self.hide();
         self.text.clear();
         self.text.push_str(text);
+        self.text.push_str(more);
         true
     }
 
@@ -191,7 +199,22 @@ impl Drop for Tooltip {
 
 #[cfg(test)]
 mod tests {
-    use super::is_dark;
+    use super::{MAX_CHARS, Tooltip, is_dark};
+    use windows::Win32::Foundation::HWND;
+
+    #[test]
+    fn long_text_is_cut_and_only_new_text_restarts_the_delay() {
+        let mut tip = Tooltip::new(HWND::default());
+        let long = "字".repeat(MAX_CHARS + 1);
+        assert!(tip.hover(Some(&long)) && !tip.hover(Some(&long)));
+        assert_eq!(tip.current().chars().count(), MAX_CHARS + 1);
+        assert!(tip.current().ends_with("字…"));
+        let fits = &long[..long.len() - "字".len()];
+        assert!(tip.hover(Some(fits)) && !tip.hover(Some(fits)));
+        assert_eq!(tip.current(), fits);
+        assert!(tip.hover(None) && !tip.hover(None));
+        assert!(!tip.pending());
+    }
 
     #[test]
     fn dark_and_light_backgrounds() {
