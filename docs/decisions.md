@@ -778,7 +778,7 @@ CLAUDE.md 第 3 節已加入「設定視窗」一段（使用者同意）。
 - 核心只加了一個最小的介面 `Context::backdrop()`：每個模組區塊多一個空的底層 visual（在模組自己的 surface 下面、核心卡片上面），位置與圓角裁切由核心設定，只在面板上看得到時交給模組。沒有內容時不佔記憶體。擷取的程式全部在 `crates/lyrics/src/capture.rs`，核心不知道有擷取這件事。
 - 擷取的每一格由系統執行緒池回呼，在 GPU 上複製到 composition swap chain 再 Present，不經 CPU、不碰主執行緒；Windows 11 24H2 以上用 `MinUpdateInterval` 限制每秒 30 格。
 - 找視窗：用 SMTC 的 `SourceAppUserModelId` 對應行程的執行檔名（Chrome、MSEdge、Spotify.exe…），同一個行程有好幾個視窗時優先挑標題含曲名的。最小化或找不到就改用封面縮圖（WIC 解碼、裁成卡片比例）。
-- 歌詞上面疊一層 50% 的面板底色遮罩，讓字看得清楚。
+- 歌詞上面疊一層 60% 的面板底色遮罩，讓字看得清楚（原本 50%，遇到白色畫面對比只有約 3）。下一行歌詞在有背景時用主要文字的顏色，次要的灰色在亮的畫面上幾乎看不見。
 - 預設關閉（`[module.lyrics] video = false`），設定視窗「模組選項」有開關。
 
 **為什麼違背「繪圖裝置用 WARP」的預設**：Windows.Graphics.Capture 的畫面是 GPU 上的貼圖，用 WARP 等於每格都在 CPU 上複製整個視窗，違反效能第一的原則。所以**只在擷取期間**另外建一個 D3D11 硬體裝置，停止擷取時跟 frame pool、swap chain 一起釋放；核心的繪圖裝置仍然是 WARP，不受影響。
