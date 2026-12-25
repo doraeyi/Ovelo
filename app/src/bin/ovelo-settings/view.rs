@@ -99,16 +99,16 @@ const MODULE_OPTIONS: &[ModuleOptions] = &[
     (
         "notifications",
         &[
-            ("rows", "最多顯示幾則", Opt::Int(4, 1, 6, 1)),
+            ("rows", "至少顯示幾則", Opt::Int(4, 1, 6, 1)),
             ("announce", "外部程式的通知顯示即時活動", Opt::Bool(true)),
             ("line", "LINE 新訊息提示", Opt::Bool(true)),
         ],
     ),
-    ("memo", &[("rows", "一次顯示幾項", Opt::Int(4, 2, 8, 1))]),
-    ("clipboard", &[("rows", "一次顯示幾則", Opt::Int(5, 2, 8, 1)), ("persist", "加密存到磁碟", Opt::Bool(false))]),
-    ("shelf", &[("rows", "一次顯示幾個", Opt::Int(4, 2, 6, 1))]),
-    ("resume", &[("cue", "通話結束、解鎖後提醒", Opt::Bool(true)), ("rows", "一次顯示幾個", Opt::Int(4, 2, 6, 1))]),
-    ("outlook", &[("rows", "顯示幾個會議", Opt::Int(3, 1, 5, 1))]),
+    ("memo", &[("rows", "至少顯示幾項", Opt::Int(4, 2, 8, 1))]),
+    ("clipboard", &[("rows", "至少顯示幾則", Opt::Int(5, 2, 8, 1)), ("persist", "加密存到磁碟", Opt::Bool(false))]),
+    ("shelf", &[("rows", "至少顯示幾個", Opt::Int(4, 2, 6, 1))]),
+    ("resume", &[("cue", "通話結束、解鎖後提醒", Opt::Bool(true)), ("rows", "至少顯示幾個", Opt::Int(4, 2, 6, 1))]),
+    ("outlook", &[("rows", "至少顯示幾個會議", Opt::Int(3, 1, 5, 1))]),
     (
         "bluetooth",
         &[

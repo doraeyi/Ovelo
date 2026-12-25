@@ -177,6 +177,7 @@ impl Preview {
             }
             for (n, &i) in idx.iter().enumerate() {
                 let r = l.slots[n];
+                self.slots[i].module.set_height(r.h);
                 let mut mc = Canvas::new(dc, res, r.x, r.y, Size { w: r.w, h: r.h }, &mut scratch);
                 self.slots[i].module.draw(&mut mc);
             }

@@ -12,9 +12,11 @@
 mod canvas;
 pub mod config;
 pub mod json;
+mod list;
 
 pub use canvas::{Align, Canvas, Color, Image, RING_SEGMENTS, Rect, Resources, Size, TextStyle, Theme, rgb};
 pub use config::{Table, Value};
+pub use list::ListView;
 
 use std::path::PathBuf;
 
@@ -251,6 +253,11 @@ pub trait Module {
     fn fill_card(&self) -> bool {
         false
     }
+
+    /// 這個區塊實際多高（DIP）。撐滿卡片的清單用它決定顯示幾列（見 [`ListView`]）。預設忽略。
+    /// 核心在畫、點擊、滾輪、提示與拖曳之前都會呼叫：同一個模組同時在面板和儀表板上時，兩邊的高度可能不同。
+    /// 呼叫很頻繁，只記下數字，不要做其他事。
+    fn set_height(&mut self, _height: f32) {}
 
     /// 畫出模組內容。背景是透明的，模組自己畫卡片底（`Color::Surface`、圓角 14）；
     /// 核心會在底下畫一張同色、同寬、和同列最高模組等高的卡片。座標原點是模組左上角（DIP）。

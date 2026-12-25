@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
-use ovelo_api::{Align, Canvas, Color, Context, Event, Module, Rect, Size, Table, TextStyle};
+use ovelo_api::{Align, Canvas, Color, Context, Event, ListView, Module, Rect, Size, Table, TextStyle};
 
 use logic::{HEADER_H, Hit, ICON_W, List, MAX_ITEMS, PAD, ROW_H, Status, W, buttons, clear_button, hit};
 use worker::Out;
@@ -26,9 +26,7 @@ const ICON_REMOVE: &str = "\u{E711}";
 
 pub struct Shelf {
     list: List,
-    rows: usize,
-    scroll: usize,
-    wheel_acc: f32,
+    view: ListView,
     header: String,
     /// 有人拖著檔案停在面板上：畫醒目的框。
     hover: bool,
@@ -51,9 +49,7 @@ impl Shelf {
         let (tx, rx) = channel();
         let mut s = Shelf {
             list: List::default(),
-            rows: DEFAULT_ROWS,
-            scroll: 0,
-            wheel_acc: 0.0,
+            view: ListView::new(DEFAULT_ROWS),
             header: String::with_capacity(32),
             hover: false,
             visible: false,
@@ -65,17 +61,18 @@ impl Shelf {
         s
     }
 
-    fn max_scroll(&self) -> usize {
-        self.list.items().len().saturating_sub(self.rows)
+    /// 畫面上第一列是第幾個。
+    fn first(&self) -> usize {
+        self.view.first(self.list.items().len())
     }
 
     fn visible_rows(&self) -> usize {
-        self.list.items().len().saturating_sub(self.scroll).min(self.rows)
+        self.view.visible(self.list.items().len())
     }
 
     /// 清單改變後更新標題與捲動位置。
     fn refresh(&mut self) {
-        self.scroll = self.scroll.min(self.max_scroll());
+        self.view.clamp(self.list.items().len());
         self.header.clear();
         self.header.push_str("置物架");
         let n = self.list.items().len();
@@ -98,7 +95,7 @@ impl Shelf {
             return;
         }
         let added = self.list.add(files);
-        self.scroll = 0;
+        self.view.reset();
         self.refresh();
         // 只檢查剛放下的，不等可能卡住的整份檢查
         let new = self.list.items()[..added.kept].iter().map(|i| (i.id, i.path.clone())).collect();
@@ -128,7 +125,7 @@ impl Shelf {
     fn click(&mut self, x: f32, y: f32, cx: &mut dyn Context) {
         match hit(x, y, self.visible_rows()) {
             Some(Hit::Open(r)) => {
-                let Some(item) = self.list.items().get(self.scroll + r) else { return };
+                let Some(item) = self.list.items().get(self.first() + r) else { return };
                 if item.status == Status::Missing {
                     cx.show_activity("原檔不存在，可能被搬走或刪除了", Color::Danger, 2500);
                 } else {
@@ -136,11 +133,11 @@ impl Shelf {
                 }
             }
             Some(Hit::Reveal(r)) => {
-                let Some(item) = self.list.items().get(self.scroll + r) else { return };
+                let Some(item) = self.list.items().get(self.first() + r) else { return };
                 worker::reveal(item.path.clone(), self.tx.clone(), cx.waker());
             }
             Some(Hit::Remove(r)) => {
-                self.list.remove(self.scroll + r);
+                self.list.remove(self.first() + r);
                 self.refresh();
                 cx.request_redraw();
             }
@@ -159,8 +156,13 @@ impl Module for Shelf {
         "shelf"
     }
 
-    fn anchor_top(&self) -> bool {
+    /// 隔壁的模組比較高時撐滿卡片，多顯示幾列。
+    fn fill_card(&self) -> bool {
         true
+    }
+
+    fn set_height(&mut self, height: f32) {
+        self.view.fit(height - logic::height(0), ROW_H);
     }
 
     fn accepts_files(&self) -> bool {
@@ -172,7 +174,7 @@ impl Module for Shelf {
             Some(Hit::Open(r)) => self
                 .list
                 .items()
-                .get(self.scroll + r)
+                .get(self.first() + r)
                 .filter(|i| i.status != Status::Missing)
                 .map(|i| vec![i.path.clone()])
                 .unwrap_or_default(),
@@ -181,7 +183,7 @@ impl Module for Shelf {
     }
 
     fn size(&self) -> Size {
-        Size { w: W, h: logic::height(self.rows) }
+        Size { w: W, h: logic::height(self.view.rows()) }
     }
 
     fn configure(&mut self, table: &Table) -> Result<(), String> {
@@ -189,7 +191,7 @@ impl Module for Shelf {
         if !(2..=6).contains(&rows) {
             return Err(format!("[module.shelf] rows = {rows} 超出範圍，請填 2 到 6"));
         }
-        self.rows = rows as usize;
+        self.view.set_rows(rows as usize);
         self.refresh();
         Ok(())
     }
@@ -212,12 +214,8 @@ impl Module for Shelf {
             Event::Wake => self.take_results(cx),
             Event::Click { x, y } => self.click(x, y, cx),
             Event::Wheel { notches, .. } => {
-                self.wheel_acc += notches;
-                let steps = self.wheel_acc.trunc();
-                self.wheel_acc -= steps;
-                let next = (self.scroll as i64 - steps as i64).clamp(0, self.max_scroll() as i64) as usize;
-                if next != self.scroll {
-                    self.scroll = next;
+                let moved = self.view.wheel(notches, self.list.items().len());
+                if moved {
                     cx.request_redraw();
                 }
             }
@@ -228,7 +226,7 @@ impl Module for Shelf {
     fn tooltip(&self, x: f32, y: f32) -> Option<&str> {
         match hit(x, y, self.visible_rows())? {
             Hit::Clear => (!self.list.items().is_empty()).then_some("清空置物架（不會刪除原檔）"),
-            Hit::Open(r) => self.list.items().get(self.scroll + r).map(|i| i.full.as_str()),
+            Hit::Open(r) => self.list.items().get(self.first() + r).map(|i| i.full.as_str()),
             Hit::Reveal(_) => Some("在檔案總管顯示"),
             Hit::Remove(_) => Some("從置物架移除（不會刪除原檔）"),
         }
@@ -246,12 +244,13 @@ impl Module for Shelf {
         c.text(title, Rect::new(PAD, 6.0, w - 2.0 * PAD - 40.0, HEADER_H - 8.0), TextStyle::Label, color, Align::Leading);
         let items = self.list.items();
         if items.is_empty() {
-            let r = Rect::new(PAD, HEADER_H, w - 2.0 * PAD, ROW_H * 2.0);
+            let r = Rect::new(PAD, HEADER_H, w - 2.0 * PAD, h - HEADER_H - PAD);
             c.text("把檔案拖到膠囊或這裡暫存", r, TextStyle::Small, Color::TextDim, Align::Center);
             return;
         }
         c.text(ICON_CLEAR, clear_button(), TextStyle::Icon, Color::TextDim, Align::Center);
-        for (r, item) in items.iter().skip(self.scroll).take(self.rows).enumerate() {
+        let (first, max) = (self.view.first(items.len()), self.view.max_first(items.len()));
+        for (r, item) in items.iter().skip(first).take(self.view.capacity()).enumerate() {
             let y = HEADER_H + r as f32 * ROW_H;
             let (reveal, remove) = buttons(r);
             let (note, bad) = match item.status {
@@ -269,10 +268,11 @@ impl Module for Shelf {
             c.text(ICON_REVEAL, reveal, TextStyle::Icon, Color::TextDim, Align::Center);
             c.text(ICON_REMOVE, remove, TextStyle::Icon, Color::TextDim, Align::Center);
         }
-        if self.max_scroll() > 0 {
-            let track = ROW_H * self.rows as f32;
-            let thumb = (track * self.rows as f32 / items.len() as f32).max(12.0);
-            let top = HEADER_H + (track - thumb) * self.scroll as f32 / self.max_scroll() as f32;
+        if max > 0 {
+            let rows = self.view.capacity() as f32;
+            let track = ROW_H * rows;
+            let thumb = (track * rows / items.len() as f32).max(12.0);
+            let top = HEADER_H + (track - thumb) * first as f32 / max as f32;
             c.fill(Rect::new(w - 5.0, top, 3.0, thumb), Color::TextDim, 1.5);
         }
     }
@@ -287,12 +287,12 @@ mod tests {
     fn configure_accepts_valid_and_rejects_bad_values() {
         let mut m = Shelf::new();
         assert!(m.configure(&parse("rows = 3").unwrap()).is_ok());
-        assert_eq!(m.rows, 3);
+        assert_eq!(m.view.rows(), 3);
         assert!(m.configure(&parse("rows = 9").unwrap()).is_err());
         assert!(m.configure(&parse("rows = \"3\"").unwrap()).is_err());
-        assert_eq!(m.rows, 3, "錯誤時保留原本的設定");
+        assert_eq!(m.view.rows(), 3, "錯誤時保留原本的設定");
         assert!(m.configure(&Table::new("module.shelf")).is_ok());
-        assert_eq!(m.rows, DEFAULT_ROWS);
+        assert_eq!(m.view.rows(), DEFAULT_ROWS);
     }
 
     #[test]
@@ -306,5 +306,20 @@ mod tests {
         let id = m.list.items()[0].id;
         m.list.set_status(id, Status::Missing);
         assert!(m.drag_files(60.0, HEADER_H + 5.0).is_empty(), "原檔不在了就不能拖");
+    }
+
+    #[test]
+    fn a_taller_card_shows_and_hits_more_rows() {
+        let mut m = Shelf::new();
+        m.list.add((0..10).map(|n| PathBuf::from(format!(r"C:\{n}.txt"))).collect());
+        let y = |r: usize| HEADER_H + r as f32 * ROW_H + 5.0;
+        let row = |m: &Shelf, r: usize| m.drag_files(60.0, y(r)).pop();
+        m.set_height(m.size().h);
+        assert_eq!(row(&m, DEFAULT_ROWS), None, "自己的高度就是設定的列數");
+        m.set_height(logic::height(7));
+        let last = m.list.items()[6].path.clone();
+        assert_eq!(row(&m, 6), Some(last));
+        assert_eq!(row(&m, 7), None);
+        assert_eq!(m.size().h, logic::height(DEFAULT_ROWS), "不會把面板越撐越高");
     }
 }

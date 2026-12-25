@@ -176,10 +176,9 @@ impl App {
             return Vec::new();
         }
         let (x, y) = self.layout.client_to_dip(px, py);
-        let Some(n) = self.layout.slots.iter().position(|r| r.contains(x, y)) else {
+        let Some((n, r)) = self.panel_slot_at(x, y) else {
             return Vec::new();
         };
-        let r = self.layout.slots[n];
         let module = &self.slots[self.shown[n]].module;
         let files = if module.accepts_files() { module.drag_files(x - r.x, y - r.y) } else { Vec::new() };
         if !files.is_empty() {
