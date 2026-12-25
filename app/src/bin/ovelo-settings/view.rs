@@ -212,7 +212,8 @@ struct Drag {
 #[derive(Clone)]
 struct Draft {
     label: String,
-    color: u32,
+    /// None 是沒有指定，跟著強調色：不可以把當時的強調色寫進去，不然之後換強調色就不會跟著變。
+    color: Option<u32>,
     modules: Vec<String>,
     /// 副螢幕儀表板正在顯示這個模式。
     dashboard: bool,
@@ -1230,14 +1231,14 @@ impl View {
         if l.add.is_some_and(|r| r.contains(x, y)) {
             let mut drafts = self.drafts();
             let n = drafts.len();
-            drafts.push(Draft { label: format!("模式 {}", n + 1), color: PALETTE[n % PALETTE.len()], modules: Vec::new(), dashboard: false });
+            drafts.push(Draft { label: format!("模式 {}", n + 1), color: Some(PALETTE[n % PALETTE.len()]), modules: Vec::new(), dashboard: false });
             self.selected = n;
             self.write_pages(&drafts);
             return true;
         }
         if let Some(k) = l.swatches.iter().position(|r| r.contains(x, y)) {
             let mut drafts = self.drafts();
-            drafts[self.selected].color = PALETTE[k];
+            drafts[self.selected].color = Some(PALETTE[k]);
             self.write_pages(&drafts);
             return true;
         }
@@ -1335,7 +1336,7 @@ impl View {
         (0..self.cfg.pages.len())
             .map(|i| Draft {
                 label: self.label(i),
-                color: self.color(i),
+                color: self.cfg.pages[i].color,
                 modules: self.cfg.pages[i].modules.clone(),
                 dashboard: self.cfg.pages[i].name.as_deref() == Some(self.cfg.dashboard.mode.as_str()),
             })
@@ -1374,12 +1375,7 @@ impl View {
             src = edit::set_raw(&src, "dashboard", "mode", &edit::quote(&mode));
         }
         for (i, d) in drafts.iter().enumerate() {
-            let entries = [
-                ("name", edit::quote(&d.label)),
-                ("color", edit::quote(&format!("#{:06X}", d.color))),
-                ("modules", edit::array_text(&d.modules)),
-            ];
-            src = edit::add_section(&src, &format!("page.p{}", i + 1), &entries);
+            src = edit::add_section(&src, &format!("page.p{}", i + 1), &page_entries(d));
         }
         if let Err(e) = save_source(&config::path(), &src) {
             self.errors = vec![format!("存不了設定檔：{e}")];
@@ -1387,6 +1383,16 @@ impl View {
         }
         self.reload();
     }
+}
+
+/// 一個模式在設定檔裡的內容。
+fn page_entries(d: &Draft) -> Vec<(&'static str, String)> {
+    let mut entries = vec![("name", edit::quote(&d.label))];
+    if let Some(color) = d.color {
+        entries.push(("color", edit::quote(&format!("#{color:06X}"))));
+    }
+    entries.push(("modules", edit::array_text(&d.modules)));
+    entries
 }
 
 /// 模式重新編號（`p1`、`p2`…）之後，`[dashboard] mode` 要改成什麼；None 是不用改。
@@ -1561,6 +1567,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 沒指定顏色的模式跟著強調色：重寫模式時不可以多寫一個 color。
+    #[test]
+    fn modes_without_a_color_keep_following_the_accent() {
+        let mut v = View::load();
+        v.cfg = Config::default();
+        let page = |color| config::Page { name: Some("a".into()), label: Some("甲".into()), color, modules: vec!["clock".into()] };
+        v.cfg.pages = vec![page(None), page(Some(0x60A5FA))];
+        let keys = |d: &Draft| page_entries(d).iter().map(|(k, _)| *k).collect::<Vec<_>>();
+        let drafts = v.drafts();
+        assert_eq!(keys(&drafts[0]), ["name", "modules"]);
+        assert_eq!(page_entries(&drafts[1])[1], ("color", "\"#60A5FA\"".to_owned()));
     }
 
     #[test]
