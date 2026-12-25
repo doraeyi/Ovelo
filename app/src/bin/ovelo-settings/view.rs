@@ -353,7 +353,8 @@ impl View {
             y += CARD_H + CARD_GAP;
         }
         let add = (self.cfg.pages.len() < MAX_PAGES).then(|| Rect::new(area.x, y, 132.0, 32.0));
-        let editor_top = y + 48.0;
+        // 模式滿了就沒有「新增模式」，下面的往上補，視窗縮到最小時色票才放得下
+        let editor_top = if add.is_some() { y + 48.0 } else { y + 6.0 };
         let name = Rect::new(area.x, editor_top + 22.0, 220.0, 32.0);
         let swatches = std::array::from_fn(|k| Rect::new(area.x + k as f32 * (SWATCH + 10.0), editor_top + 66.0, SWATCH, SWATCH));
         let delete = (self.cfg.pages.len() > 1).then(|| Rect::new(area.x + 232.0, editor_top + 22.0, 120.0, 32.0));
@@ -1533,6 +1534,10 @@ mod tests {
                     }
                 }
             }
+            v.cfg.pages = vec![v.cfg.pages[0].clone(); MAX_PAGES];
+            let full = v.modes_layout(area);
+            assert!(full.swatches[7].y + full.swatches[7].h + 4.0 <= size.h, "模式滿了時色票超出視窗：{}", size.h);
+            v.cfg = Config::default();
             let m = v.modes_layout(area);
             assert!(m.swatches[7].x + m.swatches[7].w < m.pool[0].x, "色票疊到模組清單");
             assert!(m.delete.is_none_or(|d| d.x + d.w < m.pool[0].x), "刪除按鈕疊到模組清單");
