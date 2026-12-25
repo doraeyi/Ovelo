@@ -13,7 +13,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, Tr
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetMessageExtraInfo, GetWindowLongPtrW, HWND_BOTTOM, IDC_ARROW,
     LoadCursorW, MA_NOACTIVATE, PostMessageW, RegisterClassExW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    SetWindowPos, ShowWindow, WM_APP, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WNDCLASSEXW, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{Result, w};
@@ -126,13 +126,15 @@ pub fn register() -> Result<()> {
 
 static CLICK_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static WHEEL_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-static HOVER_MSG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// 滑鼠移動時送給擁有者（wParam 1，lParam 是視窗內座標；離開視窗時 wParam 是 0）。
+/// 編號要和 main.rs 的 `WM_APP_*` 錯開。
+pub const HOVER_MSG: u32 = WM_APP + 11;
 /// 正在等 WM_MOUSELEAVE。
 static TRACKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 建立儀表板視窗並放在 `area`（像素）。點擊時對 `owner` 送 `click_msg`（lParam 是視窗內座標），
-/// 滾輪送 `wheel_msg`（wParam、lParam 原封不動），滑鼠移動送 `hover_msg`（wParam 1，離開視窗時是 0）。
-pub fn create(area: RECT, owner: HWND, click_msg: u32, wheel_msg: u32, hover_msg: u32) -> Result<HWND> {
+/// 滾輪送 `wheel_msg`（wParam、lParam 原封不動），滑鼠移動送 [`HOVER_MSG`]。
+pub fn create(area: RECT, owner: HWND, click_msg: u32, wheel_msg: u32) -> Result<HWND> {
     unsafe {
         let instance = GetModuleHandleW(None)?;
         let hwnd = CreateWindowExW(
@@ -152,7 +154,6 @@ pub fn create(area: RECT, owner: HWND, click_msg: u32, wheel_msg: u32, hover_msg
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, owner.0 as isize);
         CLICK_MSG.store(click_msg, std::sync::atomic::Ordering::Relaxed);
         WHEEL_MSG.store(wheel_msg, std::sync::atomic::Ordering::Relaxed);
-        HOVER_MSG.store(hover_msg, std::sync::atomic::Ordering::Relaxed);
         TRACKING.store(false, std::sync::atomic::Ordering::Relaxed);
         // 放在其他視窗下面、桌面上面：像桌面小工具，不會蓋住使用者拖過去的視窗
         let _ = SetWindowPos(hwnd, Some(HWND_BOTTOM), 0, 0, 0, 0, SWP_NOACTIVATE | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE);
@@ -174,9 +175,8 @@ pub fn destroy(hwnd: HWND) {
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
-        let forward = |m: &std::sync::atomic::AtomicU32, wp: WPARAM, lp: LPARAM| {
+        let forward = |m: u32, wp: WPARAM, lp: LPARAM| {
             let owner = HWND(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as _);
-            let m = m.load(std::sync::atomic::Ordering::Relaxed);
             if !owner.is_invalid() && m != 0 {
                 let _ = PostMessageW(Some(owner), m, wp, lp);
             }
@@ -184,11 +184,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         match msg {
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
             WM_LBUTTONUP => {
-                forward(&CLICK_MSG, WPARAM(0), lp);
+                forward(CLICK_MSG.load(std::sync::atomic::Ordering::Relaxed), WPARAM(0), lp);
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => {
-                forward(&WHEEL_MSG, wp, lp);
+                forward(WHEEL_MSG.load(std::sync::atomic::Ordering::Relaxed), wp, lp);
                 LRESULT(0)
             }
             // 給按鈕提示用。手指點一下也會產生移動，那時不要跳提示
@@ -202,12 +202,12 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     };
                     TRACKING.store(TrackMouseEvent(&mut tme).is_ok(), std::sync::atomic::Ordering::Relaxed);
                 }
-                forward(&HOVER_MSG, WPARAM(1), lp);
+                forward(HOVER_MSG, WPARAM(1), lp);
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
                 TRACKING.store(false, std::sync::atomic::Ordering::Relaxed);
-                forward(&HOVER_MSG, WPARAM(0), lp);
+                forward(HOVER_MSG, WPARAM(0), lp);
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wp, lp),
