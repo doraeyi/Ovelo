@@ -143,6 +143,7 @@ impl Clipboard {
                 }
                 Out::Wrote(true) => cx.show_activity("已複製", Color::Accent, 1500),
                 Out::Wrote(false) => cx.show_activity("剪貼簿被其他程式占用，請再點一次", Color::Danger, 3000),
+                Out::DiskError(text) => cx.show_activity(text, Color::Danger, 4000),
                 Out::LoadFailed => {
                     if self.disk == Disk::Loading {
                         self.disk = Disk::Failed;
