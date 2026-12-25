@@ -186,11 +186,11 @@ impl Module for Outlook {
         match event {
             Event::Shown => {
                 self.minutes = 0;
+                self.fetch(cx);
                 // 收著時計時器是停的：先把上次的會議換成現在的倒數，不用等 Outlook 回答
                 if !self.meetings.is_empty() {
                     self.refresh(com::now_ole(), cx);
                 }
-                self.fetch(cx);
             }
             Event::Wake => {
                 if let Some(f) = self.loading.as_ref().and_then(|rx| rx.try_recv().ok()) {
