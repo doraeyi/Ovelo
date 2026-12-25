@@ -546,6 +546,7 @@ impl View {
                         "顯示正在播放的歌名（需要音樂模組）",
                         Control::Toggle { section: "capsule", key: "now_playing", value: cfg.capsule.now_playing },
                     ),
+                    ("顯示時間（取代中間的文字）", Control::Toggle { section: "capsule", key: "clock", value: cfg.capsule.clock }),
                 ],
             ),
             (
