@@ -34,6 +34,10 @@ const BTN_H: f32 = 26.0;
 const SCAN_ON_CONNECT_MS: u32 = 10_000;
 /// 面板展開時掃描的上限（收起就停）。AirPods 電量變化很慢，30 秒內看到一次就夠。
 const SCAN_ON_SHOW_MS: u32 = 30_000;
+/// 按了連線或中斷之後等多久。系統只在狀態「改變」時通知，連不上不會有任何事件，要自己到期。
+const BUSY_MS: u32 = 20_000;
+/// 上面那個期限的計時器（一次性，只在按了按鈕之後才有）。
+const TIMER_BUSY: u8 = 0;
 
 struct Row {
     id: HSTRING,
@@ -485,6 +489,18 @@ impl Bluetooth {
         r.busy = true;
         let (container, connect) = (r.container, !r.connected);
         self.send(Cmd::Connect { container, connect });
+        cx.set_timer(TIMER_BUSY, BUSY_MS);
+        self.write_status();
+        cx.request_redraw();
+    }
+
+    /// 等太久了：收掉「連線中…」並告訴使用者。面板固定著或放在儀表板上時，不會有重新打開面板的機會來清它。
+    fn give_up(&mut self, cx: &mut dyn Context) {
+        let Some(r) = self.rows.iter().find(|r| r.busy) else { return };
+        let what = if r.connected { "沒有中斷" } else { "連不上，請確認已開機並在附近" };
+        logic::activity(&mut self.msg, &r.name, what, None, None);
+        self.notice(cx, Color::Danger);
+        self.rows.iter_mut().for_each(|r| r.busy = false);
         self.write_status();
         cx.request_redraw();
     }
@@ -563,6 +579,7 @@ impl Module for Bluetooth {
             }
             Event::Wake => self.update(cx),
             Event::Click { x, y } => self.click(x, y, cx),
+            Event::Timer(TIMER_BUSY) => self.give_up(cx),
             Event::Wheel { .. } => {}
             _ => {}
         }
@@ -687,6 +704,54 @@ mod tests {
         assert_eq!((card.parts[0].pct.as_str(), card.parts[0].low), ("80%", false));
         assert!(card.parts[1].low, "10% 低於門檻");
         assert_eq!((card.parts[2].pct.as_str(), card.parts[2].charging), ("--", true));
+    }
+
+    struct Cx {
+        timer: Option<(u8, u32)>,
+        said: Vec<String>,
+    }
+
+    impl Context for Cx {
+        fn request_redraw(&mut self) {}
+        fn set_timer(&mut self, id: u8, ms: u32) -> bool {
+            self.timer = Some((id, ms));
+            true
+        }
+        fn kill_timer(&mut self, _: u8) {}
+        fn waker(&self) -> ovelo_api::Waker {
+            ovelo_api::Waker::new(Default::default(), 0, 0)
+        }
+        fn show_activity(&mut self, text: &str, _: Color, _: u32) {
+            self.said.push(text.to_owned());
+        }
+        fn set_badge(&mut self, _: &str) {}
+        fn show_rich_activity(&mut self, _: u32, _: Placement) {}
+    }
+
+    #[test]
+    fn connecting_gives_up_after_a_while() {
+        let mut m = Bluetooth::new();
+        let mut cx = Cx { timer: None, said: Vec::new() };
+        let row = |name: &str| Row {
+            id: HSTRING::from(name),
+            name: name.to_owned(),
+            container: GUID::zeroed(),
+            connected: false,
+            kind: Kind::Audio,
+            battery: None,
+            model: None,
+            status: String::new(),
+            busy: false,
+        };
+        m.rows = vec![row("耳機"), row("喇叭")];
+        m.event(Event::Click { x: WIDTH - PAD - 5.0, y: PAD + 5.0 }, &mut cx);
+        assert_eq!((m.rows[0].status.as_str(), cx.timer), ("連線中…", Some((TIMER_BUSY, BUSY_MS))));
+        m.event(Event::Timer(TIMER_BUSY), &mut cx);
+        assert_eq!(m.rows[0].status, "未連線", "按鈕恢復，可以再按");
+        assert!(!m.rows[0].busy && cx.said.len() == 1 && cx.said[0].starts_with("耳機 連不上"));
+        // 期限到之前已經連上：什麼都不說
+        m.event(Event::Timer(TIMER_BUSY), &mut cx);
+        assert_eq!(cx.said.len(), 1);
     }
 
     #[test]
