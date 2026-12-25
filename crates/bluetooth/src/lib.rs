@@ -105,6 +105,13 @@ struct CardPart {
     low: bool,
 }
 
+/// 連著的排前面，再來是耳機、喇叭（只有它們有「連線」按鈕），其餘照名稱。
+/// 面板只放得下 [`MAX_ROWS`] 個，配對很多裝置時，能操作的不能被滑鼠、鍵盤擠掉。
+fn row_order(a: &Row, b: &Row) -> std::cmp::Ordering {
+    let key = |r: &Row| (!r.connected, r.kind != Kind::Audio);
+    key(a).cmp(&key(b)).then_with(|| a.name.cmp(&b.name))
+}
+
 impl Card {
     fn set(&mut self, name: &str, status: &str, p: &Pods, low: u8) {
         self.title.clear();
@@ -292,8 +299,7 @@ impl Bluetooth {
             })
             .collect();
         drop(st);
-        // 連著的排前面，其餘照名稱
-        rows.sort_by(|a, b| b.connected.cmp(&a.connected).then_with(|| a.name.cmp(&b.name)));
+        rows.sort_by(row_order);
 
         let mut scan: Option<u16> = None;
         for r in &mut rows {
@@ -695,5 +701,31 @@ mod tests {
         assert_eq!(row_at(PAD + ROW_H * 3.5), Some(3));
         assert_eq!(row_at(2.0), None);
         assert_eq!(row_at(HEIGHT - 1.0), None);
+    }
+
+    #[test]
+    fn devices_you_can_connect_are_not_pushed_out_by_mice_and_keyboards() {
+        let row = |name: &str, connected, kind| Row {
+            id: Default::default(),
+            name: name.into(),
+            container: Default::default(),
+            connected,
+            kind,
+            battery: None,
+            model: None,
+            status: String::new(),
+            busy: false,
+        };
+        let mut rows = [
+            row("A 鍵盤", false, Kind::Keyboard),
+            row("B 滑鼠", true, Kind::Mouse),
+            row("C 手機", false, Kind::Phone),
+            row("Y 喇叭", false, Kind::Audio),
+            row("X 耳機", false, Kind::Audio),
+            row("Z 耳機", true, Kind::Audio),
+        ];
+        rows.sort_by(row_order);
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["Z 耳機", "B 滑鼠", "X 耳機", "Y 喇叭", "A 鍵盤", "C 手機"]);
     }
 }
