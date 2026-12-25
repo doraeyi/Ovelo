@@ -12,6 +12,9 @@
 
 use std::path::{Path, PathBuf};
 
+use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+use windows::core::HSTRING;
+
 /// JSON 值。數字與字串保留原文（字串是引號內未解碼的文字），寫回時不會改變寫法。
 #[derive(Clone, Debug, PartialEq)]
 enum V {
@@ -281,6 +284,31 @@ fn is_ovelo_status_line(v: &V) -> bool {
     v.get("command").and_then(V::text).is_some_and(|c| mentions_cli(&c) && c.to_ascii_lowercase().contains("statusline"))
 }
 
+/// status line 的指令。Claude Code 把整行交給 Git Bash 執行，沒裝就用 PowerShell，所以路徑有空白或括號時
+/// （例如使用者名稱有空白）不能直接寫：先換成資料夾的 8.3 短路徑，兩種 shell 都能執行；
+/// 磁碟沒有短路徑時加引號，這時只有 Git Bash 能執行。
+fn status_command(cli: &str) -> String {
+    let plain = |p: &str| p.chars().all(|c| c.is_alphanumeric() || "/:._-~+".contains(c));
+    if plain(cli) {
+        return format!("{cli} statusline");
+    }
+    match short_folder(cli) {
+        Some(short) if plain(&short) => format!("{short} statusline"),
+        _ => format!("\"{cli}\" statusline"),
+    }
+}
+
+/// 把資料夾換成短路徑，檔名不變（之後靠檔名認出是 Ovelo 的項目）。
+fn short_folder(cli: &str) -> Option<String> {
+    let (folder, name) = cli.rsplit_once('/')?;
+    let mut buf = [0u16; 1024];
+    let len = unsafe { GetShortPathNameW(&HSTRING::from(folder.replace('/', "\\")), Some(&mut buf)) } as usize;
+    if len == 0 || len >= buf.len() {
+        return None;
+    }
+    Some(format!("{}/{name}", String::from_utf16_lossy(&buf[..len]).replace('\\', "/")))
+}
+
 fn handler(cli: &str) -> V {
     V::Obj(vec![
         ("type".into(), V::string("command")),
@@ -384,9 +412,8 @@ fn inspect_text(text: &str, cli: &str) -> Status {
     if !EVENTS.iter().all(|e| has_hook(&root, e, cli)) {
         return Status::NotConnected;
     }
-    // 路徑可能有空白，所以比「開頭是不是這個 ovelo-cli」而不是切空白
-    let norm = |c: &str| c.replace('\\', "/").to_ascii_lowercase();
-    let ours = |c: &str| norm(c).starts_with(&norm(cli));
+    // 要和現在會寫的指令相同：舊版寫的、有空白卻沒加引號的指令不能執行，要算沒連接，再按一次就會換掉
+    let ours = |c: &str| same_path(c.trim(), &status_command(cli));
     match root.get("statusLine") {
         Some(s) if is_ovelo_status_line(s) && s.get("command").and_then(V::text).is_some_and(|c| ours(&c)) => Status::Connected,
         Some(s) if !is_ovelo_status_line(s) => Status::HooksOnly,
@@ -414,7 +441,7 @@ fn apply_text(text: &str, cli: &str, connect: bool) -> Result<String, String> {
         if root.get("statusLine").is_none() {
             root.set(
                 "statusLine",
-                V::Obj(vec![("type".into(), V::string("command")), ("command".into(), V::string(&format!("{cli} statusline")))]),
+                V::Obj(vec![("type".into(), V::string("command")), ("command".into(), V::string(&status_command(cli)))]),
             );
         }
     }
@@ -585,6 +612,35 @@ mod tests {
         let new = apply_text("{}", "C:\\A \"B\"\\ovelo-cli.exe", true).unwrap();
         assert_eq!(inspect_text(&new, "C:\\A \"B\"\\ovelo-cli.exe"), Status::Connected);
         assert_eq!(apply_text(&new, "x", false).unwrap(), "{}");
+    }
+
+    #[test]
+    fn status_line_command_survives_spaces_in_the_path() {
+        assert_eq!(status_command(CLI), "D:/Apps/Ovelo/ovelo-cli.exe statusline");
+        assert_eq!(status_command("D:/程式/Ovelo/ovelo-cli.exe"), "D:/程式/Ovelo/ovelo-cli.exe statusline");
+        // 不存在的資料夾沒有短路徑：加引號
+        let spaced = "Z:/John Doe/Ovelo/ovelo-cli.exe";
+        assert_eq!(status_command(spaced), "\"Z:/John Doe/Ovelo/ovelo-cli.exe\" statusline");
+        let new = apply_text("{}", spaced, true).unwrap();
+        assert_eq!(inspect_text(&new, spaced), Status::Connected);
+        assert_eq!(apply_text(&new, spaced, false).unwrap(), "{}");
+        // 舊版寫的沒有引號，不能執行：算沒連接，重新連接就會修好
+        let old = new.replace("\\\"", "");
+        assert!(old.contains("\"Z:/John Doe/Ovelo/ovelo-cli.exe statusline\""), "{old}");
+        assert_eq!(inspect_text(&old, spaced), Status::NotConnected);
+        assert_eq!(apply_text(&old, spaced, true).unwrap(), new);
+    }
+
+    #[test]
+    fn short_folder_keeps_the_file_name() {
+        let dir = std::env::temp_dir().join(format!("ovelo short path {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cli = format!("{}/ovelo-cli.exe", dir.to_string_lossy().replace('\\', "/"));
+        let short = short_folder(&cli);
+        std::fs::remove_dir(&dir).unwrap();
+        // 有些磁碟關掉了短路徑，這時會拿到原本的資料夾
+        assert!(short.is_some_and(|s| s.ends_with("/ovelo-cli.exe")));
+        assert_eq!(short_folder("Z:/no such folder/ovelo-cli.exe"), None);
     }
 
     #[test]
