@@ -1742,6 +1742,9 @@ fn main() -> Result<()> {
     trace::init();
     // 建立本機 API 管道；失敗代表已經有 Ovelo 在執行，直接結束，不要出現兩顆膠囊
     let Some(server) = ipc::create_server() else {
+        // 請執行中的那個說一聲，不然看起來像點了沒反應（更新時忘了先結束舊版也會走到這裡）
+        let text = "Ovelo 已經在執行".into();
+        let _ = ipc::send(&ipc::Request::Notify(ipc::Notice { text, danger: false, duration_ms: ipc::DEFAULT_DURATION_MS }));
         return Ok(());
     };
     trace::mark("建立本機 API 管道");
