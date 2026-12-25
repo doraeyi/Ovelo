@@ -23,6 +23,8 @@ use crate::modules;
 
 const SIDEBAR: f32 = 220.0;
 const PAD: f32 = 32.0;
+/// 內容最寬多少。視窗最大化時再寬下去，選項的文字和右邊的開關離太遠，會對不上是哪一列。
+const MAX_CONTENT: f32 = 960.0;
 const NAV_TOP: f32 = 76.0;
 const NAV_H: f32 = 40.0;
 /// 模式頁：右邊模組清單的寬度、卡片與小膠囊的大小。
@@ -309,7 +311,12 @@ impl View {
     }
 
     fn area(size: Size) -> Rect {
-        Rect::new(SIDEBAR + PAD, 28.0, size.w - SIDEBAR - 2.0 * PAD, size.h - 56.0)
+        Rect::new(SIDEBAR + PAD, 28.0, Self::room(size).min(MAX_CONTENT), size.h - 56.0)
+    }
+
+    /// 側邊欄右邊可以用的寬度。
+    fn room(size: Size) -> f32 {
+        size.w - SIDEBAR - 2.0 * PAD
     }
 
     /// 右邊「支援的模組」清單：內建模組，再加上設定檔裡有寫 `[module.widget-*]` 的外掛區塊。
@@ -979,7 +986,8 @@ impl View {
         }
         let area = Self::area(size);
         let top = area.y + 64.0 + TAB_H + 24.0;
-        Some((self.selected, Rect::new(area.x, top, area.w, area.y + area.h - top - 24.0)))
+        // 預覽用整個寬度：視窗大，看到的面板也大
+        Some((self.selected, Rect::new(area.x, top, Self::room(size), area.y + area.h - top - 24.0)))
     }
 
     pub fn config(&self) -> &Config {
@@ -1512,6 +1520,13 @@ mod tests {
     use super::*;
 
     /// 「瀏海」與「模組選項」頁：同一欄裡，控制項不可以疊到下一個（主題按鈕曾經蓋到強調色）。
+    #[test]
+    fn content_stops_growing_in_a_wide_window() {
+        assert_eq!(View::area(Size { w: 1000.0, h: 680.0 }).w, 1000.0 - SIDEBAR - 2.0 * PAD);
+        assert_eq!(View::area(Size { w: 1920.0, h: 1040.0 }).w, MAX_CONTENT);
+        assert_eq!(View::area(Size { w: 3840.0, h: 2100.0 }).w, MAX_CONTENT);
+    }
+
     #[test]
     fn controls_do_not_overlap() {
         let mut v = View::load();
