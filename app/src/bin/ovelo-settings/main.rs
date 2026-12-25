@@ -467,6 +467,8 @@ fn main() -> Result<()> {
             let _ = SetForegroundWindow(existing);
             return Ok(());
         }
+        // 還沒開過 Ovelo 就先開設定視窗：一樣先寫出附說明的預設檔，不然存檔後只會有改過的那幾項
+        config::ensure_exists();
 
         let instance = GetModuleHandleW(None)?;
         let class = WNDCLASSEXW {
