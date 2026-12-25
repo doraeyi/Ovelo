@@ -38,7 +38,8 @@ dots = true         # 有多個模式時，左邊顯示模式點點（可以點�
 width = 188         # 收合時的寬度（160–300）
 top = 8             # 離螢幕上緣的距離（0–24）
 monitor = 0         # 顯示在哪個螢幕：0 = 主螢幕，1、2… = 由左到右第幾個螢幕
-now_playing = false # 收合時顯示正在播放的歌名（需要音樂模組；沒在播放時顯示上面的文字）
+now_playing = false # 收合時顯示正在播放的歌名（需要音樂模組；沒在播放時顯示時間或上面的文字）
+clock = false       # 收合時顯示時間，取代上面的文字；12 小時制跟著下面 [module.clock] 的 hour12（不寫上午／下午）。開著時每分鐘更新一次，全螢幕時停止
 
 [dashboard]
 # 副螢幕儀表板：把一個模式的模組放大鋪滿另一個螢幕（例如 Corsair Xeneon Edge 這類長條觸控螢幕），一直顯示、可以用手點。
@@ -196,11 +197,13 @@ pub struct Capsule {
     pub monitor: u32,
     /// 收合時顯示模組提供的一行文字（音樂模組的歌名），取代 `label`。
     pub now_playing: bool,
+    /// 收合時顯示時間，取代 `label`（歌名優先）。每分鐘喚醒一次，所以預設關閉。
+    pub clock: bool,
 }
 
 impl Default for Capsule {
     fn default() -> Self {
-        Capsule { label: "Ovelo".to_owned(), dots: true, width: 188, top: 8, monitor: 0, now_playing: false }
+        Capsule { label: "Ovelo".to_owned(), dots: true, width: 188, top: 8, monitor: 0, now_playing: false, clock: false }
     }
 }
 
@@ -353,6 +356,11 @@ pub(crate) fn from_table(root: &Table) -> (Config, Vec<String>) {
     }
     match capsule.bool("now_playing") {
         Ok(Some(v)) => cfg.capsule.now_playing = v,
+        Ok(None) => {}
+        Err(e) => errors.push(e),
+    }
+    match capsule.bool("clock") {
+        Ok(Some(v)) => cfg.capsule.clock = v,
         Ok(None) => {}
         Err(e) => errors.push(e),
     }

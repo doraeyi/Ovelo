@@ -9,6 +9,7 @@ use ovelo_api::{Align, Canvas, Color, Context, Event, Module, Placement, Rect, R
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::{D2D1_ROUNDED_RECT, ID2D1DeviceContext};
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer, WM_APP};
 
 use windows_numerics::Matrix3x2;
@@ -164,8 +165,14 @@ impl Preview {
                     dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: DOT / 2.0, radiusY: DOT / 2.0 }, &brush);
                 }
             }
-            if !cap.label.is_empty() {
-                root.text(&cap.label, l.collapsed_dip(), TextStyle::Label, Color::Text, Align::Center);
+            let mut time = String::new();
+            if cap.clock {
+                let hour12 = cfg.module_table("clock").bool("hour12").ok().flatten().unwrap_or(false);
+                crate::clock::format(&GetLocalTime(), hour12, &mut time);
+            }
+            let label = if cap.clock { &time } else { &cap.label };
+            if !label.is_empty() {
+                root.text(label, l.collapsed_dip(), TextStyle::Label, Color::Text, Align::Center);
             }
             root.text("\u{E713}", l.gear_dip(), TextStyle::Icon, Color::TextDim, Align::Center);
             if sizes.is_empty() {

@@ -1,6 +1,7 @@
 // 不開主控台視窗
 #![windows_subsystem = "windows"]
 
+mod clock;
 mod config;
 mod corner;
 mod dashboard;
@@ -29,6 +30,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::CoIncrementMTAUsage;
 use windows::Win32::System::DataExchange::{AddClipboardFormatListener, RemoveClipboardFormatListener};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
 };
@@ -65,6 +67,8 @@ const TIMER_CORNER_DONE: usize = 7;
 const TIMER_TOOLTIP: usize = 8;
 /// 面板收合一陣子後，把繪圖快取（字形等）佔的記憶體還給系統。一次性；這段時間內再展開就取消，連續開關時不會反覆重建快取。
 const TIMER_TRIM: usize = 9;
+/// 收合膠囊上的時間換分鐘（`[capsule] clock`；沒開就不存在）。
+const TIMER_CLOCK: usize = 10;
 const TRIM_DELAY_MS: u32 = 10_000;
 /// 模組計時器：BASE + 模組代號 × 16 + 模組自訂 id。
 const TIMER_MODULE_BASE: usize = 0x1000;
@@ -301,6 +305,12 @@ struct App {
     /// 模組提供的膠囊文字（歌名）與是否要重畫背景。
     caption: String,
     caption_dirty: bool,
+    /// 收合膠囊上的時間；沒開 `[capsule] clock` 時是空的。
+    clock: String,
+    /// 比對時間有沒有換用的緩衝區，每分鐘重複使用。
+    clock_next: String,
+    /// 時鐘模組的 12 小時制設定。
+    hour12: bool,
     /// 目前註冊的全域快捷鍵文字；None = 還沒註冊過。
     hotkey: Option<String>,
     /// 標記設定順序的計數（見 Slot::badge_seq）。
@@ -353,6 +363,9 @@ impl App {
             badge_dirty: false,
             caption: String::new(),
             caption_dirty: false,
+            clock: String::with_capacity(16),
+            clock_next: String::with_capacity(16),
+            hour12: false,
             hotkey: None,
             badge_seq: 0,
             corner: None,
@@ -431,6 +444,8 @@ impl App {
         self.page = self.page.min(self.config.pages.len().saturating_sub(1));
         self.sync_shown();
         self.sync_fullscreen_watch()?;
+        self.hour12 = self.config.module_table("clock").bool("hour12").ok().flatten().unwrap_or(false);
+        self.sync_clock();
 
         if relayout {
             self.relayout()?;
@@ -735,9 +750,16 @@ impl App {
         }
         let empty = self.shown.is_empty();
         let caption = self.config.capsule.now_playing && !self.caption.is_empty();
-        let label = if caption { &self.caption } else { &self.config.capsule.label };
+        let time = !caption && !self.clock.is_empty();
+        let label = if caption {
+            &self.caption
+        } else if time {
+            &self.clock
+        } else {
+            &self.config.capsule.label
+        };
         let backdrop =
-            gfx::Backdrop { empty, error: self.error.as_deref(), pinned, dots: &dots[..n], page: self.page, label, caption, badge: self.badge.as_str() };
+            gfx::Backdrop { empty, error: self.error.as_deref(), pinned, dots: &dots[..n], page: self.page, label, caption, time, badge: self.badge.as_str() };
         self.gfx.draw_background(&self.layout, &backdrop)
     }
 
@@ -953,6 +975,41 @@ impl App {
         }
         self.draw_background(self.pinned)?;
         Ok(true)
+    }
+
+    /// 更新膠囊上的時間，並排定下一次換分鐘；沒開或全螢幕時停掉計時器。回傳文字有沒有改變。
+    fn sync_clock(&mut self) -> bool {
+        self.kill_timer(TIMER_CLOCK);
+        if !self.config.capsule.clock {
+            let shown = !self.clock.is_empty();
+            self.clock.clear();
+            return shown;
+        }
+        if self.fullscreen {
+            return false;
+        }
+        let now = unsafe { GetLocalTime() };
+        unsafe { SetTimer(Some(self.hwnd), TIMER_CLOCK, clock::until_next_minute(&now), None) };
+        clock::format(&now, self.hour12, &mut self.clock_next);
+        if self.clock == self.clock_next {
+            return false;
+        }
+        std::mem::swap(&mut self.clock, &mut self.clock_next);
+        true
+    }
+
+    /// 時間改變就重畫膠囊（不提交）。正在顯示歌名時看不到時間，不用畫。
+    fn draw_clock(&mut self) -> Result<bool> {
+        if !self.sync_clock() || (self.config.capsule.now_playing && !self.caption.is_empty()) {
+            return Ok(false);
+        }
+        self.draw_background(self.pinned)?;
+        Ok(true)
+    }
+
+    /// 換分鐘、使用者改了時間或時區、電腦睡醒。
+    fn on_clock(&mut self) -> Result<()> {
+        if self.draw_clock()? { self.gfx.commit() } else { Ok(()) }
     }
 
     /// 要顯示哪個模組的標記：圖示標記（隱私指示燈這類警示）優先，其次是最近設定的。都沒有就是空的。
@@ -1299,6 +1356,7 @@ impl App {
     fn start_hidden_if_fullscreen(&mut self) -> bool {
         if self.appbar && fullscreen::system_busy() && fullscreen::foreground_covers(self.layout.monitor) {
             self.fullscreen = true;
+            self.kill_timer(TIMER_CLOCK);
         }
         self.fullscreen
     }
@@ -1306,7 +1364,7 @@ impl App {
     /// 進入全螢幕：立刻收起（不播動畫）、停掉所有計時器、隱藏視窗。之後完全不繪製、不喚醒。
     fn enter_fullscreen(&mut self) -> Result<()> {
         self.fullscreen = true;
-        for id in [TIMER_EXPAND, TIMER_COLLAPSE, TIMER_REGION, TIMER_ACTIVITY, TIMER_TRIM] {
+        for id in [TIMER_EXPAND, TIMER_COLLAPSE, TIMER_REGION, TIMER_ACTIVITY, TIMER_TRIM, TIMER_CLOCK] {
             self.kill_timer(id);
         }
         self.expand_pending = false;
@@ -1351,7 +1409,7 @@ impl App {
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
         }
-        if self.draw_caption()? | self.draw_badge()? {
+        if self.draw_caption()? | self.draw_badge()? | self.draw_clock()? {
             self.gfx.commit()?;
         }
         let count = std::mem::take(&mut self.deferred);
@@ -1606,6 +1664,7 @@ impl App {
                 self.gfx.trim();
                 Ok(())
             }
+            TIMER_CLOCK => self.on_clock(),
             TIMER_CONFIG => self.reload_config(),
             TIMER_ACTIVITY => self.end_activity(),
             TIMER_CORNER => self.corner_out(),
@@ -1713,6 +1772,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             WM_DPICHANGED | WM_DISPLAYCHANGE => {
                 let _ = PostMessageW(Some(hwnd), WM_APP_RELAYOUT, WPARAM(0), LPARAM(0));
             }
+            // 改了時間、時區，或睡醒（計時器在睡眠時不走）：膠囊上的時間馬上更新
+            WM_TIMECHANGE => check(hwnd, (*app).on_clock()),
+            WM_POWERBROADCAST if wp.0 as u32 == PBT_APMRESUMEAUTOMATIC => check(hwnd, (*app).on_clock()),
             // DWM 重新啟動（例如顯示卡驅動重置後）：舊的合成資源已失效
             WM_DWMCOMPOSITIONCHANGED => {
                 let _ = PostMessageW(Some(hwnd), WM_APP_RECOVER, WPARAM(0), LPARAM(0));

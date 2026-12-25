@@ -328,7 +328,7 @@ pub fn badge_width(text: &str) -> f32 {
 
 /// 膠囊上的文字（13 DIP 半粗體）的寬度。依字元種類估計、寧可寬一點：
 /// 差幾個像素看不出來，不用為了一小段字去建立文字排版物件。
-fn text_width(text: &str) -> f32 {
+pub fn text_width(text: &str) -> f32 {
     text.chars()
         .map(|c| match c {
             ':' | '.' | ',' | '\'' | '|' | '!' | ' ' => 4.0,
@@ -415,6 +415,10 @@ mod tests {
                         assert!(mid + half <= badge_left + 0.01, "膠囊 {width}、標記 {text}：{name} 疊到標記");
                     }
                 }
+            }
+            // 膠囊上的時間：最窄、四個模式、有短標記也放得下；預設寬度連計時器的標記也放得下
+            for badge in if width == 160.0 { ["", "中"] } else { ["中", "⏱15:30"] } {
+                assert!(text_width("12:59") <= l.caption_dip(66.0, badge, "12:59", true).w, "膠囊 {width}、標記 {badge}");
             }
             // 短標記出現或消失時，名稱不動
             for name in ["Ovelo", "一二三四五六七八九十"] {

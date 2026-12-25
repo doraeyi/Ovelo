@@ -236,6 +236,8 @@ pub struct Backdrop<'a> {
     pub label: &'a str,
     /// `label` 是模組提供的一行字（歌名）：避開左邊的點點與右邊的標記，用小字、靠左。
     pub caption: bool,
+    /// `label` 是時間：放不下就不畫，切成「15…」會看錯。
+    pub time: bool,
     /// 目前的標記文字：標記較寬時，膠囊中間的文字要讓位（標記本身由 [`Gfx::draw_badge`] 畫）。
     pub badge: &'a str,
     pub page: usize,
@@ -726,7 +728,7 @@ impl Gfx {
     /// 背景只在排版、固定、切換頁面時重畫（使用者操作才發生，不在每幀的路徑上），
     /// 點點顏色由設定檔決定、數量不定，所以在這裡建一支 brush 重複 SetColor，和 draw_border_color 同樣做法。
     pub fn draw_background(&mut self, l: &Layout, b: &Backdrop) -> Result<()> {
-        let Backdrop { empty, error, pinned, dots, page, label, caption, badge } = *b;
+        let Backdrop { empty, error, pinned, dots, page, label, caption, time, badge } = *b;
         let surface = unsafe {
             let surface = self.r.surface(l.surf_w, l.surf_h)?;
             self.content.SetContent(&surface)?;
@@ -763,7 +765,10 @@ impl Gfx {
             if !label.is_empty() {
                 let left = if dots.is_empty() { 14.0 } else { l.dot_dip(dots.len() - 1).x - cap.x + crate::layout::DOT + 8.0 };
                 let style = if caption { TextStyle::Small } else { TextStyle::Label };
-                c.text(label, l.caption_dip(left, badge, label, !caption), style, Color::Text, Align::Center);
+                let rect = l.caption_dip(left, badge, label, !caption);
+                if !time || crate::layout::text_width(label) <= rect.w {
+                    c.text(label, rect, style, Color::Text, Align::Center);
+                }
             }
             // 模組卡片：同一列等高，模組畫在上面（顏色相同，看起來就是一張卡片）
             for &card in &l.cards {
