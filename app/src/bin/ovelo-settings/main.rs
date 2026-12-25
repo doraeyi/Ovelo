@@ -248,6 +248,7 @@ impl App {
         if theme != self.theme {
             self.theme = theme;
             self.target = None;
+            set_title_bar(self.hwnd, &theme);
             unsafe {
                 let _ = InvalidateRect(Some(self.edit), None, true);
             }
@@ -451,6 +452,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     }
 }
 
+/// 標題列跟著主題用深色或淺色，和內容一致。
+fn set_title_bar(hwnd: HWND, theme: &ovelo_api::Theme) {
+    let dark = i32::from(!theme.is_light());
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const dark).cast(), size_of::<i32>() as u32);
+    }
+}
+
 /// 0xRRGGBB → GDI 的 COLORREF（0x00BBGGRR）。
 fn colorref(rgb: u32) -> COLORREF {
     COLORREF(((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF))
@@ -506,9 +515,6 @@ fn main() -> Result<()> {
             Some(instance.into()),
             None,
         )?;
-        // 深色標題列，和內容一致
-        let dark: i32 = 1;
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const dark).cast(), size_of::<i32>() as u32);
 
         // 模式名稱的輸入框：Windows 內建的 EDIT（打字、選字、輸入法都交給系統）
         let edit = CreateWindowExW(
@@ -566,6 +572,7 @@ fn main() -> Result<()> {
             tracking: false,
         }));
         (*app).theme = (*app).view.theme();
+        set_title_bar(hwnd, &(*app).theme);
         (*app).set_edit_bg((*app).view.theme().surface);
         (*app).place_edit();
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);
