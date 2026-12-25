@@ -25,6 +25,8 @@ use logic::{H, PAD, W};
 
 /// 一天的 FILETIME 單位（100 ns）。
 const DAY_100NS: i64 = 86_400 * 10_000_000;
+/// 計時器：看得到時，到午夜重新判斷「今天／明天」。
+const MIDNIGHT: u8 = 0;
 
 /// 最後一個使用者丟掉時才關閉的 handle。取消事件由兩邊共用：鬧鐘響過之後背景執行緒已經結束，
 /// 主執行緒才丟掉 [`Armed`]，如果執行緒自己先關掉 handle，就會去設定一個已經關閉（號碼可能已被別人拿去用）的 handle。
@@ -112,6 +114,18 @@ impl Alarm {
         if self.armed.is_some() {
             self.pending = Some(minute);
         }
+    }
+
+    /// 看得到時重新判斷「今天／明天」：昨晚寫的「明天」，過了午夜就是今天。
+    /// 只更新文字，不重排鬧鐘：睡眠中錯過的那一個可能還沒處理。一直開著（副螢幕儀表板）時，午夜再更新一次。
+    fn refresh_day(&mut self, cx: &mut dyn Context) {
+        let now = unsafe { GetLocalTime() };
+        let now_sec = u32::from(now.wHour) * 3600 + u32::from(now.wMinute) * 60 + u32::from(now.wSecond);
+        self.refresh_text(logic::next_alarm(&self.times, now_sec));
+        if !self.times.is_empty() {
+            cx.set_timer(MIDNIGHT, (86_400 - now_sec) * 1000 + 100);
+        }
+        cx.request_redraw();
     }
 
     fn refresh_text(&mut self, next: Option<(u16, bool)>) {
@@ -236,7 +250,7 @@ impl Module for Alarm {
             self.schedule();
         }
         match event {
-            Event::Shown => cx.request_redraw(),
+            Event::Shown | Event::Timer(MIDNIGHT) => self.refresh_day(cx),
             Event::Wake if self.fired.swap(false, Ordering::Relaxed) => self.ring(cx),
             _ => {}
         }
@@ -266,6 +280,49 @@ impl Module for Alarm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Default)]
+    struct Cx {
+        redraw: bool,
+        timer: Option<(u8, u32)>,
+    }
+    impl Context for Cx {
+        fn request_redraw(&mut self) {
+            self.redraw = true;
+        }
+        fn set_timer(&mut self, id: u8, ms: u32) -> bool {
+            self.timer = Some((id, ms));
+            true
+        }
+        fn kill_timer(&mut self, _: u8) {}
+        fn waker(&self) -> Waker {
+            Waker::new(windows::Win32::Foundation::HWND::default(), 0, 0)
+        }
+        fn show_activity(&mut self, _: &str, _: Color, _: u32) {}
+        fn set_badge(&mut self, _: &str) {}
+        fn show_rich_activity(&mut self, _: u32, _: ovelo_api::Placement) {}
+    }
+
+    /// 昨晚寫的「明天」，隔天打開面板或過了午夜要變成「今天」。
+    #[test]
+    fn day_label_is_refreshed_when_shown() {
+        for event in [Event::Shown, Event::Timer(MIDNIGHT)] {
+            let mut cx = Cx::default();
+            let mut a = Alarm::new();
+            a.waker = Some(cx.waker()); // 已經收過第一個事件
+            a.times = vec![0, 1439];
+            // 23:59 之前，下一個一定是今天 23:59；最後那一分鐘不測
+            let now = unsafe { GetLocalTime() };
+            if (now.wHour, now.wMinute) == (23, 59) {
+                return;
+            }
+            a.refresh_text(Some((0, true)));
+            assert!(a.status.ends_with("明天"));
+            a.event(event, &mut cx);
+            assert_eq!((a.big.as_str(), a.status.as_str(), a.next_index), ("23:59", "下一個鬧鐘・今天", Some(1)));
+            assert!(cx.redraw && cx.timer.is_some_and(|(id, ms)| id == MIDNIGHT && ms <= 86_400_100));
+        }
+    }
 
     #[test]
     fn configure_validates_all_or_nothing() {
