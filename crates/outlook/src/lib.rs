@@ -8,6 +8,8 @@
 //! 限制：新版 Outlook（olk.exe）沒有 COM 介面，讀不到；Outlook 沒開時顯示提示，不會替使用者啟動 Outlook。
 
 mod com;
+#[cfg(test)]
+mod countdown_tests;
 pub mod logic;
 
 use std::sync::mpsc::{Receiver, channel};
@@ -120,6 +122,9 @@ impl Outlook {
                 com::now_ole()
             }
             Fetch::Failed(e) => {
+                // 標題不能停在上次的倒數
+                self.header.clear();
+                self.header.push_str("Outlook 會議");
                 self.status.push_str("讀取行事曆失敗：");
                 self.status.push_str(&e);
                 com::now_ole()
@@ -181,6 +186,10 @@ impl Module for Outlook {
         match event {
             Event::Shown => {
                 self.minutes = 0;
+                // 收著時計時器是停的：先把上次的會議換成現在的倒數，不用等 Outlook 回答
+                if !self.meetings.is_empty() {
+                    self.refresh(com::now_ole(), cx);
+                }
                 self.fetch(cx);
             }
             Event::Wake => {
