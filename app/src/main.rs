@@ -726,12 +726,12 @@ impl App {
 
     /// 重畫背景（品牌、頁面點點、圖釘、錯誤訊息），不提交。
     fn draw_background(&mut self, pinned: bool) -> Result<()> {
-        let accent = self.config.theme.accent;
-        let mut dots = [accent; config::MAX_PAGES];
+        let theme = &self.config.theme;
+        let mut dots = [theme.readable(theme.accent); config::MAX_PAGES];
         // 關掉點點：只有一個模式時本來就只有一顆（品牌綠點），一樣拿掉
         let n = if self.config.capsule.dots { self.config.pages.len().clamp(1, config::MAX_PAGES) } else { 0 };
         for (d, p) in dots.iter_mut().zip(&self.config.pages) {
-            *d = p.color.unwrap_or(accent);
+            *d = theme.readable(p.color.unwrap_or(theme.accent));
         }
         let empty = self.shown.is_empty();
         let caption = self.config.capsule.now_playing && !self.caption.is_empty();

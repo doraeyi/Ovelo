@@ -76,6 +76,42 @@ impl Default for Theme {
     }
 }
 
+/// WCAG 的相對亮度（0–1）。
+fn luminance(c: u32) -> f32 {
+    let channel = |shift: u32| {
+        let v = ((c >> shift) & 0xFF) as f32 / 255.0;
+        if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
+
+/// 兩個顏色的對比（1–21）。小字要 4.5 以上才清楚。
+pub fn contrast(a: u32, b: u32) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+impl Theme {
+    /// 是不是淺色底（文字比背景暗）。
+    pub fn is_light(&self) -> bool {
+        luminance(self.background) > luminance(self.text)
+    }
+
+    /// 強調色、警示色、模式顏色是照深色底挑的亮色，放在淺色底上會看不清楚：
+    /// 淺色主題時把同一個色相調暗到小字也讀得到。深色主題原封不動，畫的就是設定檔寫的顏色。
+    pub fn readable(&self, color: u32) -> u32 {
+        if !self.is_light() {
+            return color;
+        }
+        let mut c = color;
+        while c != 0 && contrast(c, self.background).min(contrast(c, self.surface)) < 4.5 {
+            let scale = |shift: u32| (((c >> shift) & 0xFF) * 24 / 25) << shift;
+            c = scale(16) | scale(8) | scale(0);
+        }
+        c
+    }
+}
+
 /// 語意化的顏色，對應到 [`Theme`] 的欄位。模組不直接寫死 RGB。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Color {
@@ -195,7 +231,7 @@ impl Resources {
 
     fn make_brushes(dc: &ID2D1DeviceContext, t: &Theme) -> Result<[ID2D1SolidColorBrush; 6]> {
         let b = |c: u32| unsafe { dc.CreateSolidColorBrush(&rgb(c), None) };
-        Ok([b(t.background)?, b(t.surface)?, b(t.text)?, b(t.text_dim)?, b(t.accent)?, b(t.danger)?])
+        Ok([b(t.background)?, b(t.surface)?, b(t.text)?, b(t.text_dim)?, b(t.readable(t.accent))?, b(t.readable(t.danger))?])
     }
 
     pub fn brush(&self, c: Color) -> &ID2D1SolidColorBrush {
