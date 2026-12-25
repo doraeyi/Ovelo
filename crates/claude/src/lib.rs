@@ -32,6 +32,9 @@ const PROBE_MIN_INTERVAL: i64 = 10 * 60;
 const PROBE_STUCK_AFTER: i64 = 2 * 60;
 /// 5 小時週期長度。最近這麼久內有用過 Claude，就視為週期正在進行。
 const FIVE_HOURS: i64 = 5 * 3600;
+/// 同一個週期的用量只會增加，所以比較低的數字是別的 Claude Code 視窗手上的舊資料，不採用。
+/// 但換方案會讓百分比真的變低，所以目前的數字這麼久沒有更新（秒）就改用新的。
+const LOWER_IS_OLD_FOR: i64 = 3600;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Window {
@@ -63,6 +66,17 @@ impl Window {
     }
 }
 
+/// 用新的數字取代目前的，`seen` 記錄採用的時間。上一個週期的、或同一個週期但比較低的不採用。
+fn update(current: &mut Option<Window>, seen: &mut i64, new: Option<Window>, now: i64) {
+    let Some(w) = new.filter(|w| !w.expired(now)) else { return };
+    let older = current.is_some_and(|c| c.resets_at.is_some() && c.resets_at == w.resets_at && w.pct < c.pct);
+    if older && now - *seen < LOWER_IS_OLD_FOR {
+        return;
+    }
+    *current = Some(w);
+    *seen = now;
+}
+
 impl AlertState {
     /// 越過新的等級時回傳 true。重置時間改變代表新週期，重新計算。
     fn cross(&mut self, w: Window, levels: &[f64]) -> bool {
@@ -85,6 +99,9 @@ pub struct ClaudeUsage {
     claude_path: Option<String>,
     five: Option<Window>,
     week: Option<Window>,
+    /// `five`、`week` 目前的數字是什麼時候採用的（Unix 秒）。
+    five_seen: i64,
+    week_seen: i64,
     /// 最後一次拿到用量的時間（Unix 秒），不論來源。
     sent_at: i64,
     /// 最後一次知道使用者在用 Claude 的時間（Stop hook 通知）。
@@ -135,6 +152,8 @@ impl ClaudeUsage {
             claude_path: None,
             five: None,
             week: None,
+            five_seen: 0,
+            week_seen: 0,
             sent_at: 0,
             last_activity: 0,
             status: Status::Ok,
@@ -158,16 +177,10 @@ impl ClaudeUsage {
     /// 套用一筆新的用量（來自 status line 或探測），必要時提醒。
     fn apply(&mut self, five: Option<Window>, week: Option<Window>, at: i64, cx: &mut dyn Context) {
         // 只更新有送來的窗口：Claude Code 會在窗口重置後暫時不送那個窗口
-        // 別的 Claude Code 視窗可能還拿著上一個週期的數字，不要蓋掉新的
+        // 別的 Claude Code 視窗可能還拿著比較舊的數字，不要蓋掉新的
         let now = now_unix();
-        let five = five.filter(|w| !w.expired(now));
-        let week = week.filter(|w| !w.expired(now));
-        if five.is_some() {
-            self.five = five;
-        }
-        if week.is_some() {
-            self.week = week;
-        }
+        update(&mut self.five, &mut self.five_seen, five, now);
+        update(&mut self.week, &mut self.week_seen, week, now);
         self.sent_at = at;
         self.status = Status::Ok;
         if let Some(msg) = self.check_alerts() {
@@ -499,6 +512,24 @@ mod tests {
         m.status = Status::NeedsLogin;
         m.refresh(20_000);
         assert!(m.header.contains("claude /login"));
+    }
+
+    #[test]
+    fn older_numbers_from_another_window_are_ignored() {
+        let w = |pct, resets_at| Some(Window { pct, resets_at });
+        let (mut cur, mut seen) = (None, 0);
+        update(&mut cur, &mut seen, w(62.0, Some(9000)), 100);
+        update(&mut cur, &mut seen, w(35.0, Some(9000)), 200);
+        assert_eq!((cur, seen), (w(62.0, Some(9000)), 100), "同一個週期不會變少");
+        update(&mut cur, &mut seen, w(64.0, Some(9000)), 300);
+        assert_eq!(cur, w(64.0, Some(9000)));
+        update(&mut cur, &mut seen, None, 310);
+        update(&mut cur, &mut seen, w(99.0, Some(310)), 310);
+        assert_eq!(cur, w(64.0, Some(9000)), "沒送來、已經過期的都不採用");
+        update(&mut cur, &mut seen, w(20.0, Some(9000)), 300 + LOWER_IS_OLD_FOR);
+        assert_eq!(cur, w(20.0, Some(9000)), "很久沒有更高的數字：可能換了方案");
+        update(&mut cur, &mut seen, w(3.0, Some(20_000)), 4000);
+        assert_eq!(cur, w(3.0, Some(20_000)), "新的週期從頭算");
     }
 
     #[test]
