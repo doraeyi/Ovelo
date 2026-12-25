@@ -3,7 +3,7 @@
 //! - 只用 `GetActiveObject` 連上**已經開著**的 Outlook，不會替使用者啟動 Outlook。
 //! - 只讀主旨、開始／結束時間、地點、是否全天；這些不會觸發 Outlook 的「程式存取」安全提示
 //!   （收件人、寄件者之類的欄位才會）。
-//! - 新版 Outlook（olk.exe）沒有 COM 介面，讀不到；會回報「沒有開啟傳統版 Outlook」。
+//! - 新版 Outlook（olk.exe）沒有 COM 介面，讀不到。電腦上只有新版時回報 `NotInstalled`，傳統版沒開時回報 `NotRunning`。
 
 use windows::Win32::Foundation::SYSTEMTIME;
 use windows::Win32::Globalization::{GetDateFormatEx, GetTimeFormatEx, TIME_FORMAT_FLAGS};
@@ -27,6 +27,8 @@ const DISPID_PROPERTYPUT: i32 = -3;
 #[derive(Debug)]
 pub enum Fetch {
     Ok { meetings: Vec<Meeting>, now: f64 },
+    /// 電腦上沒有傳統版 Outlook（可能只有新版）。
+    NotInstalled,
     NotRunning,
     Failed(String),
 }
@@ -52,7 +54,7 @@ pub fn fetch() -> Fetch {
 
 unsafe fn read_today() -> Fetch {
     let Ok(clsid) = (unsafe { CLSIDFromProgID(w!("Outlook.Application")) }) else {
-        return Fetch::NotRunning;
+        return Fetch::NotInstalled;
     };
     let mut unk: Option<IUnknown> = None;
     if unsafe { GetActiveObject(&clsid, None, &mut unk) }.is_err() {

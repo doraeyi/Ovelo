@@ -28,6 +28,7 @@ const PAD: f32 = 14.0;
 const HEADER_H: f32 = 36.0;
 const ROW_H: f32 = 36.0;
 const TIME_W: f32 = 92.0;
+const NOT_INSTALLED: &str = "只能讀傳統版 Outlook，這台電腦沒有安裝";
 
 struct Row {
     range: String,
@@ -45,6 +46,8 @@ pub struct Outlook {
     header: String,
     /// 讀不到時的說明（Outlook 沒開、發生錯誤）；空字串代表正常。
     status: String,
+    /// 電腦上沒有傳統版 Outlook，點了也沒有東西可以開。
+    missing: bool,
     loading: Option<Receiver<Fetch>>,
     /// 上次問 Outlook 之後過了幾分鐘。一直看得到時（面板固定開著、副螢幕儀表板）每 5 分鐘重問一次，接住新排的會議。
     minutes: u8,
@@ -64,6 +67,7 @@ impl Outlook {
             lines: Vec::new(),
             header: "Outlook 會議".to_owned(),
             status: String::new(),
+            missing: false,
             loading: None,
             minutes: 0,
         }
@@ -107,14 +111,15 @@ impl Outlook {
 
     fn apply(&mut self, fetch: Fetch, cx: &mut dyn Context) {
         self.status.clear();
+        self.missing = matches!(fetch, Fetch::NotInstalled);
         let now = match fetch {
             Fetch::Ok { meetings, now } => {
                 self.meetings = meetings;
                 now
             }
-            Fetch::NotRunning => {
+            Fetch::NotInstalled | Fetch::NotRunning => {
                 self.meetings.clear();
-                self.status.push_str("沒有開啟傳統版 Outlook");
+                self.status.push_str(if self.missing { NOT_INSTALLED } else { "沒有開啟傳統版 Outlook" });
                 self.header.clear();
                 self.header.push_str("Outlook 會議");
                 com::now_ole()
@@ -144,6 +149,7 @@ pub fn probe() -> String {
             .collect::<Vec<_>>()
             .join("
 "),
+        Fetch::NotInstalled => NOT_INSTALLED.into(),
         Fetch::NotRunning => "沒有開啟傳統版 Outlook".into(),
         Fetch::Failed(e) => format!("失敗：{e}"),
     }
@@ -197,12 +203,16 @@ impl Module for Outlook {
                 }
                 self.refresh(com::now_ole(), cx);
             }
+            Event::Click { .. } if self.missing => {}
             Event::Click { y, .. } if y < HEADER_H || !self.status.is_empty() => open_calendar(),
             _ => {}
         }
     }
 
     fn tooltip(&self, _x: f32, y: f32) -> Option<&str> {
+        if self.missing {
+            return None;
+        }
         if y < HEADER_H || !self.status.is_empty() {
             return Some("開啟 Outlook 行事曆");
         }

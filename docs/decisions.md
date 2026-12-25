@@ -631,7 +631,7 @@ CLAUDE.md 第 3 節已加入「設定視窗」一段（使用者同意）。
 **Outlook 會議模組**（`crates/outlook`）：每次展開在背景執行緒用 COM（IDispatch 晚期繫結）問**已經開著**的傳統版 Outlook，讀今天還沒結束的會議（只讀主旨、時間、地點、全天，不會觸發 Outlook 的程式存取安全提示），讀完執行緒就結束。展開期間只在整分喚醒更新倒數。
 - `Restrict` 的日期要用使用者地區設定的格式，所以用 `GetDateFormatEx(DATE_SHORTDATE)` 加 24 小時制 `HH:mm` 組字串。
 - 日期欄位是 `VT_DATE`，`f64::try_from(&VARIANT)` 讀不到（回傳 0），要直接讀 `date` 欄位。
-- 新版 Outlook（olk.exe）沒有 COM 介面，讀不到，顯示「沒有開啟傳統版 Outlook」。
+- 新版 Outlook（olk.exe）沒有 COM 介面，讀不到。電腦上沒有傳統版時顯示「只能讀傳統版 Outlook，這台電腦沒有安裝」，點了沒有動作；有裝但沒開時顯示「沒有開啟傳統版 Outlook」，點一下會開啟。
 - **驗證**：`cargo run -p ovelo-outlook --example outlook_probe` 在開發機上連到執行中的 Outlook，132 ms 讀完；把範圍暫時放寬到前後 14 天讀到 5 個會議，時間正確。
 
 ## 2026-11-30　全域快捷鍵、收合顯示歌名、模組選項頁、開機自動啟動
