@@ -233,10 +233,7 @@ struct ModesLayout {
 
 /// 設定檔現在的內容；不存在當成空的。
 fn read_source() -> Result<String, String> {
-    match std::fs::read_to_string(config::path()) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        r => r.map_err(|e| format!("讀不到設定檔：{e}")),
-    }
+    config::read(&config::path()).map(Option::unwrap_or_default)
 }
 
 /// 存檔：先寫到旁邊再換過去。直接覆寫會先把檔案清空，這時當機就整份不見；
@@ -1355,7 +1352,7 @@ impl View {
             src = edit::set_raw(&src, section, key, text);
         }
         if let Err(e) = save_source(&config::path(), &src) {
-            self.errors = vec![format!("存不了設定檔：{e}")];
+            self.errors = vec![format!("存不了設定檔：{}", config::why(&e))];
             return;
         }
         self.reload();
@@ -1382,7 +1379,7 @@ impl View {
             src = edit::add_section(&src, &format!("page.p{}", i + 1), &entries);
         }
         if let Err(e) = save_source(&config::path(), &src) {
-            self.errors = vec![format!("存不了設定檔：{e}")];
+            self.errors = vec![format!("存不了設定檔：{}", config::why(&e))];
             return;
         }
         self.reload();
@@ -1575,7 +1572,8 @@ mod tests {
             // 換不過去（別的程式不讓人取代）：舊的內容完整留著，也不留下暫存檔
             use std::os::windows::fs::OpenOptionsExt as _;
             let _held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&p).unwrap();
-            assert!(save_source(&p, "a = 3\n").is_err());
+            let e = save_source(&p, "a = 3\n").unwrap_err();
+            assert!(config::why(&e).contains("正被別的程式使用"), "{e}");
         }
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "a = 2\n");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
