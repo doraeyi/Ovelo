@@ -46,6 +46,8 @@ pub enum Out {
     Loaded(Vec<(bool, String)>),
     /// 存檔在，但現在讀不到（例如被防毒或備份軟體鎖住）。讀到之前不能存，會蓋掉它。
     LoadFailed,
+    /// 存檔或刪檔失敗，要告訴使用者的話。連續失敗只送第一次。
+    DiskError(&'static str),
 }
 
 /// 存檔位置（內容用 DPAPI 加密）。
@@ -73,9 +75,11 @@ fn load(p: &Path) -> std::io::Result<Vec<(bool, String)>> {
     Ok(Vec::new())
 }
 
-fn delete(p: &Path) {
-    let _ = std::fs::remove_file(p);
-    let _ = std::fs::remove_file(set_aside(p));
+/// 刪除存檔，回傳是不是真的都不在了。
+fn delete(p: &Path) -> bool {
+    [p.to_owned(), set_aside(p)].iter().fold(true, |ok, p| {
+        ok & std::fs::remove_file(p).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(()) } else { Err(e) }).is_ok()
+    })
 }
 
 pub fn spawn(waker: Waker) -> std::io::Result<(Sender<Cmd>, Receiver<Out>)> {
@@ -83,6 +87,8 @@ pub fn spawn(waker: Waker) -> std::io::Result<(Sender<Cmd>, Receiver<Out>)> {
     let (out, rx) = channel();
     std::thread::Builder::new().stack_size(128 * 1024).spawn(move || {
         let mut clip = Clip::new();
+        // 上一次存檔失敗過：每複製一次就存一次，不要每次都提醒
+        let mut save_failed = false;
         // 模組被移除時 Sender 消失，recv 失敗，執行緒結束
         while let Ok(cmd) = cmds.recv() {
             let result = match cmd {
@@ -90,12 +96,11 @@ pub fn spawn(waker: Waker) -> std::io::Result<(Sender<Cmd>, Receiver<Out>)> {
                 Cmd::Write(text) => Some(Out::Wrote(clip.write(&text))),
                 Cmd::Load => Some(load(&path()).map_or(Out::LoadFailed, Out::Loaded)),
                 Cmd::Save(plain) => {
-                    save(&plain);
-                    None
+                    let first = !std::mem::replace(&mut save_failed, !save(&path(), &plain));
+                    (save_failed && first).then_some(Out::DiskError("剪貼簿歷史存不了，檔案可能正被使用"))
                 }
                 Cmd::Delete => {
-                    delete(&path());
-                    None
+                    (!delete(&path())).then_some(Out::DiskError("剪貼簿歷史的檔案刪不掉，下次啟動再試"))
                 }
             };
             if let Some(r) = result {
@@ -279,17 +284,19 @@ fn put(format: u32, bytes: &[u8]) -> bool {
 
 // ── 存檔 ────────────────────────────────────────────────
 
-fn save(plain: &[u8]) {
-    let Some(data) = protect(plain) else { return };
-    let p = path();
+/// 加密後存檔，回傳有沒有存成功。
+fn save(p: &Path, plain: &[u8]) -> bool {
+    let Some(data) = protect(plain) else { return false };
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
     // 先寫到旁邊再換過去：寫到一半當掉也不會弄壞原本的檔案。旁邊那份也是加密過的
     let tmp = p.with_extension("tmp");
-    if std::fs::write(&tmp, data).is_err() || std::fs::rename(&tmp, &p).is_err() {
+    let ok = std::fs::write(&tmp, data).and_then(|()| std::fs::rename(&tmp, p)).is_ok();
+    if !ok {
         let _ = std::fs::remove_file(&tmp);
     }
+    ok
 }
 
 fn blob(data: &[u8]) -> CRYPT_INTEGER_BLOB {
@@ -350,6 +357,7 @@ mod tests {
             // 別的程式獨占檔案
             let _held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap();
             assert!(load(&p).is_err());
+            assert!(!save(&p, b"new") && !delete(&p), "失敗要說得出來，不能當成成功");
         }
         assert_eq!(load(&p).unwrap(), [(false, "舊的內容".to_owned())]);
 
@@ -358,7 +366,8 @@ mod tests {
         assert!(load(&p).unwrap().is_empty());
         assert_eq!(std::fs::read(set_aside(&p)).unwrap(), b"garbage");
         std::fs::write(&p, b"x").unwrap();
-        delete(&p);
+        assert!(delete(&p));
+        assert!(delete(&p), "本來就沒有檔案不算失敗");
         assert!(!p.exists() && !set_aside(&p).exists());
         std::fs::remove_dir(&dir).unwrap();
     }
