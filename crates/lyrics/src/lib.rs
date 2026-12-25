@@ -184,6 +184,7 @@ impl LyricsModule {
             Lyrics::Loading => View::Message("正在找歌詞…"),
             Lyrics::Instrumental => View::Message("純音樂"),
             Lyrics::None => View::Message("沒有歌詞"),
+            Lyrics::Failed => View::Message("連不上歌詞網站，點一下重試"),
             Lyrics::Synced(_) => View::Line(logic::current_index(&self.lines, pos)),
         };
         if view != self.view {
@@ -277,6 +278,12 @@ impl Module for LyricsModule {
                 }
             }
             Event::Timer(TICK) => self.tick(cx),
+            Event::Click { .. } if matches!(self.lyrics, Lyrics::Failed) => {
+                // 馬上變成「正在找歌詞…」：看得出有反應，連點也不會重複送
+                self.lyrics = Lyrics::Loading;
+                self.tick(cx);
+                self.send(Cmd::Retry);
+            }
             _ => {}
         }
     }
@@ -379,6 +386,26 @@ mod tests {
         fn show_activity(&mut self, _: &str, _: Color, _: u32) {}
         fn set_badge(&mut self, _: &str) {}
         fn show_rich_activity(&mut self, _: u32, _: ovelo_api::Placement) {}
+    }
+
+    #[test]
+    fn offline_is_not_shown_as_no_lyrics_and_a_click_retries() {
+        let mut m = LyricsModule::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        m.tx = Some(tx);
+        m.shared.lock().unwrap().lyrics = Some(Lyrics::Failed);
+        let mut cx = Cx(false);
+        m.event(Event::Wake, &mut cx);
+        assert!(cx.0 && m.view != View::Message("沒有歌詞"));
+        for _ in 0..3 {
+            m.event(Event::Click { x: 5.0, y: 5.0 }, &mut cx);
+        }
+        assert_eq!(m.view, View::Message("正在找歌詞…"));
+        assert_eq!(rx.try_iter().filter(|c| matches!(c, Cmd::Retry)).count(), 1, "連點只送一次");
+        // 其他狀態點了沒有作用
+        m.lyrics = Lyrics::None;
+        m.event(Event::Click { x: 5.0, y: 5.0 }, &mut cx);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

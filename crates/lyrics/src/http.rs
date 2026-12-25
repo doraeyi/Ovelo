@@ -20,6 +20,8 @@ pub enum Reply {
     NotFound,
     /// 網路錯誤、逾時、伺服器忙碌或出錯：不快取，下次再試。
     Failed,
+    /// 根本連不上（沒有網路、網站沒回應）：換一個查詢也一樣。
+    Unreachable,
 }
 
 /// 關閉時自動釋放的 WinHTTP handle。
@@ -88,7 +90,10 @@ unsafe fn get_inner(path: &str) -> Option<Reply> {
         if request.0.is_null() {
             return None;
         }
-        WinHttpSendRequest(request.0, None, None, 0, 0, 0).ok()?;
+        // 解析名稱和連線都在這一步；連上之後才慢或出錯的，會在下一步失敗
+        if WinHttpSendRequest(request.0, None, None, 0, 0, 0).is_err() {
+            return Some(Reply::Unreachable);
+        }
         WinHttpReceiveResponse(request.0, std::ptr::null_mut()).ok()?;
 
         let mut status: u32 = 0;
