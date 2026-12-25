@@ -59,6 +59,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
+use windows::Win32::UI::Input::Ime::{HIMC, ImmAssociateContext};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::Win32::Foundation::COLORREF;
 use windows::core::{Interface, Result, w};
@@ -545,6 +546,9 @@ fn main() -> Result<()> {
         // EM_LIMITTEXT（在 Win32_UI_Controls，為一個常數不開整個 feature）
         const EM_LIMITTEXT: u32 = 0x00C5;
         SendMessageW(edit, EM_LIMITTEXT, Some(WPARAM(30)), None);
+
+        // 主視窗不打字，不接輸入法：不然一顯示就要載入，開啟會慢約 0.25 秒。輸入框有自己的，點進去才載入
+        ImmAssociateContext(hwnd, HIMC::default());
 
         let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
         let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
