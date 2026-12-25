@@ -486,6 +486,8 @@ fn fetch(queries: &[logic::Query], dur_ms: u64, artists: &[String]) -> Option<Fo
                 failed = true;
                 Found::None
             }
+            // 每次連線逾時要十幾秒，三個查詢都等完要半分鐘以上
+            (_, Reply::Unreachable) => return None,
         };
         if found != Found::None {
             return Some(found);
