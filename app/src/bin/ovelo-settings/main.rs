@@ -267,6 +267,17 @@ impl App {
         }
     }
 
+    /// 換到不同縮放的螢幕：輸入框的字型是照像素建立的，要重建一個，文字才會和畫面其他地方一樣大。
+    fn rescale_edit(&mut self) {
+        let font = edit_font(self.scale());
+        unsafe {
+            SendMessageW(self.edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+            let _ = DeleteObject(HGDIOBJ(self.font.0));
+        }
+        self.font = font;
+        self.place_edit();
+    }
+
     fn redraw(&self) {
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, false);
@@ -387,6 +398,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 // 系統建議的新位置與大小（換到不同 DPI 的螢幕時）
                 let r = &*(lp.0 as *const RECT);
                 let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                (*app).rescale_edit();
                 (*app).redraw();
             }
             // 切回設定視窗：使用者可能剛用記事本改過設定檔
@@ -449,6 +461,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         LRESULT(0)
     }
+}
+
+/// 輸入框的字型：14 DIP，和旁邊用 DirectWrite 畫的文字相近。
+fn edit_font(scale: f32) -> HFONT {
+    use windows::Win32::Graphics::Gdi::{CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS};
+    let height = -(14.0 * scale) as i32;
+    let face = w!("Segoe UI Variable Text");
+    unsafe { CreateFontW(height, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, face) }
 }
 
 /// 0xRRGGBB → GDI 的 COLORREF（0x00BBGGRR）。
@@ -525,22 +545,8 @@ fn main() -> Result<()> {
             Some(instance.into()),
             None,
         )?;
-        let font = CreateFontW(
-            -(14.0 * scale) as i32,
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            windows::Win32::Graphics::Gdi::DEFAULT_CHARSET,
-            windows::Win32::Graphics::Gdi::OUT_DEFAULT_PRECIS,
-            windows::Win32::Graphics::Gdi::CLIP_DEFAULT_PRECIS,
-            windows::Win32::Graphics::Gdi::CLEARTYPE_QUALITY,
-            0,
-            w!("Segoe UI Variable Text"),
-        );
+        // 用視窗所在螢幕的縮放：視窗可能開在和主螢幕縮放不同的螢幕上
+        let font = edit_font(GetDpiForWindow(hwnd) as f32 / 96.0);
         SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
         // EM_LIMITTEXT（在 Win32_UI_Controls，為一個常數不開整個 feature）
         const EM_LIMITTEXT: u32 = 0x00C5;
@@ -589,4 +595,23 @@ fn main() -> Result<()> {
         drop(Box::from_raw(app));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Gdi::{GetObjectW, LOGFONTW};
+
+    #[test]
+    fn edit_font_follows_the_scale() {
+        for (scale, height) in [(1.0, -14), (1.25, -17), (1.5, -21), (2.0, -28)] {
+            let font = edit_font(scale);
+            let mut lf = LOGFONTW::default();
+            unsafe {
+                GetObjectW(HGDIOBJ(font.0), size_of::<LOGFONTW>() as i32, Some((&raw mut lf).cast()));
+                let _ = DeleteObject(HGDIOBJ(font.0));
+            }
+            assert_eq!(lf.lfHeight, height, "縮放 {scale}");
+        }
+    }
 }
