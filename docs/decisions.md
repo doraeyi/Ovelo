@@ -472,6 +472,8 @@ underrun 後由音訊引擎自己補靜音，串流維持 running，藍牙音訊
 - `show_rich_activity` 多一個 `Placement`：`Capsule`（原本的膠囊卡片）或 `BottomRight`（核心另開的小視窗，`app/src/corner.rs`）。
   模組只選位置；藍牙模組原本以 `card_position` 設定，2026-11-26 起固定為右下角（見下方）。
 - 卡片零件動畫：`Module::activity_layers` 回傳 `Layer { rect, intro }`，核心各畫一次後交給 DComp 播 `Intro`（Rise／Grow／Lift／Frames）。
+- **跟著 Windows 的「動畫效果」設定**（2026-12-25 補）：使用者關掉它（設定 → 協助工具 → 視覺效果）時，膠囊、面板與卡片一步到位、通知不閃、零件直接停在最後的樣子；右下角卡片只留 0.15 秒的淡入。
+  每次動畫開始前用 `SPI_GETCLIENTAREAANIMATION` 問一次（`spring::motion_on`），不監聽、不加自己的設定。關掉時改用 1 毫秒走完的 `Spring::jump()`，中途打斷與結束計時器都照原本的流程。
 - AirPods 卡片照 iPhone 的樣子：左邊一對耳機、右邊充電盒持續旋轉，下面各一個電量圓環（耳機取左右耳較低者）。
   旋轉圖是兩張 96 格（每列 12 格）的 sprite sheet（`crates/bluetooth/assets/pro_buds.png`、`pro_case.png`，共 740 KB 內嵌），
   `Intro::Frames { looping: true }` 用 X、Y 兩條步進位移動畫換格，預先寫好 30 秒，由 DWM 執行。

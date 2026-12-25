@@ -40,7 +40,7 @@ use windows::core::{Error, Result, w};
 use config::Config;
 use gfx::{Gfx, SlotVisual};
 use layout::{Geometry, Layout, Shape, panel_size};
-use spring::{Spring, Track};
+use spring::{Spring, Track, motion_on};
 
 // ── 互動參數 ─────────────────────────────────────────────
 /// 展開時高度比寬度晚開始；收合時寬度比高度晚開始（CLAUDE.md 第 7 節）。
@@ -1429,6 +1429,7 @@ impl App {
         let grows = dest.right - dest.left > current[1] - current[0] + 0.5 || dest.bottom > current[2] + 0.5;
         let taller = dest.bottom > current[2] + 0.5;
         let (spring, width_lag, height_lag) = match (grows, taller) {
+            _ if !motion_on() => (Spring::jump(), 0.0, 0.0),
             (true, true) => (self.spring_open, 0.0, OPEN_HEIGHT_LAG),
             (true, false) => (self.spring_open, 0.0, 0.0),
             (false, _) => (self.spring_close, CLOSE_WIDTH_LAG, 0.0),
