@@ -36,7 +36,7 @@ pub fn set_raw(src: &str, section: &str, key: &str, text: &str) -> String {
     for line in src.split_inclusive('\n') {
         let start = offset;
         offset += line.len();
-        let t = line.trim();
+        let t = &plain(line);
         if t.starts_with('[') && !t.starts_with("[[") {
             current = t.trim_start_matches('[').split(']').next().unwrap_or("").trim().to_owned();
             if current == section {
@@ -125,7 +125,7 @@ pub fn remove_section(src: &str, section: &str) -> String {
     let mut out = String::with_capacity(src.len());
     let mut skipping = false;
     for line in src.split_inclusive('\n') {
-        let t = line.trim();
+        let t = &plain(line);
         if t.starts_with('[') && !t.starts_with("[[") {
             let name = t.trim_start_matches('[').split(']').next().unwrap_or("").trim();
             skipping = name == section;
@@ -142,6 +142,25 @@ pub fn remove_section(src: &str, section: &str) -> String {
         }
     }
     out
+}
+
+/// 換成最簡單的寫法再比對：`[ page."工作" ]` 是 `[page.工作]`，`"width" = 1` 是 `width = 1`，檔案開頭的 BOM 拿掉。
+/// 這些寫法讀得懂，比對時也要認得，否則會多加一份：模式重複，或是「重複定義」讓整個設定檔讀不了。
+fn plain(line: &str) -> String {
+    let t = line.trim_start_matches('\u{FEFF}').trim();
+    if t.starts_with('[')
+        && let Ok(root) = ovelo_api::config::parse(t)
+    {
+        let mut section = &root;
+        while let Some(child) = section.keys().next().and_then(|k| section.table(k)) {
+            section = child;
+        }
+        return format!("[{}]", section.path());
+    }
+    match t.strip_prefix('"').and_then(|rest| rest.split_once('"')) {
+        Some((key, rest)) if rest.trim_start().starts_with('=') => format!("{key}{rest}"),
+        _ => t.to_owned(),
+    }
 }
 
 /// TOML 字串值：加上雙引號，跳脫 `\` 與 `"`。
@@ -268,6 +287,23 @@ mod tests {
         );
         // 字串裡的 # 不是註解
         assert_eq!(set_raw("[a]\nc = \"#fff\" # x\n", "a", "c", "\"#000\""), "[a]\nc = \"#000\" # x\n");
+    }
+
+    /// 讀得懂的寫法，寫回時也要認得，不可以多加一份。
+    #[test]
+    fn other_ways_to_write_the_same_thing() {
+        let src = "[capsule]\nwidth = 188 # 寬\n";
+        for (from, to) in [("[capsule]", "\u{FEFF}[capsule]"), ("[capsule]", "[ \"capsule\" ] # 膠囊"), ("width", "\"width\"")] {
+            let src = src.replace(from, to);
+            assert_eq!(set_raw(&src, "capsule", "width", "192"), src.replace("188", "192"));
+        }
+        let rest = "[page.b]\nmodules = []\n";
+        for header in ["[page.\"工作\"]", "[ page . \"工作\" ]", "[page.\"工作\"] # [註解]"] {
+            assert_eq!(remove_section(&format!("{header}\nmodules = []\n{rest}"), "page.工作"), rest);
+        }
+        // 陣列裡的字串不是設定名稱
+        let src = "[a]\nlist = [\n    \"width = 3\",\n]\nwidth = 1\n";
+        assert_eq!(set_raw(src, "a", "width", "2"), src.replace("width = 1", "width = 2"));
     }
 
     #[test]
