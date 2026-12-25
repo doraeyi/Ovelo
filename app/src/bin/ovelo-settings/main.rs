@@ -5,7 +5,7 @@
 //!
 //! - 從系統匣「設定…」或面板的齒輪開啟；只在打開時執行，關掉就整個結束，Ovelo 本體不常駐它的任何資源。
 //! - 用 Direct2D 自己畫（不用 GUI 框架），文字樣式與顏色和面板共用 `ovelo_api` 的 `Canvas`／`Theme`。
-//!   不常駐，所以用一般的 HWND render target（GPU）即可，不必像本體一樣堅持 WARP。
+//!   用 Direct2D 的 HWND render target，和本體一樣用 CPU 畫。
 //! - 改的設定寫回 `config.toml`（只換掉改動的值，註解保留），本體靠檔案變更事件自己套用。
 //!
 //! 第一版：視窗、側邊導覽（模式／瀏海／關於）、目前設定的檢視。編輯、拖曳、預覽在之後的版本加入。
@@ -41,7 +41,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_SIZE_U, D2D1_ALPHA_MODE_UNKNOWN, D2D1_PIXEL_FORMAT};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE,
     D2D1_FEATURE_LEVEL_DEFAULT, D2D1CreateFactory, ID2D1DeviceContext, ID2D1Factory1, ID2D1HwndRenderTarget,
 };
 use windows::Win32::Graphics::DirectWrite::{DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory, IDWriteFactory};
@@ -123,7 +123,8 @@ impl App {
         }
         let (w, h) = self.client_px();
         let props = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            // 用 CPU 畫：不用載入顯示卡驅動，開得比較快、記憶體也少很多（數據見 docs/decisions.md）
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
             pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_UNKNOWN, alphaMode: D2D1_ALPHA_MODE_UNKNOWN },
             dpiX: 0.0,
             dpiY: 0.0,
