@@ -53,6 +53,8 @@ pub enum Cmd {
     Fetched(String, u64, Option<Found>),
     /// 開啟或關閉影片背景（關閉時不解碼封面）。
     Video(bool),
+    /// 使用者點了「連不上…點一下重試」。
+    Retry,
     Quit,
 }
 
@@ -64,8 +66,10 @@ pub enum Lyrics {
     Loading,
     Synced(Arc<Vec<Line>>),
     Instrumental,
-    /// 找不到或抓不到。
+    /// 找不到。
     None,
+    /// 網路不通或歌詞網站沒回應：不代表沒有歌詞，可以重試。
+    Failed,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -174,6 +178,7 @@ fn run(shared: Shared, waker: Waker, events: Sender<Cmd>, rx: Receiver<Cmd>, vid
             Cmd::Visible(v) => w.set_visible(v),
             Cmd::Fetched(key, asked_ms, found) => w.fetched(key, asked_ms, found),
             Cmd::Video(on) => w.set_video(on),
+            Cmd::Retry => w.publish_lyrics(),
             Cmd::Quit => break,
         }
     }
@@ -398,10 +403,10 @@ impl Worker {
             Some(Found::Synced(lines)) => Lyrics::Synced(Arc::new(lines)),
             Some(Found::Instrumental) => Lyrics::Instrumental,
             Some(Found::None) => Lyrics::None,
-            // 網路錯誤：不快取，這次顯示「沒有歌詞」，下次展開或換歌再試
+            // 網路錯誤：不快取，點一下、下次展開或換歌時再試
             None => {
                 if self.track.as_ref().is_some_and(|t| t.key == key) {
-                    self.publish(|i| i.lyrics = Some(Lyrics::None));
+                    self.publish(|i| i.lyrics = Some(Lyrics::Failed));
                 }
                 return;
             }
