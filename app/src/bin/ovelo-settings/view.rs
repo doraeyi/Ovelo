@@ -1569,6 +1569,19 @@ mod tests {
         }
     }
 
+    /// 沒指定顏色的模式跟著強調色：重寫模式時不可以多寫一個 color。
+    #[test]
+    fn modes_without_a_color_keep_following_the_accent() {
+        let mut v = View::load();
+        v.cfg = Config::default();
+        let page = |color| config::Page { name: Some("a".into()), label: Some("甲".into()), color, modules: vec!["clock".into()] };
+        v.cfg.pages = vec![page(None), page(Some(0x60A5FA))];
+        let keys = |d: &Draft| page_entries(d).iter().map(|(k, _)| *k).collect::<Vec<_>>();
+        let drafts = v.drafts();
+        assert_eq!(keys(&drafts[0]), ["name", "modules"]);
+        assert_eq!(page_entries(&drafts[1])[1], ("color", "\"#60A5FA\"".to_owned()));
+    }
+
     #[test]
     fn saving_replaces_the_file_in_one_step() {
         let dir = std::env::temp_dir().join(format!("ovelo-save-{}", std::process::id()));
@@ -1666,18 +1679,5 @@ mod tests {
         for (v, _) in HOTKEYS {
             assert!(crate::hotkey::parse(v).is_ok(), "{v}");
         }
-    }
-
-    /// 沒指定顏色的模式跟著強調色：重寫模式時不可以多寫一個 color。
-    #[test]
-    fn modes_without_a_color_keep_following_the_accent() {
-        let mut v = View::load();
-        v.cfg = Config::default();
-        let page = |color| config::Page { name: Some("a".into()), label: Some("甲".into()), color, modules: vec!["clock".into()] };
-        v.cfg.pages = vec![page(None), page(Some(0x60A5FA))];
-        let keys = |d: &Draft| page_entries(d).iter().map(|(k, _)| *k).collect::<Vec<_>>();
-        let drafts = v.drafts();
-        assert_eq!(keys(&drafts[0]), ["name", "modules"]);
-        assert_eq!(page_entries(&drafts[1])[1], ("color", "\"#60A5FA\"".to_owned()));
     }
 }
