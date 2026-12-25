@@ -34,12 +34,24 @@ Ovelo 會把下面第 2 步的 hook 與 status line 寫進 Claude Code 的 `sett
 
 ### 1. Ovelo 設定檔
 
-`%APPDATA%\Ovelo\config.toml` 的模組清單加上 `claude`：
+在 `%APPDATA%\Ovelo\config.toml` 把 `claude` 加進面板。設定檔裡有 `[page.<名稱>]`（用設定視窗安排過模式）時，
+加進其中一個模式的 `modules`；這時 `[modules] enabled` 沒有作用：
+
+```toml
+[page.work]
+modules = ["clock", "media", "claude"]
+```
+
+沒有任何 `[page.<名稱>]` 時，加進 `[modules]`：
 
 ```toml
 [modules]
 enabled = ["clock", "media", "claude"]
+```
 
+提醒的選項：
+
+```toml
 [module.claude]
 alerts = true       # 用量達 80%、95% 時提醒
 ```
