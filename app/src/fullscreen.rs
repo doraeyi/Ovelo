@@ -13,6 +13,9 @@ use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetDesktopWindow, G
 
 pub use windows::Win32::UI::Shell::ABN_FULLSCREENAPP;
 
+/// 收到「離開全螢幕」但視窗還蓋滿螢幕時，每次隔多久再看一次（毫秒）。間隔越來越長，看完就停，全螢幕期間不會一直喚醒。
+pub const RECHECK_MS: [u32; 4] = [100, 300, 900, 2700];
+
 fn appbar_data(hwnd: HWND, msg: u32) -> APPBARDATA {
     APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: hwnd, uCallbackMessage: msg, ..Default::default() }
 }

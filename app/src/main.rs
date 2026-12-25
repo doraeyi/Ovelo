@@ -66,6 +66,8 @@ const TIMER_TOOLTIP: usize = 8;
 /// 面板收合一陣子後，把繪圖快取（字形等）佔的記憶體還給系統。一次性；這段時間內再展開就取消，連續開關時不會反覆重建快取。
 const TIMER_TRIM: usize = 9;
 const TRIM_DELAY_MS: u32 = 10_000;
+/// 系統說「離開全螢幕」時視窗常常還沒縮好，隔一下再看一次。只在收到通知後跑，最多 `fullscreen::RECHECK_MS` 那幾次。
+const TIMER_FULLSCREEN: usize = 11;
 /// 模組計時器：BASE + 模組代號 × 16 + 模組自訂 id。
 const TIMER_MODULE_BASE: usize = 0x1000;
 
@@ -289,6 +291,8 @@ struct App {
     appbar: bool,
     /// 有程式在膠囊這台螢幕上全螢幕：視窗已隱藏，不繪製、不計時。
     fullscreen: bool,
+    /// 收到「離開全螢幕」後，已經再看過幾次（見 `leave_fullscreen_if_uncovered`）。
+    fullscreen_tries: usize,
     /// 全螢幕期間被延後的通知數量，以及最後一則。
     deferred: u32,
     deferred_last: Option<(String, Color)>,
@@ -346,6 +350,7 @@ impl App {
             recovering: false,
             appbar: false,
             fullscreen: false,
+            fullscreen_tries: 0,
             deferred: 0,
             deferred_last: None,
             pinned: false,
@@ -1285,14 +1290,30 @@ impl App {
 
     /// 系統通知有程式進入（`opening`）或離開全螢幕。通知不分螢幕，要自己確認是不是膠囊這台。
     fn on_fullscreen_notice(&mut self, opening: bool) -> Result<()> {
-        let covers = fullscreen::foreground_covers(self.layout.monitor);
-        if opening && covers && !self.fullscreen {
-            self.enter_fullscreen()
-        } else if !opening && !covers && self.fullscreen {
-            self.exit_fullscreen()
-        } else {
-            Ok(())
+        self.kill_timer(TIMER_FULLSCREEN);
+        if !opening {
+            return self.leave_fullscreen_if_uncovered(0);
         }
+        if !self.fullscreen && fullscreen::foreground_covers(self.layout.monitor) {
+            return self.enter_fullscreen();
+        }
+        Ok(())
+    }
+
+    /// 前景視窗已經不蓋滿螢幕就顯示回來。還蓋著的話，可能只是視窗還沒縮好（系統不會再通知一次，
+    /// 不再看一次膠囊就會一直藏著），也可能是另一個全螢幕程式：隔一下再看，看完 `RECHECK_MS` 就不再看。
+    fn leave_fullscreen_if_uncovered(&mut self, tries: usize) -> Result<()> {
+        if !self.fullscreen {
+            return Ok(());
+        }
+        if !fullscreen::foreground_covers(self.layout.monitor) {
+            return self.exit_fullscreen();
+        }
+        self.fullscreen_tries = tries;
+        if let Some(&ms) = fullscreen::RECHECK_MS.get(tries) {
+            unsafe { SetTimer(Some(self.hwnd), TIMER_FULLSCREEN, ms, None) };
+        }
+        Ok(())
     }
 
     /// 啟動時如果已經有全螢幕程式在這台螢幕上，直接以隱藏狀態開始。回傳是否隱藏。
@@ -1348,6 +1369,7 @@ impl App {
     /// 離開全螢幕：顯示回來；期間有通知的話，用一則即時活動告訴使用者。
     fn exit_fullscreen(&mut self) -> Result<()> {
         self.fullscreen = false;
+        self.kill_timer(TIMER_FULLSCREEN);
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
         }
@@ -1608,6 +1630,7 @@ impl App {
             }
             TIMER_CONFIG => self.reload_config(),
             TIMER_ACTIVITY => self.end_activity(),
+            TIMER_FULLSCREEN => self.leave_fullscreen_if_uncovered(self.fullscreen_tries + 1),
             TIMER_CORNER => self.corner_out(),
             TIMER_TOOLTIP => {
                 self.show_tip();
