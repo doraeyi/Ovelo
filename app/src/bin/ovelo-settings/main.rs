@@ -5,7 +5,7 @@
 //!
 //! - 從系統匣「設定…」或面板的齒輪開啟；只在打開時執行，關掉就整個結束，Ovelo 本體不常駐它的任何資源。
 //! - 用 Direct2D 自己畫（不用 GUI 框架），文字樣式與顏色和面板共用 `ovelo_api` 的 `Canvas`／`Theme`。
-//!   不常駐，所以用一般的 HWND render target（GPU）即可，不必像本體一樣堅持 WARP。
+//!   用 Direct2D 的 HWND render target，和本體一樣用 CPU 畫。
 //! - 改的設定寫回 `config.toml`（只換掉改動的值，註解保留），本體靠檔案變更事件自己套用。
 //!
 //! 第一版：視窗、側邊導覽（模式／瀏海／關於）、目前設定的檢視。編輯、拖曳、預覽在之後的版本加入。
@@ -41,7 +41,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{D2D_SIZE_U, D2D1_ALPHA_MODE_UNKNOWN, D2D1_PIXEL_FORMAT};
 use windows::Win32::Graphics::Direct2D::{
     D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_DEFAULT, D2D1_RENDER_TARGET_USAGE_NONE,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_RENDER_TARGET_USAGE_NONE,
     D2D1_FEATURE_LEVEL_DEFAULT, D2D1CreateFactory, ID2D1DeviceContext, ID2D1Factory1, ID2D1HwndRenderTarget,
 };
 use windows::Win32::Graphics::DirectWrite::{DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory, IDWriteFactory};
@@ -59,6 +59,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
+use windows::Win32::UI::Input::Ime::{HIMC, ImmAssociateContext};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::Win32::Foundation::COLORREF;
 use windows::core::{Interface, Result, w};
@@ -123,7 +124,8 @@ impl App {
         }
         let (w, h) = self.client_px();
         let props = D2D1_RENDER_TARGET_PROPERTIES {
-            r#type: D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            // 用 CPU 畫：不用載入顯示卡驅動，開得比較快、記憶體也少很多（數據見 docs/decisions.md）
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
             pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_UNKNOWN, alphaMode: D2D1_ALPHA_MODE_UNKNOWN },
             dpiX: 0.0,
             dpiY: 0.0,
@@ -226,7 +228,8 @@ impl App {
     /// 輸入框失去焦點（點了別的地方或按 Enter）：存下內容。
     fn commit_name(&mut self) {
         let Some((key, _)) = self.edit_key else { return };
-        let mut buf = [0u16; 64];
+        // 手寫的設定檔可以比輸入框的上限長：照實際長度讀，才不會沒改就被截短存回去
+        let mut buf = vec![0u16; unsafe { GetWindowTextLengthW(self.edit) } as usize + 1];
         let n = unsafe { GetWindowTextW(self.edit, &mut buf) } as usize;
         let text = String::from_utf16_lossy(&buf[..n]);
         if self.view.commit_text(key, &text) {
@@ -266,6 +269,17 @@ impl App {
                 let _ = rt.Resize(&D2D_SIZE_U { width: w, height: h });
             }
         }
+    }
+
+    /// 換到不同縮放的螢幕：輸入框的字型是照像素建立的，要重建一個，文字才會和畫面其他地方一樣大。
+    fn rescale_edit(&mut self) {
+        let font = edit_font(self.scale());
+        unsafe {
+            SendMessageW(self.edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+            let _ = DeleteObject(HGDIOBJ(self.font.0));
+        }
+        self.font = font;
+        self.place_edit();
     }
 
     fn redraw(&self) {
@@ -358,6 +372,15 @@ impl App {
     }
 }
 
+/// 讓 DWM 不顯示（或恢復顯示）視窗；藏著時照樣能繪製和取得焦點。
+fn cloak(hwnd: HWND, on: bool) {
+    use windows::Win32::Graphics::Dwm::DWMWA_CLOAK;
+    let on = i32::from(on);
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_CLOAK, (&raw const on).cast(), size_of::<i32>() as u32);
+    }
+}
+
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         let app = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
@@ -388,6 +411,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 // 系統建議的新位置與大小（換到不同 DPI 的螢幕時）
                 let r = &*(lp.0 as *const RECT);
                 let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+                (*app).rescale_edit();
                 (*app).redraw();
             }
             // 切回設定視窗：使用者可能剛用記事本改過設定檔
@@ -460,6 +484,14 @@ fn set_title_bar(hwnd: HWND, theme: &ovelo_api::Theme) {
     }
 }
 
+/// 輸入框的字型：14 DIP，和旁邊用 DirectWrite 畫的文字相近。
+fn edit_font(scale: f32) -> HFONT {
+    use windows::Win32::Graphics::Gdi::{CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS};
+    let height = -(14.0 * scale) as i32;
+    let face = w!("Segoe UI Variable Text");
+    unsafe { CreateFontW(height, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, face) }
+}
+
 /// 0xRRGGBB → GDI 的 COLORREF（0x00BBGGRR）。
 fn colorref(rgb: u32) -> COLORREF {
     COLORREF(((rgb & 0xFF) << 16) | (rgb & 0xFF00) | ((rgb >> 16) & 0xFF))
@@ -468,6 +500,12 @@ fn colorref(rgb: u32) -> COLORREF {
 fn main() -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        // 連點兩下會同時啟動兩個，這時都還沒有視窗：排隊，等前一個的視窗出現再往下（最多等 5 秒）
+        use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
+        let turn = CreateMutexW(None, false, w!("Local\\OveloSettings")).ok();
+        if let Some(turn) = turn {
+            WaitForSingleObject(turn, 5000);
+        }
         // 已經開著：叫到前面就好，不要開第二個
         if let Ok(existing) = FindWindowW(CLASS, None) {
             if IsIconic(existing).as_bool() {
@@ -476,6 +514,8 @@ fn main() -> Result<()> {
             let _ = SetForegroundWindow(existing);
             return Ok(());
         }
+        // 還沒開過 Ovelo 就先開設定視窗：一樣先寫出附說明的預設檔，不然存檔後只會有改過的那幾項
+        config::ensure_exists();
 
         let instance = GetModuleHandleW(None)?;
         let class = WNDCLASSEXW {
@@ -531,26 +571,15 @@ fn main() -> Result<()> {
             Some(instance.into()),
             None,
         )?;
-        let font = CreateFontW(
-            -(14.0 * scale) as i32,
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            windows::Win32::Graphics::Gdi::DEFAULT_CHARSET,
-            windows::Win32::Graphics::Gdi::OUT_DEFAULT_PRECIS,
-            windows::Win32::Graphics::Gdi::CLIP_DEFAULT_PRECIS,
-            windows::Win32::Graphics::Gdi::CLEARTYPE_QUALITY,
-            0,
-            w!("Segoe UI Variable Text"),
-        );
+        // 用視窗所在螢幕的縮放：視窗可能開在和主螢幕縮放不同的螢幕上
+        let font = edit_font(GetDpiForWindow(hwnd) as f32 / 96.0);
         SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
         // EM_LIMITTEXT（在 Win32_UI_Controls，為一個常數不開整個 feature）
         const EM_LIMITTEXT: u32 = 0x00C5;
         SendMessageW(edit, EM_LIMITTEXT, Some(WPARAM(30)), None);
+
+        // 主視窗不打字，不接輸入法：不然一顯示就要載入，開啟會慢約 0.25 秒。輸入框有自己的，點進去才載入
+        ImmAssociateContext(hwnd, HIMC::default());
 
         let factory: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
         let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
@@ -575,10 +604,17 @@ fn main() -> Result<()> {
         set_title_bar(hwnd, &(*app).theme);
         (*app).set_edit_bg((*app).view.theme().surface);
         (*app).place_edit();
+        // 先讓 DWM 藏著：剛顯示的視窗是一片白，等內容畫好再露出來
+        cloak(hwnd, true);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, app as isize);
         let _ = ShowWindow(hwnd, SW_SHOW);
+        if let Some(turn) = turn {
+            let _ = ReleaseMutex(turn);
+        }
 
         let mut msg = MSG::default();
+        let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd);
+        cloak(hwnd, false);
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             // 在名稱輸入框按 Enter：讓它失去焦點，名稱就會存下
             if msg.message == WM_KEYDOWN && msg.wParam.0 == VK_RETURN.0 as usize && msg.hwnd == edit {
@@ -596,4 +632,23 @@ fn main() -> Result<()> {
         drop(Box::from_raw(app));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Gdi::{GetObjectW, LOGFONTW};
+
+    #[test]
+    fn edit_font_follows_the_scale() {
+        for (scale, height) in [(1.0, -14), (1.25, -17), (1.5, -21), (2.0, -28)] {
+            let font = edit_font(scale);
+            let mut lf = LOGFONTW::default();
+            unsafe {
+                GetObjectW(HGDIOBJ(font.0), size_of::<LOGFONTW>() as i32, Some((&raw mut lf).cast()));
+                let _ = DeleteObject(HGDIOBJ(font.0));
+            }
+            assert_eq!(lf.lfHeight, height, "縮放 {scale}");
+        }
+    }
 }

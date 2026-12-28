@@ -23,6 +23,8 @@ use crate::modules;
 
 const SIDEBAR: f32 = 220.0;
 const PAD: f32 = 32.0;
+/// 內容最寬多少。視窗最大化時再寬下去，選項的文字和右邊的開關離太遠，會對不上是哪一列。
+const MAX_CONTENT: f32 = 960.0;
 const NAV_TOP: f32 = 76.0;
 const NAV_H: f32 = 40.0;
 /// 模式頁：右邊模組清單的寬度、卡片與小膠囊的大小。
@@ -30,6 +32,8 @@ const POOL_W: f32 = 280.0;
 /// 右邊模組清單每一格的高度與間距。
 const POOL_H: f32 = 40.0;
 const POOL_GAP: f32 = 8.0;
+/// 模組很多時每列最少佔多高（格子加間距）。
+const POOL_MIN_PITCH: f32 = 26.0;
 const CARD_H: f32 = 84.0;
 const CARD_GAP: f32 = 10.0;
 /// 小膠囊最寬多少；卡片太窄時依上限平均分配，4 個一定放得下。
@@ -214,7 +218,8 @@ struct Drag {
 #[derive(Clone)]
 struct Draft {
     label: String,
-    color: u32,
+    /// None 是沒有指定，跟著強調色：不可以把當時的強調色寫進去，不然之後換強調色就不會跟著變。
+    color: Option<u32>,
     modules: Vec<String>,
     /// 副螢幕儀表板正在顯示這個模式。
     dashboard: bool,
@@ -235,10 +240,7 @@ struct ModesLayout {
 
 /// 設定檔現在的內容；不存在當成空的。
 fn read_source() -> Result<String, String> {
-    match std::fs::read_to_string(config::path()) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
-        r => r.map_err(|e| format!("讀不到設定檔：{e}")),
-    }
+    config::read(&config::path()).map(Option::unwrap_or_default)
 }
 
 /// 存檔：先寫到旁邊再換過去。直接覆寫會先把檔案清空，這時當機就整份不見；
@@ -246,6 +248,10 @@ fn read_source() -> Result<String, String> {
 fn save_source(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     // 設定檔可能是連結（例如放在同步資料夾）：換掉連結指到的檔案，不是連結本身
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    // 還沒開過 Ovelo 就先開設定視窗，或資料夾被刪掉
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
     let tmp = path.with_extension("toml.tmp");
     std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path)).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
@@ -311,7 +317,12 @@ impl View {
     }
 
     fn area(size: Size) -> Rect {
-        Rect::new(SIDEBAR + PAD, 28.0, size.w - SIDEBAR - 2.0 * PAD, size.h - 56.0)
+        Rect::new(SIDEBAR + PAD, 28.0, Self::room(size).min(MAX_CONTENT), size.h - 56.0)
+    }
+
+    /// 側邊欄右邊可以用的寬度。
+    fn room(size: Size) -> f32 {
+        size.w - SIDEBAR - 2.0 * PAD
     }
 
     /// 右邊「支援的模組」清單：內建模組，再加上設定檔裡有寫 `[module.widget-*]` 的外掛區塊。
@@ -365,16 +376,22 @@ impl View {
             y += CARD_H + CARD_GAP;
         }
         let add = (self.cfg.pages.len() < MAX_PAGES).then(|| Rect::new(area.x, y, 132.0, 32.0));
-        let editor_top = y + 48.0;
+        // 模式滿了就沒有「新增模式」，下面的往上補，視窗縮到最小時色票才放得下
+        let editor_top = if add.is_some() { y + 48.0 } else { y + 6.0 };
         let name = Rect::new(area.x, editor_top + 22.0, 220.0, 32.0);
         let swatches = std::array::from_fn(|k| Rect::new(area.x + k as f32 * (SWATCH + 10.0), editor_top + 66.0, SWATCH, SWATCH));
-        let delete = (self.cfg.pages.len() > 1).then(|| Rect::new(area.x + 232.0, editor_top + 22.0, 120.0, 32.0));
+        // 視窗縮小時輸入框讓出寬度，刪除按鈕才不會超出左邊這一欄
+        let name = Rect { w: name.w.min(left_w - 132.0), ..name };
+        let delete = (self.cfg.pages.len() > 1).then(|| Rect::new(name.x + name.w + 12.0, name.y, 120.0, 32.0));
         let px = area.x + area.w - POOL_W;
         // 兩欄、只放名稱（說明在提示裡）：模組加上外掛區塊也放得下
         let pw = (POOL_W - POOL_GAP) / 2.0;
-        let pool = (0..self.pool_ids().len())
-            .map(|k| Rect::new(px + (k % 2) as f32 * (pw + POOL_GAP), area.y + 98.0 + (k / 2) as f32 * (POOL_H + POOL_GAP), pw, POOL_H))
-            .collect();
+        // 外掛區塊很多時每列縮矮一點，全部都要看得到、拖得到（這一頁不能捲動）
+        let count = self.pool_ids().len();
+        let top = area.y + 98.0;
+        let pitch = ((area.y + area.h - top) / count.div_ceil(2) as f32).clamp(POOL_MIN_PITCH, POOL_H + POOL_GAP);
+        let h = (pitch - POOL_GAP).max(pitch * 0.8);
+        let pool = (0..count).map(|k| Rect::new(px + (k % 2) as f32 * (pw + POOL_GAP), top + (k / 2) as f32 * pitch, pw, h)).collect();
         ModesLayout { cards, chips, add, pool, name, swatches, delete, editor_top }
     }
 
@@ -576,7 +593,8 @@ impl View {
                         Control::Step {
                             section: "capsule",
                             key: "monitor",
-                            value: cfg.capsule.monitor.min(self.monitors),
+                            // 選的螢幕沒接上時膠囊會在主螢幕（見 monitors::pick），照實顯示
+                            value: if cfg.capsule.monitor > self.monitors { 0 } else { cfg.capsule.monitor },
                             step: 1,
                             lo: 0,
                             hi: self.monitors.min(CAPSULE_MONITOR.1),
@@ -593,7 +611,8 @@ impl View {
                         Control::Step {
                             section: "dashboard",
                             key: "monitor",
-                            value: cfg.dashboard.monitor.clamp(DASHBOARD_MONITOR.0, self.monitors.max(1)),
+                            // 可能比 hi 大：螢幕沒接上，儀表板不會出現
+                            value: cfg.dashboard.monitor,
                             step: 1,
                             lo: DASHBOARD_MONITOR.0,
                             hi: self.monitors.clamp(DASHBOARD_MONITOR.0, DASHBOARD_MONITOR.1),
@@ -706,7 +725,7 @@ impl View {
                 let label_h = if matches!(control, Control::Themes) { 30.0 } else { ROW };
                 c.text(label, Rect::new(card.x + 20.0, row_y, card.w - 40.0, label_h), TextStyle::Body, Color::Text, Align::Leading);
                 match *control {
-                    Control::Step { value, key, .. } => {
+                    Control::Step { value, key, hi, .. } => {
                         let minus = Rect::new(r.x, r.y, 28.0, 28.0);
                         let plus = Rect::new(r.x + r.w - 28.0, r.y, 28.0, 28.0);
                         c.fill(minus, Color::Background, 6.0);
@@ -715,6 +734,7 @@ impl View {
                         c.text("＋", plus, TextStyle::Body, Color::Text, Align::Center);
                         let text = match key {
                             "monitor" if value == 0 => "主螢幕".to_owned(),
+                            "monitor" if value > hi => "未接上".to_owned(),
                             "monitor" => format!("螢幕 {value}"),
                             k if k.ends_with("_ms") => format!("{value} ms"),
                             _ => value.to_string(),
@@ -761,7 +781,7 @@ impl View {
                         c.text("›", next, TextStyle::Body, Color::Text, Align::Center);
                         let custom = if key == "hotkey" { self.cfg.hotkey.as_str() } else { "" };
                         let text = index.map_or(custom, |i| options[i].1);
-                        c.text(text, Rect::new(r.x + 28.0, r.y, r.w - 56.0, r.h), TextStyle::Body, Color::Text, Align::Center);
+                        c.text(text, Rect::new(r.x + 34.0, r.y, r.w - 68.0, r.h), TextStyle::Body, Color::Text, Align::Center);
                     }
                     Control::DashMode { index } => {
                         let prev = Rect::new(r.x, r.y, 28.0, 28.0);
@@ -771,7 +791,7 @@ impl View {
                         c.text("‹", prev, TextStyle::Body, Color::Text, Align::Center);
                         c.text("›", next, TextStyle::Body, Color::Text, Align::Center);
                         let name = if index < self.cfg.pages.len() { self.label(index) } else { String::new() };
-                        c.text(&name, Rect::new(r.x + 28.0, r.y, r.w - 56.0, r.h), TextStyle::Body, Color::Text, Align::Center);
+                        c.text(&name, Rect::new(r.x + 34.0, r.y, r.w - 68.0, r.h), TextStyle::Body, Color::Text, Align::Center);
                     }
                     Control::Themes => {
                         for (k, b) in Self::theme_rects(*r).iter().enumerate() {
@@ -809,7 +829,7 @@ impl View {
         let Some((control, r)) = hit else { return false };
         match control {
             Control::Step { section, key, value, step, lo, hi } => {
-                let next = if x < r.x + r.w / 2.0 { value.saturating_sub(step).max(lo) } else { (value + step).min(hi) };
+                let next = if x < r.x + r.w / 2.0 { value.saturating_sub(step) } else { value + step }.clamp(lo, hi);
                 if next == value {
                     return false;
                 }
@@ -991,7 +1011,8 @@ impl View {
         }
         let area = Self::area(size);
         let top = area.y + 64.0 + TAB_H + 24.0;
-        Some((self.selected, Rect::new(area.x, top, area.w, area.y + area.h - top - 24.0)))
+        // 預覽用整個寬度：視窗大，看到的面板也大
+        Some((self.selected, Rect::new(area.x, top, Self::room(size), area.y + area.h - top - 24.0)))
     }
 
     pub fn config(&self) -> &Config {
@@ -1242,14 +1263,14 @@ impl View {
         if l.add.is_some_and(|r| r.contains(x, y)) {
             let mut drafts = self.drafts();
             let n = drafts.len();
-            drafts.push(Draft { label: format!("模式 {}", n + 1), color: PALETTE[n % PALETTE.len()], modules: Vec::new(), dashboard: false });
+            drafts.push(Draft { label: format!("模式 {}", n + 1), color: Some(PALETTE[n % PALETTE.len()]), modules: Vec::new(), dashboard: false });
             self.selected = n;
             self.write_pages(&drafts);
             return true;
         }
         if let Some(k) = l.swatches.iter().position(|r| r.contains(x, y)) {
             let mut drafts = self.drafts();
-            drafts[self.selected].color = PALETTE[k];
+            drafts[self.selected].color = Some(PALETTE[k]);
             self.write_pages(&drafts);
             return true;
         }
@@ -1347,7 +1368,7 @@ impl View {
         (0..self.cfg.pages.len())
             .map(|i| Draft {
                 label: self.label(i),
-                color: self.color(i),
+                color: self.cfg.pages[i].color,
                 modules: self.cfg.pages[i].modules.clone(),
                 dashboard: self.cfg.pages[i].name.as_deref() == Some(self.cfg.dashboard.mode.as_str()),
             })
@@ -1367,7 +1388,7 @@ impl View {
             src = edit::set_raw(&src, section, key, text);
         }
         if let Err(e) = save_source(&config::path(), &src) {
-            self.errors = vec![format!("存不了設定檔：{e}")];
+            self.errors = vec![format!("存不了設定檔：{}", config::why(&e))];
             return;
         }
         self.reload();
@@ -1386,19 +1407,24 @@ impl View {
             src = edit::set_raw(&src, "dashboard", "mode", &edit::quote(&mode));
         }
         for (i, d) in drafts.iter().enumerate() {
-            let entries = [
-                ("name", edit::quote(&d.label)),
-                ("color", edit::quote(&format!("#{:06X}", d.color))),
-                ("modules", edit::array_text(&d.modules)),
-            ];
-            src = edit::add_section(&src, &format!("page.p{}", i + 1), &entries);
+            src = edit::add_section(&src, &format!("page.p{}", i + 1), &page_entries(d));
         }
         if let Err(e) = save_source(&config::path(), &src) {
-            self.errors = vec![format!("存不了設定檔：{e}")];
+            self.errors = vec![format!("存不了設定檔：{}", config::why(&e))];
             return;
         }
         self.reload();
     }
+}
+
+/// 一個模式在設定檔裡的內容。
+fn page_entries(d: &Draft) -> Vec<(&'static str, String)> {
+    let mut entries = vec![("name", edit::quote(&d.label))];
+    if let Some(color) = d.color {
+        entries.push(("color", edit::quote(&format!("#{color:06X}"))));
+    }
+    entries.push(("modules", edit::array_text(&d.modules)));
+    entries
 }
 
 /// 模式重新編號（`p1`、`p2`…）之後，`[dashboard] mode` 要改成什麼；None 是不用改。
@@ -1531,7 +1557,27 @@ fn option_comment(section: &str, key: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn delete_button_stays_inside_the_mode_column() {
+        let mut v = View::load();
+        v.cfg = Config::default();
+        v.cfg.pages = vec![v.cfg.pages[0].clone(); 2];
+        for w in [crate::MIN_WIDTH - 16.0, 960.0, 1000.0, 1600.0] {
+            let m = v.modes_layout(View::area(Size { w, h: 680.0 }));
+            let (card, delete) = (m.cards[0], m.delete.unwrap());
+            assert!(delete.x + delete.w <= card.x + card.w + 0.01, "寬度 {w}：超出模式卡片的右緣");
+            assert!(m.name.w >= 180.0 && m.name.x + m.name.w < delete.x);
+        }
+    }
+
     /// 「瀏海」與「模組選項」頁：同一欄裡，控制項不可以疊到下一個（主題按鈕曾經蓋到強調色）。
+    #[test]
+    fn content_stops_growing_in_a_wide_window() {
+        assert_eq!(View::area(Size { w: 1000.0, h: 680.0 }).w, 1000.0 - SIDEBAR - 2.0 * PAD);
+        assert_eq!(View::area(Size { w: 1920.0, h: 1040.0 }).w, MAX_CONTENT);
+        assert_eq!(View::area(Size { w: 3840.0, h: 2100.0 }).w, MAX_CONTENT);
+    }
+
     #[test]
     fn controls_do_not_overlap() {
         let mut v = View::load();
@@ -1553,9 +1599,20 @@ mod tests {
                     }
                 }
             }
+            v.cfg.pages = vec![v.cfg.pages[0].clone(); MAX_PAGES];
+            let full = v.modes_layout(area);
+            assert!(full.swatches[7].y + full.swatches[7].h + 4.0 <= size.h, "模式滿了時色票超出視窗：{}", size.h);
+            v.cfg = Config::default();
             let m = v.modes_layout(area);
             assert!(m.swatches[7].x + m.swatches[7].w < m.pool[0].x, "色票疊到模組清單");
             assert!(m.delete.is_none_or(|d| d.x + d.w < m.pool[0].x), "刪除按鈕疊到模組清單");
+            let widgets: String = (0..12).map(|i| format!("[module.widget-p{i}]\n")).collect();
+            v.cfg = config::from_table(&ovelo_api::config::parse(&widgets).unwrap()).0;
+            let pool = v.modes_layout(area).pool;
+            assert_eq!(pool.len(), modules::INFO.len() + 12);
+            assert!(pool.iter().all(|r| r.y + r.h <= size.h && r.h >= 20.0), "外掛很多時清單超出視窗：{}", size.h);
+            assert!(pool.windows(3).all(|r| r[0].y + r[0].h < r[2].y), "清單上下重疊");
+            v.cfg = Config::default();
         }
     }
 
@@ -1583,19 +1640,32 @@ mod tests {
         }
     }
 
+    /// 沒指定顏色的模式跟著強調色：重寫模式時不可以多寫一個 color。
+    #[test]
+    fn modes_without_a_color_keep_following_the_accent() {
+        let mut v = View::load();
+        v.cfg = Config::default();
+        let page = |color| config::Page { name: Some("a".into()), label: Some("甲".into()), color, modules: vec!["clock".into()] };
+        v.cfg.pages = vec![page(None), page(Some(0x60A5FA))];
+        let keys = |d: &Draft| page_entries(d).iter().map(|(k, _)| *k).collect::<Vec<_>>();
+        let drafts = v.drafts();
+        assert_eq!(keys(&drafts[0]), ["name", "modules"]);
+        assert_eq!(page_entries(&drafts[1])[1], ("color", "\"#60A5FA\"".to_owned()));
+    }
+
     #[test]
     fn saving_replaces_the_file_in_one_step() {
         let dir = std::env::temp_dir().join(format!("ovelo-save-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("config.toml");
-        save_source(&p, "a = 1\n").unwrap(); // 還沒有檔案
+        save_source(&p, "a = 1\n").unwrap(); // 還沒有資料夾，也沒有檔案
         save_source(&p, "a = 2\n").unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "a = 2\n");
         {
             // 換不過去（別的程式不讓人取代）：舊的內容完整留著，也不留下暫存檔
             use std::os::windows::fs::OpenOptionsExt as _;
             let _held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&p).unwrap();
-            assert!(save_source(&p, "a = 3\n").is_err());
+            let e = save_source(&p, "a = 3\n").unwrap_err();
+            assert!(config::why(&e).contains("正被別的程式使用"), "{e}");
         }
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "a = 2\n");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
@@ -1694,5 +1764,27 @@ mod tests {
         for (v, _) in HOTKEYS {
             assert!(crate::hotkey::parse(v).is_ok(), "{v}");
         }
+    }
+
+    /// 設定裡的螢幕沒接上：膠囊其實在主螢幕、儀表板不會出現，不可以顯示成最後一個螢幕。
+    #[test]
+    fn missing_monitors_are_not_shown_as_the_last_one() {
+        let mut v = View::load();
+        v.cfg = Config::default();
+        v.monitors = 2;
+        let mut shown = |capsule, dashboard| {
+            v.cfg.capsule.monitor = capsule;
+            v.cfg.dashboard.monitor = dashboard;
+            let l = v.capsule_layout(View::area(Size { w: 1000.0, h: 680.0 }));
+            let mut found = l.sections.iter().flat_map(|(_, _, rows)| rows).filter_map(|(_, c, _)| match *c {
+                Control::Step { key: "monitor", value, hi, .. } => Some((value, hi)),
+                _ => None,
+            });
+            (found.next().unwrap(), found.next().unwrap())
+        };
+        assert_eq!(shown(2, 2), ((2, 2), (2, 2)));
+        let (capsule, (value, hi)) = shown(5, 6);
+        assert_eq!(capsule, (0, 2));
+        assert!(value > hi, "畫成「未接上」");
     }
 }

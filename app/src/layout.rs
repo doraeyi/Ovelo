@@ -30,6 +30,8 @@ const BADGE_MAX_W: f32 = 72.0;
 const BADGE_RIGHT: f32 = 10.0;
 /// 膠囊外圈邊框寬度。
 const BORDER: f32 = 1.0;
+/// 面板展開時，活動標籤（彩色外框）離活動範圍左右邊緣的距離。
+pub const NOTICE_PAD: f32 = 6.0;
 const EXPANDED_MIN_W: f32 = 420.0;
 pub const EXPANDED_RADIUS: f32 = 26.0;
 /// 展開後上方保留給品牌列的高度（含收合膠囊的位置）。
@@ -235,6 +237,13 @@ impl Layout {
         Rect { x: a.x + a.w - BADGE_RIGHT - b.w, ..b }
     }
 
+    /// 面板展開時，活動標籤兩側各要縮多少（DIP）：只有一兩個小模組的面板比較窄，標籤不縮會蓋到圖釘。
+    pub fn notice_inset(&self) -> f32 {
+        let a = self.activity_dip();
+        // 標籤右緣在活動範圍內縮 NOTICE_PAD，再和圖釘留 4
+        (a.x + a.w - NOTICE_PAD + 4.0 - self.pin_dip().x).max(0.0).round()
+    }
+
     /// 即時活動的文字右邊要留多少（DIP）：沒有標記時只留邊距，有的話停在標記左邊。
     pub fn activity_right(&self, badge: &str) -> f32 {
         if badge.is_empty() { 16.0 } else { BADGE_RIGHT + self.badge_w(badge) + 6.0 }
@@ -382,6 +391,23 @@ mod tests {
                     assert!(text_right <= b.x + b.w - l.badge_w(text) - 5.0, "{text}");
                 }
                 assert_eq!(l.activity_right(""), 16.0, "沒有標記時文字用滿");
+            }
+        }
+    }
+
+    #[test]
+    fn notice_in_the_panel_never_covers_the_pin() {
+        for dpi in [96, 120, 144, 192] {
+            for cap in [160.0, 188.0, 300.0] {
+                for w in [160.0, 380.0, 410.0, 440.0, 480.0, 900.0] {
+                    let l = Layout::compute(MON, dpi, &[Size { w, h: 84.0 }], false, Size::default(), Geometry { width: cap, top: 8.0 });
+                    let (a, inset) = (l.activity_dip(), l.notice_inset());
+                    let right = a.x + a.w - NOTICE_PAD - inset;
+                    assert!(right <= l.pin_dip().x - 3.0, "dpi {dpi} 膠囊 {cap} 模組 {w}");
+                    // 還放得下十幾個中文字；面板夠寬時不縮
+                    assert!(a.w - 2.0 * (NOTICE_PAD + inset) >= 260.0);
+                    assert_eq!(inset > 0.0, w < 440.0, "模組 {w}");
+                }
             }
         }
     }

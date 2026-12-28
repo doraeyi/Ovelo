@@ -37,7 +37,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::core::{Interface, Result};
 
-use crate::layout::{Layout, Shape};
+use crate::layout::{Layout, NOTICE_PAD, Shape};
 use crate::spring::{Spring, Track};
 use crate::trace;
 
@@ -586,22 +586,32 @@ impl Gfx {
         };
         let size = self.activity.size;
         let right = self.activity_right;
+        let inset = if prominent { l.notice_inset() } else { 0.0 };
         self.with_canvas(&surface, l, size, |c| {
-            c.fill(Rect::new(0.0, 0.0, size.w, size.h), Color::Background, 0.0);
+            // 右邊讓出來的地方保持透明，才看得到底下的圖釘
+            unsafe { c.d2d().Clear(Some(&windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F::default())) };
+            let cover = if inset > 0.0 { size.w - inset - NOTICE_PAD } else { size.w };
+            c.fill(Rect::new(0.0, 0.0, cover, size.h), Color::Background, 0.0);
             if prominent {
-                let (x, y, h) = (6.0, 4.0, size.h - 8.0);
-                let w = size.w - 12.0;
+                let (x, y, h) = (NOTICE_PAD + inset, 4.0, size.h - 8.0);
+                let w = size.w - 2.0 * x;
                 c.fill(Rect::new(x, y, w, h), dot, h / 2.0);
                 c.fill(Rect::new(x + 1.5, y + 1.5, w - 3.0, h - 3.0), Color::Surface, (h - 3.0) / 2.0);
             }
             let d = 7.0;
-            c.fill(Rect::new(16.0, (size.h - d) / 2.0, d, d), dot, d / 2.0);
-            c.text(text, Rect::new(32.0, 0.0, size.w - 32.0 - right, size.h), TextStyle::Label, Color::Text, Align::Leading);
-        })
+            c.fill(Rect::new(16.0 + inset, (size.h - d) / 2.0, d, d), dot, d / 2.0);
+            let w = size.w - 2.0 * inset - 32.0 - right;
+            c.text(text, Rect::new(32.0 + inset, 0.0, w, size.h), TextStyle::Label, Color::Text, Align::Leading);
+        })?;
+        self.badge_x.1 = l.to_px(l.badge_in_activity_dip()).0 - (inset * l.scale).round();
+        self.move_badge()
     }
 
-    /// 活動閃兩下（透明度 0.2 ↔ 1），約 0.6 秒，由 DWM 執行。不提交。
+    /// 活動閃兩下（透明度 0.2 ↔ 1），約 0.6 秒，由 DWM 執行。不提交。系統關掉動畫效果時不閃。
     pub fn blink_activity(&self) -> Result<()> {
+        if !crate::spring::motion_on() {
+            return Ok(());
+        }
         let a = &self.activity_blink;
         let (lo, hi, step) = (0.2f32, 1.0f32, 0.15f64);
         let slope = (hi - lo) / step as f32;
@@ -778,7 +788,7 @@ impl Gfx {
             }
             if empty {
                 c.text(
-                    "沒有啟用任何模組：在設定檔的 [modules] enabled 加入模組",
+                    "這個模式還沒有模組：按右上角的齒輪，把模組拖進來",
                     content,
                     TextStyle::Small,
                     Color::TextDim,
@@ -869,6 +879,9 @@ impl Gfx {
         module: &mut dyn Module,
         spring: Option<Spring>,
     ) -> Result<Vec<LayerVisual>> {
+        // 系統關掉動畫效果：零件直接停在動畫結束的樣子，重複播放的（例如旋轉的耳機）也停住
+        let motion = crate::spring::motion_on();
+        let spring = spring.filter(|_| motion);
         let scale = dpi as f32 / 96.0;
         let specs = module.activity_layers().to_vec();
         let mut out = Vec::with_capacity(specs.len());
@@ -885,7 +898,7 @@ impl Gfx {
                     i,
                     (x, y, w, h),
                     frames,
-                    spring.is_some() || looping,
+                    spring.is_some() || (looping && motion),
                 )?);
                 continue;
             }
@@ -1061,6 +1074,7 @@ impl Gfx {
             return Ok(0.0);
         };
         let (from, to) = if show { (c.height_px, 0.0) } else { (0.0, c.height_px) };
+        let spring = if crate::spring::motion_on() { spring } else { Spring::jump() };
         let track = Track { from, to, delay: 0.0, spring };
         track.write_to(&c.slide, 0.0)?;
         let (o0, o1, t) = if show { (0.0f32, 1.0f32, 0.15f64) } else { (1.0, 0.0, 0.2) };
@@ -1156,6 +1170,18 @@ impl Gfx {
         self.with_canvas_dpi(&surface, dpi, size, |canvas| {
             canvas.fill(Rect::new(0.0, 0.0, size.w, size.h), Color::Background, 0.0);
             module.draw(canvas);
+        })
+    }
+
+    /// 儀表板的模式裡沒有模組時的說明（畫在唯一的一塊 surface 上，不提交）。
+    pub fn draw_dash_hint(&mut self) -> Result<()> {
+        let Some((surface, size, dpi)) = self.dash.as_ref().and_then(|d| d.slots.first().map(|(s, z)| (s.clone(), *z, d.dpi))) else {
+            return Ok(());
+        };
+        self.with_canvas_dpi(&surface, dpi, size, |c| {
+            let all = Rect::new(0.0, 0.0, size.w, size.h);
+            c.fill(all, Color::Background, 0.0);
+            c.text("這個模式還沒有模組：到設定視窗的「模式」頁，把模組拖進來", all, TextStyle::Body, Color::TextDim, Align::Center);
         })
     }
 
