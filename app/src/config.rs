@@ -297,16 +297,36 @@ pub fn ensure_exists() {
     }
 }
 
+/// 設定檔的內容；沒有檔案時為 None。錯誤訊息要讓使用者知道怎麼修。
+pub fn read(path: &Path) -> Result<Option<String>, String> {
+    use std::io::ErrorKind;
+    match std::fs::read_to_string(path) {
+        Ok(s) => Ok(Some(s)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        // 舊版記事本的 ANSI、或存成 UTF-16；系統給的說明是英文，也看不出怎麼修
+        Err(e) if e.kind() == ErrorKind::InvalidData => {
+            Err("設定檔不是 UTF-8。請用記事本另存新檔，編碼選 UTF-8".into())
+        }
+        Err(e) => Err(format!("讀不到設定檔：{}", why(&e))),
+    }
+}
+
+/// 檔案讀寫失敗的原因。最常見的兩種寫成白話，其他用系統的說明。
+pub fn why(e: &std::io::Error) -> String {
+    // winerror.h：ERROR_ACCESS_DENIED、ERROR_SHARING_VIOLATION
+    match e.raw_os_error() {
+        Some(5) => "沒有權限，檔案可能是唯讀的或正被別的程式使用".into(),
+        Some(32) => "正被別的程式使用，請稍後再試".into(),
+        _ => e.to_string(),
+    }
+}
+
 /// 讀取並驗證設定檔。
 /// - 語法錯誤：回傳 `Err`，呼叫端應沿用舊設定。
 /// - 個別欄位錯誤：該欄位用預設值，錯誤訊息放在回傳的 Vec 裡。
 pub fn load(path: &Path) -> Result<(Config, Vec<String>), String> {
-    let src = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((Config::default(), Vec::new()));
-        }
-        Err(e) => return Err(format!("讀不到設定檔：{e}")),
+    let Some(src) = read(path)? else {
+        return Ok((Config::default(), Vec::new()));
     };
     let root = parse(&src).map_err(|e| format!("設定檔{e}"))?;
     Ok(from_table(&root))
@@ -572,6 +592,24 @@ fn lower(c: u16) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_file_says_how_to_fix_it() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let p = std::env::temp_dir().join(format!("ovelo-read-{}.toml", std::process::id()));
+        assert_eq!(read(&p), Ok(None), "沒有檔案");
+        // 舊版記事本的 ANSI（Big5 的「中」）、UTF-16
+        for bytes in [&b"[capsule]\nlabel = \"\xA4\xA4\"\n"[..], b"\xFF\xFE[\0"] {
+            std::fs::write(&p, bytes).unwrap();
+            let e = load(&p).unwrap_err();
+            assert!(e.contains("另存新檔") && e.contains("UTF-8"), "{e}");
+        }
+        {
+            let _held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap();
+            assert_eq!(read(&p), Err("讀不到設定檔：正被別的程式使用，請稍後再試".into()));
+        }
+        std::fs::remove_file(&p).unwrap();
+    }
 
     /// 註解裡的範例拿掉「# 」就要能直接用：使用者會照著改，寫錯的話整份設定檔都不會套用。
     #[test]
