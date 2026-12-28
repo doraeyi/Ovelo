@@ -226,7 +226,8 @@ impl App {
     /// 輸入框失去焦點（點了別的地方或按 Enter）：存下內容。
     fn commit_name(&mut self) {
         let Some((key, _)) = self.edit_key else { return };
-        let mut buf = [0u16; 64];
+        // 手寫的設定檔可以比輸入框的上限長：照實際長度讀，才不會沒改就被截短存回去
+        let mut buf = vec![0u16; unsafe { GetWindowTextLengthW(self.edit) } as usize + 1];
         let n = unsafe { GetWindowTextW(self.edit, &mut buf) } as usize;
         let text = String::from_utf16_lossy(&buf[..n]);
         if self.view.commit_text(key, &text) {
