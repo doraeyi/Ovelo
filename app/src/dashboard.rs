@@ -22,6 +22,8 @@ const GAP: f32 = 16.0;
 /// 最多放大幾倍：再大的話封面這類點陣圖會糊。
 const MAX_ZOOM: f32 = 3.0;
 const MIN_ZOOM: f32 = 0.5;
+/// 模式裡沒有模組時，說明文字佔的大小（DIP）。和模組一樣放大，但寬一點，字才不會大得突兀。
+pub const HINT: Size = Size { w: 960.0, h: 80.0 };
 
 /// 儀表板的排版結果。
 #[derive(Clone, Debug, PartialEq)]
@@ -249,5 +251,10 @@ mod tests {
     #[test]
     fn empty_is_harmless() {
         assert!(plan(2560, 720, 96, &[]).rects.is_empty());
+        // 沒有模組時的說明：橫的、直的螢幕都放得下
+        for (w, h) in [(2560, 720), (1920, 1032), (1080, 1880), (720, 2560)] {
+            let p = plan(w, h, 96, &[HINT]);
+            assert_fits(&p, w as f32, h as f32);
+        }
     }
 }
