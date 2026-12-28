@@ -244,6 +244,10 @@ fn read_source() -> Result<String, String> {
 fn save_source(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     // 設定檔可能是連結（例如放在同步資料夾）：換掉連結指到的檔案，不是連結本身
     let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
+    // 還沒開過 Ovelo 就先開設定視窗，或資料夾被刪掉
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
     let tmp = path.with_extension("toml.tmp");
     std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &path)).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
@@ -1566,9 +1570,8 @@ mod tests {
     #[test]
     fn saving_replaces_the_file_in_one_step() {
         let dir = std::env::temp_dir().join(format!("ovelo-save-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("config.toml");
-        save_source(&p, "a = 1\n").unwrap(); // 還沒有檔案
+        save_source(&p, "a = 1\n").unwrap(); // 還沒有資料夾，也沒有檔案
         save_source(&p, "a = 2\n").unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "a = 2\n");
         {
