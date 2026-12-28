@@ -10,6 +10,9 @@
 //!
 //! 第一版：視窗、側邊導覽（模式／瀏海／關於）、目前設定的檢視。編輯、拖曳、預覽在之後的版本加入。
 
+#[allow(dead_code)] // 預覽只用 format
+#[path = "../../clock.rs"]
+mod clock;
 #[allow(dead_code)]
 #[path = "../../config.rs"]
 mod config;
