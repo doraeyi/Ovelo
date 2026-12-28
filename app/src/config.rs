@@ -61,7 +61,9 @@ border = "#34343E"      # 膠囊外圈細邊框，深色桌布上靠它辨識；
 # 目前可用：clock（時鐘）、media（音樂控制與音量）、lyrics（同步歌詞，會連到 lrclib.net）、claude（Claude 用量，需搭配 Claude Code 設定，見 docs/claude-code.md）、apps（程式切換，可以把工作列設成自動隱藏）、
 # notifications（通知列：Windows 各程式的通知，展開面板時讀取，可清除）、
 # ime（輸入法中／英：收合膠囊右側顯示「中」「英」，切換程式或輸入框時更新；同一程式內按 Shift 要等下次切換才更新）、
-# clipboard（剪貼簿歷史）、shelf（檔案置物架）、resume（回到剛才：被打斷後一點就回到原本的視窗）
+# clipboard（剪貼簿歷史）、shelf（檔案置物架）、resume（回到剛才：被打斷後一點就回到原本的視窗）、
+# memo（備忘錄）、outlook（Outlook 會議，傳統版 Outlook）、timer（倒數計時器）、alarm（鬧鐘）、
+# privacy（隱私指示燈：麥克風、鏡頭使用中）、bluetooth（藍牙裝置與電量）
 enabled = ["clock", "media"]
 
 # 頁面（選用）：把模組分成幾頁，膠囊左邊會出現對應顏色的點點，點一下切換頁面。
