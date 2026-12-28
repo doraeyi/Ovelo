@@ -283,8 +283,8 @@ impl View {
         if self.click(x, r.y + r.h / 2.0, size) { Did::Changed } else { Did::Moved }
     }
 
-    /// 模組清單上按 Enter：不在選取的模式裡就加到最後，已經在裡面就移出。
-    fn toggle_module(&mut self, k: usize) -> Did {
+    /// 模組清單上按 Enter 或點一下：不在選取的模式裡就加到最後，已經在裡面就移出。
+    pub(super) fn toggle_module(&mut self, k: usize) -> Did {
         let Some(id) = self.pool_ids().get(k).copied() else { return Did::Nothing };
         let Some(page) = self.cfg.pages.get(self.selected) else { return Did::Nothing };
         let inside = page.modules.iter().any(|m| m == id);
@@ -372,6 +372,21 @@ mod tests {
 
     const PAGES_ALL: [Page; 5] = [Page::Modes, Page::Preview, Page::Options, Page::Capsule, Page::About];
     const SMALL: Size = Size { w: crate::MIN_WIDTH - 16.0, h: crate::MIN_HEIGHT - 40.0 };
+
+    /// 用滿了的模式測：不會寫進這台電腦的設定檔。
+    #[test]
+    fn clicking_a_module_when_the_mode_is_full_says_why() {
+        let size = Size { w: 1000.0, h: 680.0 };
+        let mut v = view(Page::Modes);
+        v.cfg.pages[0].modules = ["clock", "timer", "memo", "alarm"].map(Into::into).into();
+        let k = v.pool_ids().iter().position(|id| *id == "media").unwrap();
+        let r = v.modes_layout(View::area(size)).pool[k];
+        let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        assert!(v.mouse_down(x, y, size), "按下時準備拖曳");
+        assert!(v.mouse_up(x, y, size), "沒有拖就放開：當成點一下");
+        assert_eq!(v.cfg.pages[0].modules.len(), 4);
+        assert!(v.errors[0].contains("已經有 4 個模組"), "{:?}", v.errors);
+    }
 
     #[test]
     fn keyboard_reaches_everything_and_keeps_it_on_screen() {
