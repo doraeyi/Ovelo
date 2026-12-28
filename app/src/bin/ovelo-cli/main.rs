@@ -21,7 +21,7 @@ use ovelo_api::json;
 
 use std::io::Read as _;
 
-use ipc::{ClientError, DEFAULT_DURATION_MS, Notice, Request};
+use ipc::{ClientError, DEFAULT_DURATION_MS, MAX_DURATION_MS, MIN_DURATION_MS, Notice, Request};
 
 const USAGE: &str = "用法：
   ovelo-cli notify <文字> [--danger] [--ms <毫秒> | --sticky]   讓膠囊顯示一則通知
@@ -42,9 +42,16 @@ const USAGE: &str = "用法：
   ovelo-cli notify \"Claude 任務完成\"
   ovelo-cli notify \"建置失敗\" --danger --ms 5000";
 
+/// `ovelo-cli --help`，或指令後面直接接 --help。
+fn wants_help(args: &[String]) -> bool {
+    let help = |a: &String| a == "-h" || a == "--help";
+    args.first().is_some_and(|a| help(a) || a == "help") || args.get(1).is_some_and(help)
+}
+
 fn parse_args(args: &[String]) -> Result<Request, String> {
     match args.first().map(String::as_str) {
         Some("ping") if args.len() == 1 => Ok(Request::Ping),
+        Some("ping") => Err("ping 後面不用接東西".into()),
         Some("notify") => {
             let mut text: Option<String> = None;
             let mut danger = false;
@@ -56,18 +63,25 @@ fn parse_args(args: &[String]) -> Result<Request, String> {
                     "--sticky" => duration_ms = 0,
                     "--ms" => {
                         let v = rest.next().ok_or("--ms 後面要接毫秒數")?;
-                        duration_ms = v.parse().map_err(|_| format!("--ms 的值「{v}」不是數字"))?;
+                        let ms: i64 = v.parse().map_err(|_| format!("--ms 的值「{v}」不是整數"))?;
+                        if ms != 0 && !(MIN_DURATION_MS..=MAX_DURATION_MS).contains(&ms) {
+                            return Err(format!("--ms 請填 {MIN_DURATION_MS} 到 {MAX_DURATION_MS}；要一直停留請用 --sticky"));
+                        }
+                        duration_ms = ms as u32;
                     }
                     s if s.starts_with("--") => return Err(format!("不認得的選項 {s}")),
                     s if text.is_none() => text = Some(s.to_owned()),
                     s => return Err(format!("多了一個參數「{s}」；文字有空白時請用引號包起來")),
                 }
             }
-            let text = text.ok_or("notify 需要通知文字")?;
+            let text = text.filter(|t| !t.trim().is_empty()).ok_or("notify 需要通知文字，例如 ovelo-cli notify \"完成\"")?;
             Ok(Request::Notify(Notice { text, danger, duration_ms }))
         }
         Some("timer") => {
             let arg = args.get(1).ok_or("timer 後面要接分鐘數或 stop，例如 ovelo-cli timer 25")?;
+            if let Some(extra) = args.get(2) {
+                return Err(format!("多了一個參數「{extra}」"));
+            }
             let body = if arg == "stop" {
                 "stop = true".to_owned()
             } else {
@@ -104,10 +118,12 @@ fn parse_args(args: &[String]) -> Result<Request, String> {
                     danger = danger.or(Some(false));
                 }
                 if key == "value" {
-                    let n: f64 = v.parse().map_err(|_| format!("--value 的值「{v}」不是數字"))?;
+                    let n = v.parse().ok().filter(|n: &f64| n.is_finite()).ok_or_else(|| format!("--value 的值「{v}」不是數字"))?;
                     body.push_str(&format!("value = {n:?}\n"));
                 } else {
-                    body.push_str(&format!("{key} = {}\n", ipc::toml_string(v)));
+                    // 先截短：區塊只留這麼多字，太長的請求也送不出去
+                    let v: String = v.chars().take(ovelo_widget::logic::MAX_FIELD).collect();
+                    body.push_str(&format!("{key} = {}\n", ipc::toml_string(&v)));
                 }
             }
             if let Some(d) = danger {
@@ -119,7 +135,7 @@ fn parse_args(args: &[String]) -> Result<Request, String> {
             let data = ovelo_api::config::parse(&body).map_err(|e| e.to_string())?;
             Ok(Request::Send { module, data })
         }
-        Some("-h" | "--help" | "help") | None => Err(String::new()),
+        None => Err(String::new()),
         Some(other) => Err(format!("不認得的指令「{other}」")),
     }
 }
@@ -262,13 +278,19 @@ fn main() {
         Some("memo") => run_memo(&args[1..]),
         _ => {}
     }
+    if wants_help(&args) {
+        println!("{USAGE}");
+        return;
+    }
     let req = match parse_args(&args) {
         Ok(r) => r,
         Err(e) => {
-            if !e.is_empty() {
-                eprintln!("{e}\n");
+            // 不接整份用法：錯誤訊息會被擠到畫面上面看不到
+            if e.is_empty() {
+                eprintln!("{USAGE}");
+            } else {
+                eprintln!("{e}\n用 ovelo-cli --help 看所有用法");
             }
-            eprintln!("{USAGE}");
             std::process::exit(1);
         }
     };
@@ -344,10 +366,32 @@ mod tests {
         assert!(parse_args(&args(&["notify"])).unwrap_err().contains("需要"));
         assert!(parse_args(&args(&["notify", "a", "b"])).unwrap_err().contains("引號"));
         assert!(parse_args(&args(&["notify", "a", "--ms"])).unwrap_err().contains("毫秒"));
-        assert!(parse_args(&args(&["notify", "a", "--ms", "x"])).unwrap_err().contains("不是數字"));
+        assert!(parse_args(&args(&["notify", "a", "--ms", "x"])).unwrap_err().contains("不是整數"));
         assert!(parse_args(&args(&["notify", "a", "--loud"])).unwrap_err().contains("--loud"));
         assert!(parse_args(&args(&["fly"])).unwrap_err().contains("fly"));
         assert_eq!(parse_args(&args(&[])), Err(String::new()));
+        assert!(parse_args(&args(&["notify", " "])).unwrap_err().contains("需要"));
+        assert!(parse_args(&args(&["notify", "a", "--ms", "99"])).unwrap_err().contains("--ms 請填 500 到 30000"));
+        assert!(parse_args(&args(&["notify", "a", "--ms", "0"])).is_ok(), "0 和 --sticky 一樣");
+        assert!(parse_args(&args(&["ping", "x"])).unwrap_err().contains("ping"));
+        assert!(parse_args(&args(&["timer", "5", "x"])).unwrap_err().contains("「x」"));
+        assert!(parse_args(&args(&["widget", "a", "--value", "nan"])).unwrap_err().contains("「nan」不是數字"));
+    }
+
+    #[test]
+    fn help_works_alone_and_after_a_command() {
+        for a in [&["--help"][..], &["-h"], &["help"], &["notify", "--help"], &["widget", "-h"]] {
+            assert!(wants_help(&args(a)), "{a:?}");
+        }
+        assert!(!wants_help(&args(&["notify", "help"])));
+        assert!(!wants_help(&args(&["widget", "a", "--text", "--help"])));
+    }
+
+    #[test]
+    fn long_widget_text_is_shortened_to_fit_in_one_request() {
+        let long = "\u{1F389}".repeat(5000);
+        let req = parse_args(&args(&["widget", "a", "--text", &long, "--sub", &long, "--title", &long, "--badge", &long, "--notify", &long])).unwrap();
+        assert!(ipc::encode(&req).len() < ipc::MAX_MESSAGE);
     }
 
     #[test]

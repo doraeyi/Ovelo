@@ -163,9 +163,10 @@ pub fn encode(req: &Request) -> String {
             }
             out
         }
+        // 在這裡就截短：整則請求有長度上限，太長會送不出去
         Request::Notify(n) => format!(
             "cmd = \"notify\"\ntext = {}\ncolor = \"{}\"\nduration_ms = {}\n",
-            toml_string(&n.text),
+            toml_string(&n.text.trim().chars().take(MAX_TEXT_CHARS).collect::<String>()),
             if n.danger { "danger" } else { "accent" },
             n.duration_ms
         ),
@@ -395,6 +396,11 @@ mod tests {
         assert_eq!(parse_request("cmd = \"notify\"\ntext = \"嗨\""), Ok(notice("嗨", false, DEFAULT_DURATION_MS)));
         let long = "字".repeat(500);
         let Ok(Request::Notify(n)) = parse_request(&format!("cmd = \"notify\"\ntext = \"{long}\"")) else { panic!() };
+        assert_eq!(n.text.chars().count(), MAX_TEXT_CHARS);
+        // 送出的那一邊也會截短，再長都放得進一則請求
+        let sent = encode(&notice(&"\u{1F389}".repeat(5000), true, 500));
+        assert!(sent.len() < MAX_MESSAGE);
+        let Ok(Request::Notify(n)) = parse_request(&sent) else { panic!() };
         assert_eq!(n.text.chars().count(), MAX_TEXT_CHARS);
     }
 
