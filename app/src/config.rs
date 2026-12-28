@@ -49,7 +49,7 @@ monitor = 2         # 放在哪個螢幕：1、2… = 由左到右第幾個螢�
 mode = ""           # 顯示哪個模式（[page.<名稱>] 的名稱）；"" = 第一個模式
 
 [appearance]
-# 顏色格式："#RRGGBB" 或 "#RGB"，一定要加雙引號。
+# 顏色格式："#RRGGBB" 或 "#RGB"，一定要加雙引號。底色比文字亮（淺色主題）時，強調色、警示色和模式顏色會自動調暗，才看得清楚。
 accent = "#34D399"      # 強調色（狀態燈、重點數字）
 background = "#0E0E12"  # 膠囊與面板底色
 surface = "#1C1C22"     # 卡片、按鈕底色
@@ -62,7 +62,9 @@ border = "#34343E"      # 膠囊外圈細邊框，深色桌布上靠它辨識；
 # 目前可用：clock（時鐘）、media（音樂控制與音量）、lyrics（同步歌詞，會連到 lrclib.net）、claude（Claude 用量，需搭配 Claude Code 設定，見 docs/claude-code.md）、apps（程式切換，可以把工作列設成自動隱藏）、
 # notifications（通知列：Windows 各程式的通知，展開面板時讀取，可清除）、
 # ime（輸入法中／英：收合膠囊右側顯示「中」「英」，切換程式或輸入框時更新；同一程式內按 Shift 要等下次切換才更新）、
-# clipboard（剪貼簿歷史）、shelf（檔案置物架）、resume（回到剛才：被打斷後一點就回到原本的視窗）
+# clipboard（剪貼簿歷史）、shelf（檔案置物架）、resume（回到剛才：被打斷後一點就回到原本的視窗）、
+# memo（備忘錄）、outlook（Outlook 會議，傳統版 Outlook）、timer（倒數計時器）、alarm（鬧鐘）、
+# privacy（隱私指示燈：麥克風、鏡頭使用中）、bluetooth（藍牙裝置與電量）
 enabled = ["clock", "media"]
 
 # 頁面（選用）：把模組分成幾頁，膠囊左邊會出現對應顏色的點點，點一下切換頁面。
@@ -112,32 +114,32 @@ badge = true        # 在收合膠囊右側顯示「中」「英」
 show_titles = true  # 圖示下方顯示視窗標題；false 只顯示圖示。點圖示切過去，點目前在最前面的程式則最小化
 
 [module.notifications]
-rows = 4            # 面板最多顯示幾則（1–6），更多的要清掉前面的才看得到
+rows = 4            # 面板至少顯示幾則（1–6），旁邊的模組比較高時會多顯示幾則；更多的用滾輪捲動
 announce = true     # 外部程式用 send 送給 notifications 的通知，同時用即時活動顯示
 line = true         # LINE 電腦版跳出新訊息時，用即時活動提示「LINE 有新訊息」並放進清單（LINE 不提供內容，看不到誰傳了什麼）
 # 注意：Windows 不讓未打包的程式即時收到其他 App 的新通知，所以只在展開面板時讀取（面板開著或放在副螢幕儀表板上時每 30 秒重讀一次），不會有即時活動提示。
 
 [module.memo]
-rows = 4            # 面板一次顯示幾項（2–8），更多的用滾輪捲動
+rows = 4            # 面板至少顯示幾項（2–8），旁邊的模組比較高時會多顯示幾項；更多的用滾輪捲動
 # 內容存在同一個資料夾的 memo.txt，一行一項（- [ ] 未完成、- [x] 完成），可以直接用記事本改。
 # 新增一項：ovelo-cli memo "買牛奶"
 
 [module.clipboard]
-rows = 5            # 面板一次顯示幾則（2–8），更多的用滾輪捲動
+rows = 5            # 面板至少顯示幾則（2–8），旁邊的模組比較高時會多顯示幾則；更多的用滾輪捲動
 persist = false     # true：把剪貼簿歷史加密（Windows DPAPI，只有你的帳號能解開）存到磁碟，重新啟動後還在；false：只放記憶體，結束就消失，並刪除之前存的檔案
 # 記錄最近 30 則文字（另外最多釘選 10 則），超過 64 KB 的不記錄；密碼管理員這類標示「不要記錄」的內容一律略過。沒放進任何模式就不監聽剪貼簿。
 
 [module.shelf]
-rows = 4            # 面板一次顯示幾個（2–6），更多的用滾輪捲動
+rows = 4            # 面板至少顯示幾個（2–6），旁邊的模組比較高時會多顯示幾個；更多的用滾輪捲動
 # 從檔案總管把檔案或資料夾拖到膠囊上就暫存（最多 50 個），點一下開啟，也可以拖到其他程式。只記住位置，不搬移、不複製、不刪除原檔；結束 Ovelo 就清空。
 
 [module.resume]
 cue = true          # 剛關掉一個視窗（例如通話結束）、或鎖定 3 分鐘以上回來時，如果主要在做的事不在眼前，膠囊顯示「回到 報告.docx・12 分鐘前」，點一下就回去
-rows = 4            # 面板列出最近離開的幾個視窗（2–6），點一下切過去
+rows = 4            # 面板至少列出最近離開的幾個視窗（2–6），旁邊的模組比較高時會多顯示幾個；更多的用滾輪捲動，點一下切過去
 # 看了 5 分鐘以上、離開 3 分鐘以上才會提醒，同一次離開只提醒一次；平常切換視窗不會提醒。只記視窗標題與時間，放在記憶體，結束就消失。
 
 [module.outlook]
-rows = 3            # 顯示今天接下來的幾個會議（1–5）
+rows = 3            # 至少顯示今天接下來的幾個會議（1–5），旁邊的模組比較高時會多顯示幾個；更多的用滾輪捲動
 # 只支援傳統版 Outlook，而且要開著（不會替你啟動 Outlook）；新版 Outlook 沒有可以讀取的介面。
 
 [module.timer]
@@ -300,16 +302,36 @@ pub fn ensure_exists() {
     }
 }
 
+/// 設定檔的內容；沒有檔案時為 None。錯誤訊息要讓使用者知道怎麼修。
+pub fn read(path: &Path) -> Result<Option<String>, String> {
+    use std::io::ErrorKind;
+    match std::fs::read_to_string(path) {
+        Ok(s) => Ok(Some(s)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        // 舊版記事本的 ANSI、或存成 UTF-16；系統給的說明是英文，也看不出怎麼修
+        Err(e) if e.kind() == ErrorKind::InvalidData => {
+            Err("設定檔不是 UTF-8。請用記事本另存新檔，編碼選 UTF-8".into())
+        }
+        Err(e) => Err(format!("讀不到設定檔：{}", why(&e))),
+    }
+}
+
+/// 檔案讀寫失敗的原因。最常見的兩種寫成白話，其他用系統的說明。
+pub fn why(e: &std::io::Error) -> String {
+    // winerror.h：ERROR_ACCESS_DENIED、ERROR_SHARING_VIOLATION
+    match e.raw_os_error() {
+        Some(5) => "沒有權限，檔案可能是唯讀的或正被別的程式使用".into(),
+        Some(32) => "正被別的程式使用，請稍後再試".into(),
+        _ => e.to_string(),
+    }
+}
+
 /// 讀取並驗證設定檔。
 /// - 語法錯誤：回傳 `Err`，呼叫端應沿用舊設定。
 /// - 個別欄位錯誤：該欄位用預設值，錯誤訊息放在回傳的 Vec 裡。
 pub fn load(path: &Path) -> Result<(Config, Vec<String>), String> {
-    let src = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((Config::default(), Vec::new()));
-        }
-        Err(e) => return Err(format!("讀不到設定檔：{e}")),
+    let Some(src) = read(path)? else {
+        return Ok((Config::default(), Vec::new()));
     };
     let root = parse(&src).map_err(|e| format!("設定檔{e}"))?;
     Ok(from_table(&root))
@@ -580,6 +602,24 @@ fn lower(c: u16) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_file_says_how_to_fix_it() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let p = std::env::temp_dir().join(format!("ovelo-read-{}.toml", std::process::id()));
+        assert_eq!(read(&p), Ok(None), "沒有檔案");
+        // 舊版記事本的 ANSI（Big5 的「中」）、UTF-16
+        for bytes in [&b"[capsule]\nlabel = \"\xA4\xA4\"\n"[..], b"\xFF\xFE[\0"] {
+            std::fs::write(&p, bytes).unwrap();
+            let e = load(&p).unwrap_err();
+            assert!(e.contains("另存新檔") && e.contains("UTF-8"), "{e}");
+        }
+        {
+            let _held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap();
+            assert_eq!(read(&p), Err("讀不到設定檔：正被別的程式使用，請稍後再試".into()));
+        }
+        std::fs::remove_file(&p).unwrap();
+    }
 
     /// 註解裡的範例拿掉「# 」就要能直接用：使用者會照著改，寫錯的話整份設定檔都不會套用。
     #[test]

@@ -62,5 +62,5 @@ five_hour_resets_at = 1999999999   # Unix 秒；重置時間已經過去的用�
 
 ## 單一執行個體
 
-Ovelo 啟動時用 `FILE_FLAG_FIRST_PIPE_INSTANCE` 建立管道；已經有 Ovelo 在執行時建立會失敗，新開的那個會直接結束。
+Ovelo 啟動時用 `FILE_FLAG_FIRST_PIPE_INSTANCE` 建立管道；已經有 Ovelo 在執行時建立會失敗，新開的那個會請執行中的 Ovelo 顯示「Ovelo 已經在執行」，然後結束。
 所以不會出現兩顆膠囊。開發測試時要先停掉日常版（`scripts/measure.ps1` 會自動處理並在測完後開回來）。

@@ -12,9 +12,11 @@
 mod canvas;
 pub mod config;
 pub mod json;
+mod list;
 
-pub use canvas::{Align, Canvas, Color, Image, RING_SEGMENTS, Rect, Resources, Size, TextStyle, Theme, rgb};
+pub use canvas::{Align, Canvas, Color, Image, RING_SEGMENTS, Rect, Resources, Size, TextStyle, Theme, contrast, rgb};
 pub use config::{Table, Value};
+pub use list::ListView;
 
 use std::path::PathBuf;
 
@@ -252,6 +254,11 @@ pub trait Module {
         false
     }
 
+    /// 這個區塊實際多高（DIP）。撐滿卡片的清單用它決定顯示幾列（見 [`ListView`]）。預設忽略。
+    /// 核心在畫、點擊、滾輪、提示與拖曳之前都會呼叫：同一個模組同時在面板和儀表板上時，兩邊的高度可能不同。
+    /// 呼叫很頻繁，只記下數字，不要做其他事。
+    fn set_height(&mut self, _height: f32) {}
+
     /// 畫出模組內容。背景是透明的，模組自己畫卡片底（`Color::Surface`、圓角 14）；
     /// 核心會在底下畫一張同色、同寬、和同列最高模組等高的卡片。座標原點是模組左上角（DIP）。
     fn draw(&mut self, canvas: &mut Canvas);
@@ -294,9 +301,21 @@ impl Waker {
     }
 }
 
+/// 多行文字接成一行：膠囊、區塊和清單的一列都只有一行，第二行以後會看不到。行內的空白不動。
+pub fn one_line(text: &str) -> String {
+    let lines = text.split(['\n', '\r', '\x0B', '\x0C', '\u{85}', '\u{2028}', '\u{2029}']);
+    lines.map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lines_are_joined_with_a_space() {
+        assert_eq!(one_line("第一行\r\n\n  第二行  a  b\u{2028}c\n"), "第一行 第二行  a  b c");
+        assert_eq!(one_line(" \n "), "");
+    }
 
     #[test]
     fn badge_reports_changes_and_truncates_on_char_boundary() {

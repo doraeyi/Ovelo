@@ -17,7 +17,7 @@ mod worker;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use ovelo_api::{Align, Canvas, Color, Context, Event, Module, Rect, Size, Table, TextStyle};
+use ovelo_api::{Align, Canvas, Color, Context, Event, ListView, Module, Rect, Size, Table, TextStyle};
 
 use logic::{HEADER_H, PAD, ROW_H, W, Win, hit, row};
 use worker::Shared;
@@ -36,7 +36,7 @@ struct Row {
 
 pub struct Resume {
     cue: bool,
-    rows: usize,
+    view: ListView,
     items: Vec<Row>,
     /// 膠囊上正在提醒的視窗。
     offered: Option<Win>,
@@ -55,7 +55,7 @@ impl Resume {
     pub fn new() -> Self {
         Resume {
             cue: true,
-            rows: DEFAULT_ROWS,
+            view: ListView::new(DEFAULT_ROWS),
             items: Vec::new(),
             offered: None,
             visible: false,
@@ -68,7 +68,7 @@ impl Resume {
         let now = worker::now();
         self.items.clear();
         let state = self.shared.state();
-        for i in state.tracker.recent().into_iter().filter(|i| worker::alive(i.win)).take(self.rows) {
+        for i in state.tracker.recent().into_iter().filter(|i| worker::alive(i.win)) {
             let mut ago = String::new();
             logic::write_ago(&mut ago, now.saturating_sub(i.left));
             // 標題前面的空白一起去掉，short 才能當成從頭算的長度
@@ -77,11 +77,18 @@ impl Resume {
             self.items.push(Row { win: i.win, title, short, ago });
         }
         drop(state);
+        self.view.clamp(self.items.len());
         cx.request_redraw();
         cx.kill_timer(TICK);
         if !self.items.is_empty() {
             cx.set_timer(TICK, 60_000);
         }
+    }
+
+    /// 這個位置是哪一列。
+    fn at(&self, x: f32, y: f32) -> Option<&Row> {
+        let len = self.items.len();
+        hit(x, y, self.view.visible(len)).map(|r| &self.items[self.view.first(len) + r])
     }
 
     fn go(&mut self, win: Win, cx: &mut dyn Context) {
@@ -102,12 +109,17 @@ impl Module for Resume {
         "resume"
     }
 
-    fn anchor_top(&self) -> bool {
+    /// 隔壁的模組比較高時撐滿卡片，多顯示幾列。
+    fn fill_card(&self) -> bool {
         true
     }
 
+    fn set_height(&mut self, height: f32) {
+        self.view.fit(height - logic::height(0), ROW_H);
+    }
+
     fn size(&self) -> Size {
-        Size { w: W, h: logic::height(self.rows) }
+        Size { w: W, h: logic::height(self.view.rows()) }
     }
 
     fn configure(&mut self, table: &Table) -> Result<(), String> {
@@ -117,7 +129,7 @@ impl Module for Resume {
             return Err(format!("[module.resume] rows = {rows} 超出範圍，請填 2 到 6"));
         }
         self.cue = cue;
-        self.rows = rows as usize;
+        self.view.set_rows(rows as usize);
         Ok(())
     }
 
@@ -128,6 +140,7 @@ impl Module for Resume {
         match event {
             Event::Shown => {
                 self.visible = true;
+                self.view.reset(); // 每次展開從最近的開始看
                 self.shared.visible.store(true, Ordering::Release);
                 self.refresh(cx);
             }
@@ -152,8 +165,14 @@ impl Module for Resume {
                 }
             }
             Event::Click { x, y } => {
-                if let Some(win) = hit(x, y, self.items.len()).map(|r| self.items[r].win) {
+                if let Some(win) = self.at(x, y).map(|i| i.win) {
                     self.go(win, cx);
+                }
+            }
+            Event::Wheel { notches, .. } => {
+                let moved = self.view.wheel(notches, self.items.len());
+                if moved {
+                    cx.request_redraw();
                 }
             }
             _ => {}
@@ -161,7 +180,7 @@ impl Module for Resume {
     }
 
     fn tooltip(&self, x: f32, y: f32) -> Option<&str> {
-        hit(x, y, self.items.len()).map(|r| self.items[r].title.as_str())
+        self.at(x, y).map(|i| i.title.as_str())
     }
 
     fn draw(&mut self, c: &mut Canvas) {
@@ -169,15 +188,23 @@ impl Module for Resume {
         c.fill(Rect::new(0.0, 0.0, w, h), Color::Surface, 14.0);
         c.text("回到剛才", Rect::new(PAD, 6.0, w - 2.0 * PAD, HEADER_H - 8.0), TextStyle::Label, Color::Text, Align::Leading);
         if self.items.is_empty() {
-            let r = Rect::new(PAD, HEADER_H, w - 2.0 * PAD, ROW_H * 2.0);
+            let r = Rect::new(PAD, HEADER_H, w - 2.0 * PAD, h - HEADER_H - PAD);
             c.text("切換視窗後，剛才在看的會列在這裡", r, TextStyle::Small, Color::TextDim, Align::Center);
             return;
         }
         const AGO_W: f32 = 72.0;
-        for (n, i) in self.items.iter().enumerate() {
+        let (first, max) = (self.view.first(self.items.len()), self.view.max_first(self.items.len()));
+        for (n, i) in self.items.iter().skip(first).take(self.view.capacity()).enumerate() {
             let y = row(n).y;
             c.text(&i.title[..i.short], Rect::new(PAD, y, w - 2.0 * PAD - AGO_W - 8.0, ROW_H), TextStyle::Body, Color::Text, Align::Leading);
             c.text(&i.ago, Rect::new(w - PAD - AGO_W, y, AGO_W, ROW_H), TextStyle::Small, Color::TextDim, Align::Trailing);
+        }
+        if max > 0 {
+            let rows = self.view.capacity() as f32;
+            let track = ROW_H * rows;
+            let thumb = (track * rows / self.items.len() as f32).max(12.0);
+            let top = HEADER_H + (track - thumb) * first as f32 / max as f32;
+            c.fill(Rect::new(w - 5.0, top, 3.0, thumb), Color::TextDim, 1.5);
         }
     }
 }
@@ -191,11 +218,28 @@ mod tests {
     fn configure_accepts_valid_and_rejects_bad_values() {
         let mut m = Resume::new();
         assert!(m.configure(&parse("cue = false\nrows = 2").unwrap()).is_ok());
-        assert_eq!((m.cue, m.rows), (false, 2));
+        assert_eq!((m.cue, m.view.rows()), (false, 2));
         assert!(m.configure(&parse("cue = true\nrows = 9").unwrap()).is_err());
         assert!(m.configure(&parse("cue = 1").unwrap()).is_err());
-        assert_eq!((m.cue, m.rows), (false, 2), "錯誤時保留原本的設定");
+        assert_eq!((m.cue, m.view.rows()), (false, 2), "錯誤時保留原本的設定");
         assert!(m.configure(&Table::new("module.resume")).is_ok());
-        assert_eq!((m.cue, m.rows), (true, DEFAULT_ROWS));
+        assert_eq!((m.cue, m.view.rows()), (true, DEFAULT_ROWS));
+    }
+
+    #[test]
+    fn a_taller_card_shows_and_hits_more_rows() {
+        let mut m = Resume::new();
+        for n in 0..10 {
+            let title = format!("視窗 {n}");
+            m.items.push(Row { win: Win { hwnd: n, pid: 1 }, short: title.len(), title, ago: String::new() });
+        }
+        let y = |r: usize| HEADER_H + r as f32 * ROW_H + 5.0;
+        m.set_height(m.size().h);
+        assert_eq!(m.tooltip(60.0, y(DEFAULT_ROWS)), None, "自己的高度就是設定的列數");
+        m.set_height(logic::height(7));
+        assert_eq!(m.tooltip(60.0, y(6)), Some("視窗 6"));
+        assert!(m.view.wheel(-9.0, m.items.len()));
+        assert_eq!(m.tooltip(60.0, y(0)), Some("視窗 3"), "捲到底，點到的是畫面上那一列");
+        assert_eq!(m.size().h, logic::height(DEFAULT_ROWS), "不會把面板越撐越高");
     }
 }

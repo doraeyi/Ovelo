@@ -34,6 +34,10 @@ const BTN_H: f32 = 26.0;
 const SCAN_ON_CONNECT_MS: u32 = 10_000;
 /// 面板展開時掃描的上限（收起就停）。AirPods 電量變化很慢，30 秒內看到一次就夠。
 const SCAN_ON_SHOW_MS: u32 = 30_000;
+/// 按了連線或中斷之後等多久。系統只在狀態「改變」時通知，連不上不會有任何事件，要自己到期。
+const BUSY_MS: u32 = 20_000;
+/// 上面那個期限的計時器（一次性，只在按了按鈕之後才有）。
+const TIMER_BUSY: u8 = 0;
 
 struct Row {
     id: HSTRING,
@@ -103,6 +107,13 @@ struct CardPart {
     pct: String,
     charging: bool,
     low: bool,
+}
+
+/// 連著的排前面，再來是耳機、喇叭（只有它們有「連線」按鈕），其餘照名稱。
+/// 面板只放得下 [`MAX_ROWS`] 個，配對很多裝置時，能操作的不能被滑鼠、鍵盤擠掉。
+fn row_order(a: &Row, b: &Row) -> std::cmp::Ordering {
+    let key = |r: &Row| (!r.connected, r.kind != Kind::Audio);
+    key(a).cmp(&key(b)).then_with(|| a.name.cmp(&b.name))
 }
 
 impl Card {
@@ -292,8 +303,7 @@ impl Bluetooth {
             })
             .collect();
         drop(st);
-        // 連著的排前面，其餘照名稱
-        rows.sort_by(|a, b| b.connected.cmp(&a.connected).then_with(|| a.name.cmp(&b.name)));
+        rows.sort_by(row_order);
 
         let mut scan: Option<u16> = None;
         for r in &mut rows {
@@ -485,6 +495,18 @@ impl Bluetooth {
         r.busy = true;
         let (container, connect) = (r.container, !r.connected);
         self.send(Cmd::Connect { container, connect });
+        cx.set_timer(TIMER_BUSY, BUSY_MS);
+        self.write_status();
+        cx.request_redraw();
+    }
+
+    /// 等太久了：收掉「連線中…」並告訴使用者。面板固定著或放在儀表板上時，不會有重新打開面板的機會來清它。
+    fn give_up(&mut self, cx: &mut dyn Context) {
+        let Some(r) = self.rows.iter().find(|r| r.busy) else { return };
+        let what = if r.connected { "沒有中斷" } else { "連不上，請確認已開機並在附近" };
+        logic::activity(&mut self.msg, &r.name, what, None, None);
+        self.notice(cx, Color::Danger);
+        self.rows.iter_mut().for_each(|r| r.busy = false);
         self.write_status();
         cx.request_redraw();
     }
@@ -563,6 +585,7 @@ impl Module for Bluetooth {
             }
             Event::Wake => self.update(cx),
             Event::Click { x, y } => self.click(x, y, cx),
+            Event::Timer(TIMER_BUSY) => self.give_up(cx),
             Event::Wheel { .. } => {}
             _ => {}
         }
@@ -689,11 +712,85 @@ mod tests {
         assert_eq!((card.parts[2].pct.as_str(), card.parts[2].charging), ("--", true));
     }
 
+    struct Cx {
+        timer: Option<(u8, u32)>,
+        said: Vec<String>,
+    }
+
+    impl Context for Cx {
+        fn request_redraw(&mut self) {}
+        fn set_timer(&mut self, id: u8, ms: u32) -> bool {
+            self.timer = Some((id, ms));
+            true
+        }
+        fn kill_timer(&mut self, _: u8) {}
+        fn waker(&self) -> ovelo_api::Waker {
+            ovelo_api::Waker::new(Default::default(), 0, 0)
+        }
+        fn show_activity(&mut self, text: &str, _: Color, _: u32) {
+            self.said.push(text.to_owned());
+        }
+        fn set_badge(&mut self, _: &str) {}
+        fn show_rich_activity(&mut self, _: u32, _: Placement) {}
+    }
+
+    #[test]
+    fn connecting_gives_up_after_a_while() {
+        let mut m = Bluetooth::new();
+        let mut cx = Cx { timer: None, said: Vec::new() };
+        let row = |name: &str| Row {
+            id: HSTRING::from(name),
+            name: name.to_owned(),
+            container: GUID::zeroed(),
+            connected: false,
+            kind: Kind::Audio,
+            battery: None,
+            model: None,
+            status: String::new(),
+            busy: false,
+        };
+        m.rows = vec![row("耳機"), row("喇叭")];
+        m.event(Event::Click { x: WIDTH - PAD - 5.0, y: PAD + 5.0 }, &mut cx);
+        assert_eq!((m.rows[0].status.as_str(), cx.timer), ("連線中…", Some((TIMER_BUSY, BUSY_MS))));
+        m.event(Event::Timer(TIMER_BUSY), &mut cx);
+        assert_eq!(m.rows[0].status, "未連線", "按鈕恢復，可以再按");
+        assert!(!m.rows[0].busy && cx.said.len() == 1 && cx.said[0].starts_with("耳機 連不上"));
+        // 期限到之前已經連上：什麼都不說
+        m.event(Event::Timer(TIMER_BUSY), &mut cx);
+        assert_eq!(cx.said.len(), 1);
+    }
+
     #[test]
     fn row_hit_test() {
         assert_eq!(row_at(PAD + 1.0), Some(0));
         assert_eq!(row_at(PAD + ROW_H * 3.5), Some(3));
         assert_eq!(row_at(2.0), None);
         assert_eq!(row_at(HEIGHT - 1.0), None);
+    }
+
+    #[test]
+    fn devices_you_can_connect_are_not_pushed_out_by_mice_and_keyboards() {
+        let row = |name: &str, connected, kind| Row {
+            id: Default::default(),
+            name: name.into(),
+            container: Default::default(),
+            connected,
+            kind,
+            battery: None,
+            model: None,
+            status: String::new(),
+            busy: false,
+        };
+        let mut rows = [
+            row("A 鍵盤", false, Kind::Keyboard),
+            row("B 滑鼠", true, Kind::Mouse),
+            row("C 手機", false, Kind::Phone),
+            row("Y 喇叭", false, Kind::Audio),
+            row("X 耳機", false, Kind::Audio),
+            row("Z 耳機", true, Kind::Audio),
+        ];
+        rows.sort_by(row_order);
+        let names: Vec<&str> = rows.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["Z 耳機", "B 滑鼠", "X 耳機", "Y 喇叭", "A 鍵盤", "C 手機"]);
     }
 }
