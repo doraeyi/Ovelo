@@ -36,7 +36,7 @@ pub fn set_raw(src: &str, section: &str, key: &str, text: &str) -> String {
     for line in src.split_inclusive('\n') {
         let start = offset;
         offset += line.len();
-        let t = line.trim();
+        let t = &plain(line);
         if t.starts_with('[') && !t.starts_with("[[") {
             current = t.trim_start_matches('[').split(']').next().unwrap_or("").trim().to_owned();
             if current == section {
@@ -119,14 +119,18 @@ pub fn add_section(src: &str, section: &str, entries: &[(&str, String)]) -> Stri
     out
 }
 
-/// 刪掉整個 `[section]`：標題那一行到下一個區段標題之前（包含區段裡的註解）。
+/// 刪掉整個 `[section]`：標題那一行到最後一個設定（包含中間的註解）。
+/// 後面隔了空行的註解是下一段的說明或還沒啟用的範例，留著。
 /// 區段前面緊貼著的空行一併拿掉，免得留下一堆空行。找不到就原樣回傳。
 pub fn remove_section(src: &str, section: &str) -> String {
     let mut out = String::with_capacity(src.len());
     let mut skipping = false;
+    // 最後一個設定之後、隔了空行的內容（多半是下一段的說明）
+    let mut after = String::new();
     for line in src.split_inclusive('\n') {
-        let t = line.trim();
+        let t = &plain(line);
         if t.starts_with('[') && !t.starts_with("[[") {
+            out.push_str(&std::mem::take(&mut after));
             let name = t.trim_start_matches('[').split(']').next().unwrap_or("").trim();
             skipping = name == section;
             if skipping {
@@ -139,9 +143,33 @@ pub fn remove_section(src: &str, section: &str) -> String {
         }
         if !skipping {
             out.push_str(line);
+        } else if !t.is_empty() && !t.starts_with('#') {
+            after.clear();
+        } else if t.is_empty() || !after.is_empty() {
+            after.push_str(line);
         }
     }
+    out.push_str(&after);
     out
+}
+
+/// 換成最簡單的寫法再比對：`[ page."工作" ]` 是 `[page.工作]`，`"width" = 1` 是 `width = 1`，檔案開頭的 BOM 拿掉。
+/// 這些寫法讀得懂，比對時也要認得，否則會多加一份：模式重複，或是「重複定義」讓整個設定檔讀不了。
+fn plain(line: &str) -> String {
+    let t = line.trim_start_matches('\u{FEFF}').trim();
+    if t.starts_with('[')
+        && let Ok(root) = ovelo_api::config::parse(t)
+    {
+        let mut section = &root;
+        while let Some(child) = section.keys().next().and_then(|k| section.table(k)) {
+            section = child;
+        }
+        return format!("[{}]", section.path());
+    }
+    match t.strip_prefix('"').and_then(|rest| rest.split_once('"')) {
+        Some((key, rest)) if rest.trim_start().starts_with('=') => format!("{key}{rest}"),
+        _ => t.to_owned(),
+    }
 }
 
 /// TOML 字串值：加上雙引號，跳脫 `\` 與 `"`。
@@ -226,6 +254,28 @@ mod tests {
     use crate::config::from_table;
     use ovelo_api::config::parse;
 
+    /// 重寫模式時，模式後面的說明不可以跟著刪掉（曾經連外掛的說明一起不見）。
+    #[test]
+    fn removing_a_section_keeps_the_notes_of_the_next_one() {
+        let notes = "# 外掛的說明\n# [module.widget-x]\n\n# 鬧鐘的說明\n[module.alarm]\nsound = false\n";
+        let page = "[page.a]\n# 自己的註解\nmodules = [\n    \"clock\",\n\n    # 陣列裡的註解\n    \"media\",\n]\n# 緊接著的註解\n";
+        for nl in ["\n", "\r\n"] {
+            let [src, want] = [format!("x = 1\n\n{page}\n{notes}"), format!("x = 1\n\n{notes}")].map(|s| s.replace('\n', nl));
+            assert_eq!(remove_section(&src, "page.a"), want);
+            // 後面沒有別的區段也一樣
+            let (src, want) = (format!("x = 1{nl}{nl}[page.a]{nl}y = 2{nl}{nl}# 說明{nl}"), format!("x = 1{nl}{nl}# 說明{nl}"));
+            assert_eq!(remove_section(&src, "page.a"), want);
+            // 反覆存檔，空行不會越來越多
+            let mut s = src.clone();
+            let entries = [("y", "2".to_owned())];
+            for k in 0..5 {
+                let next = add_section(&remove_section(&s, "page.a"), "page.a", &entries);
+                assert!(k == 0 || next == s, "{next}");
+                s = next;
+            }
+        }
+    }
+
     fn ids(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| (*s).to_owned()).collect()
     }
@@ -268,6 +318,23 @@ mod tests {
         );
         // 字串裡的 # 不是註解
         assert_eq!(set_raw("[a]\nc = \"#fff\" # x\n", "a", "c", "\"#000\""), "[a]\nc = \"#000\" # x\n");
+    }
+
+    /// 讀得懂的寫法，寫回時也要認得，不可以多加一份。
+    #[test]
+    fn other_ways_to_write_the_same_thing() {
+        let src = "[capsule]\nwidth = 188 # 寬\n";
+        for (from, to) in [("[capsule]", "\u{FEFF}[capsule]"), ("[capsule]", "[ \"capsule\" ] # 膠囊"), ("width", "\"width\"")] {
+            let src = src.replace(from, to);
+            assert_eq!(set_raw(&src, "capsule", "width", "192"), src.replace("188", "192"));
+        }
+        let rest = "[page.b]\nmodules = []\n";
+        for header in ["[page.\"工作\"]", "[ page . \"工作\" ]", "[page.\"工作\"] # [註解]"] {
+            assert_eq!(remove_section(&format!("{header}\nmodules = []\n{rest}"), "page.工作"), rest);
+        }
+        // 陣列裡的字串不是設定名稱
+        let src = "[a]\nlist = [\n    \"width = 3\",\n]\nwidth = 1\n";
+        assert_eq!(set_raw(src, "a", "width", "2"), src.replace("width = 1", "width = 2"));
     }
 
     #[test]

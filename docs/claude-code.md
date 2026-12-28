@@ -34,12 +34,24 @@ Ovelo 會把下面第 2 步的 hook 與 status line 寫進 Claude Code 的 `sett
 
 ### 1. Ovelo 設定檔
 
-`%APPDATA%\Ovelo\config.toml` 的模組清單加上 `claude`：
+在 `%APPDATA%\Ovelo\config.toml` 把 `claude` 加進面板。設定檔裡有 `[page.<名稱>]`（用設定視窗安排過模式）時，
+加進其中一個模式的 `modules`；這時 `[modules] enabled` 沒有作用：
+
+```toml
+[page.work]
+modules = ["clock", "media", "claude"]
+```
+
+沒有任何 `[page.<名稱>]` 時，加進 `[modules]`：
 
 ```toml
 [modules]
 enabled = ["clock", "media", "claude"]
+```
 
+提醒的選項：
+
+```toml
 [module.claude]
 alerts = true       # 用量達 80%、95% 時提醒
 ```
@@ -82,6 +94,9 @@ Ovelo 會在你展開面板、或 Claude 剛回應完時，執行 `claude -p` �
   "command": "D:/Apps/Ovelo/ovelo-cli.exe statusline"
 }
 ```
+
+路徑有空白時要加引號，在 JSON 裡寫成 `"\"D:/My Apps/Ovelo/ovelo-cli.exe\" statusline"`。
+沒有安裝 Git Bash 時，Claude Code 改用 PowerShell 執行，引號前面還要加 `& `。
 
 Claude Code 底部會顯示 `Opus · 5h 23% · 本週 41%`，同時把用量送給 Ovelo。
 

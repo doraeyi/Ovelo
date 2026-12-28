@@ -77,6 +77,14 @@ mod tests {
         assert_eq!(INFO.len(), AVAILABLE.len());
     }
 
+    /// 只用記事本改設定的人，靠預設設定檔裡的這份清單知道有哪些模組可以填。
+    #[test]
+    fn default_config_lists_every_module() {
+        for id in AVAILABLE {
+            assert!(crate::config::DEFAULT_CONFIG.contains(&format!("{id}（")), "預設設定檔的「目前可用」沒有列出 {id}");
+        }
+    }
+
     #[test]
     fn widgets_are_created_from_their_name_and_interned() {
         let a = create("widget-weather").expect("widget-<名稱> 要建得出來");

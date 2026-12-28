@@ -34,8 +34,9 @@ enum View {
     Line(Option<usize>),
 }
 
-/// 影片背景上的暗化遮罩透明度：歌詞要看得清楚，影片也要看得出來。
-const DIM: f32 = 0.5;
+/// 影片、封面背景上的遮罩透明度：歌詞要看得清楚，影片也要看得出來。
+/// 0.6 時，畫面全白（深色主題）或全黑（淺色主題）主要文字的對比也有 4.5。
+const DIM: f32 = 0.6;
 
 /// 歌詞一行放得下幾個字級寬：（卡片 320 − 左右各 16）÷ 標題字級 16。
 const LINE_EM: f32 = 18.0;
@@ -184,6 +185,7 @@ impl LyricsModule {
             Lyrics::Loading => View::Message("正在找歌詞…"),
             Lyrics::Instrumental => View::Message("純音樂"),
             Lyrics::None => View::Message("沒有歌詞"),
+            Lyrics::Failed => View::Message("連不上歌詞網站，點一下重試"),
             Lyrics::Synced(_) => View::Line(logic::current_index(&self.lines, pos)),
         };
         if view != self.view {
@@ -277,6 +279,12 @@ impl Module for LyricsModule {
                 }
             }
             Event::Timer(TICK) => self.tick(cx),
+            Event::Click { .. } if matches!(self.lyrics, Lyrics::Failed) => {
+                // 馬上變成「正在找歌詞…」：看得出有反應，連點也不會重複送
+                self.lyrics = Lyrics::Loading;
+                self.tick(cx);
+                self.send(Cmd::Retry);
+            }
             _ => {}
         }
     }
@@ -333,7 +341,9 @@ impl Module for LyricsModule {
         } else if self.show_next {
             c.text(cur, Rect::new(16.0, 14.0, w - 32.0, 28.0), TextStyle::Title, Color::Text, Align::Center);
             if let Some(n) = next {
-                c.text(n, Rect::new(16.0, 46.0, w - 32.0, 22.0), TextStyle::Body, Color::TextDim, Align::Center);
+                // 有背景時次要文字的灰色會融進畫面裡，改用主要文字的顏色；字比較小、比較細，還是分得出主次
+                let color = if self.bg == Bg::None { Color::TextDim } else { Color::Text };
+                c.text(n, Rect::new(16.0, 46.0, w - 32.0, 22.0), TextStyle::Body, color, Align::Center);
             }
         } else {
             c.text(cur, Rect::new(16.0, 0.0, w - 32.0, h), TextStyle::Title, Color::Text, Align::Center);
@@ -379,6 +389,26 @@ mod tests {
         fn show_activity(&mut self, _: &str, _: Color, _: u32) {}
         fn set_badge(&mut self, _: &str) {}
         fn show_rich_activity(&mut self, _: u32, _: ovelo_api::Placement) {}
+    }
+
+    #[test]
+    fn offline_is_not_shown_as_no_lyrics_and_a_click_retries() {
+        let mut m = LyricsModule::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        m.tx = Some(tx);
+        m.shared.lock().unwrap().lyrics = Some(Lyrics::Failed);
+        let mut cx = Cx(false);
+        m.event(Event::Wake, &mut cx);
+        assert!(cx.0 && m.view != View::Message("沒有歌詞"));
+        for _ in 0..3 {
+            m.event(Event::Click { x: 5.0, y: 5.0 }, &mut cx);
+        }
+        assert_eq!(m.view, View::Message("正在找歌詞…"));
+        assert_eq!(rx.try_iter().filter(|c| matches!(c, Cmd::Retry)).count(), 1, "連點只送一次");
+        // 其他狀態點了沒有作用
+        m.lyrics = Lyrics::None;
+        m.event(Event::Click { x: 5.0, y: 5.0 }, &mut cx);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

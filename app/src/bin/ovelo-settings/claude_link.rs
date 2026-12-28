@@ -12,6 +12,9 @@
 
 use std::path::{Path, PathBuf};
 
+use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+use windows::core::HSTRING;
+
 /// JSON 值。數字與字串保留原文（字串是引號內未解碼的文字），寫回時不會改變寫法。
 #[derive(Clone, Debug, PartialEq)]
 enum V {
@@ -268,17 +271,54 @@ fn same_path(a: &str, b: &str) -> bool {
     a.replace('\\', "/").eq_ignore_ascii_case(&b.replace('\\', "/"))
 }
 
-fn mentions_cli(command: &str) -> bool {
-    command.to_ascii_lowercase().contains("ovelo-cli")
+/// 這行指令只執行 ovelo-cli（任何位置，含舊的安裝位置）時，回傳後面的參數。
+/// 和別的指令串在一起的是使用者自己寫的，不算。
+fn cli_args(command: &str) -> Option<String> {
+    let c = command.to_ascii_lowercase();
+    let (before, after) = c.rsplit_once("ovelo-cli")?;
+    if before.contains(['|', ';', '&', '>', '<', '\n']) {
+        return None;
+    }
+    Some(after.trim_start_matches(".exe").trim_start_matches(['"', '\'']).trim().to_owned())
 }
 
-/// 是不是 Ovelo 的 hook handler（任何位置的 ovelo-cli，含舊的安裝位置）。
+/// 是不是 Ovelo 加的 hook handler：執行 `ovelo-cli hook`。
+/// 使用者自己寫的 `ovelo-cli notify …` 之類的 hook 不算，不能拿掉。
 fn is_ovelo_handler(v: &V) -> bool {
-    v.get("command").and_then(V::text).is_some_and(|c| mentions_cli(&c))
+    let Some(inline) = v.get("command").and_then(V::text).and_then(|c| cli_args(&c)) else { return false };
+    match v.get("args") {
+        Some(V::Arr(a)) => inline.is_empty() && a.first().and_then(V::text).as_deref() == Some("hook"),
+        _ => inline == "hook",
+    }
 }
 
 fn is_ovelo_status_line(v: &V) -> bool {
-    v.get("command").and_then(V::text).is_some_and(|c| mentions_cli(&c) && c.to_ascii_lowercase().contains("statusline"))
+    v.get("command").and_then(V::text).and_then(|c| cli_args(&c)).as_deref() == Some("statusline")
+}
+
+/// status line 的指令。Claude Code 把整行交給 Git Bash 執行，沒裝就用 PowerShell，所以路徑有空白或括號時
+/// （例如使用者名稱有空白）不能直接寫：先換成資料夾的 8.3 短路徑，兩種 shell 都能執行；
+/// 磁碟沒有短路徑時加引號，這時只有 Git Bash 能執行。
+fn status_command(cli: &str) -> String {
+    let plain = |p: &str| p.chars().all(|c| c.is_alphanumeric() || "/:._-~+".contains(c));
+    if plain(cli) {
+        return format!("{cli} statusline");
+    }
+    match short_folder(cli) {
+        Some(short) if plain(&short) => format!("{short} statusline"),
+        _ => format!("\"{cli}\" statusline"),
+    }
+}
+
+/// 把資料夾換成短路徑，檔名不變（之後靠檔名認出是 Ovelo 的項目）。
+fn short_folder(cli: &str) -> Option<String> {
+    let (folder, name) = cli.rsplit_once('/')?;
+    let mut buf = [0u16; 1024];
+    let len = unsafe { GetShortPathNameW(&HSTRING::from(folder.replace('/', "\\")), Some(&mut buf)) } as usize;
+    if len == 0 || len >= buf.len() {
+        return None;
+    }
+    Some(format!("{}/{name}", String::from_utf16_lossy(&buf[..len]).replace('\\', "/")))
 }
 
 fn handler(cli: &str) -> V {
@@ -384,9 +424,8 @@ fn inspect_text(text: &str, cli: &str) -> Status {
     if !EVENTS.iter().all(|e| has_hook(&root, e, cli)) {
         return Status::NotConnected;
     }
-    // 路徑可能有空白，所以比「開頭是不是這個 ovelo-cli」而不是切空白
-    let norm = |c: &str| c.replace('\\', "/").to_ascii_lowercase();
-    let ours = |c: &str| norm(c).starts_with(&norm(cli));
+    // 要和現在會寫的指令相同：舊版寫的、有空白卻沒加引號的指令不能執行，要算沒連接，再按一次就會換掉
+    let ours = |c: &str| same_path(c.trim(), &status_command(cli));
     match root.get("statusLine") {
         Some(s) if is_ovelo_status_line(s) && s.get("command").and_then(V::text).is_some_and(|c| ours(&c)) => Status::Connected,
         Some(s) if !is_ovelo_status_line(s) => Status::HooksOnly,
@@ -414,7 +453,7 @@ fn apply_text(text: &str, cli: &str, connect: bool) -> Result<String, String> {
         if root.get("statusLine").is_none() {
             root.set(
                 "statusLine",
-                V::Obj(vec![("type".into(), V::string("command")), ("command".into(), V::string(&format!("{cli} statusline")))]),
+                V::Obj(vec![("type".into(), V::string("command")), ("command".into(), V::string(&status_command(cli)))]),
             );
         }
     }
@@ -571,6 +610,44 @@ mod tests {
     }
 
     #[test]
+    fn keeps_hooks_the_user_wrote_with_ovelo_cli() {
+        let handler = |command: &str, args: Option<&str>| {
+            let mut m = vec![("command".to_owned(), V::string(command))];
+            if let Some(a) = args {
+                m.push(("args".into(), V::Arr(vec![V::string(a), V::string("完成")])));
+            }
+            V::Obj(m)
+        };
+        for mine in [
+            handler("D:/Apps/Ovelo/ovelo-cli.exe", Some("notify")),
+            handler("D:/Apps/Ovelo/ovelo-cli.exe notify \"測試完成\"", None),
+            handler("npm test && ovelo-cli hook", None),
+            handler("ovelo-cli hook | tee log.txt", None),
+            handler("ovelo-cli", None),
+        ] {
+            assert!(!is_ovelo_handler(&mine), "{mine:?}");
+        }
+        for ours in [
+            handler("D:/Old/ovelo-cli.exe", Some("hook")),
+            handler("D:\\Old\\ovelo-cli.exe hook", None),
+            handler("\"C:/John Doe/Ovelo-CLI.exe\" hook", None),
+            handler("ovelo-cli hook", None),
+        ] {
+            assert!(is_ovelo_handler(&ours), "{ours:?}");
+        }
+        assert!(is_ovelo_status_line(&handler("\"C:/John Doe/ovelo-cli.exe\" statusline", None)));
+        assert!(!is_ovelo_status_line(&handler("tee a.json | ovelo-cli statusline", None)), "使用者自己組的 status line");
+
+        // 連接再中斷，使用者的 hook 一個字都不變
+        let mut text = String::new();
+        let own = V::Obj(vec![("hooks".into(), V::Arr(vec![handler("ovelo-cli notify 好了", None)]))]);
+        write(&V::Obj(vec![("hooks".into(), V::Obj(vec![("Stop".into(), V::Arr(vec![own]))]))]), 0, &mut text);
+        let on = apply_text(&text, CLI, true).unwrap();
+        assert_eq!(inspect_text(&on, CLI), Status::Connected);
+        assert_eq!(apply_text(&on, CLI, false).unwrap(), text);
+    }
+
+    #[test]
     fn keeps_someone_elses_status_line() {
         let text = "{\n  \"statusLine\": {\n    \"type\": \"command\",\n    \"command\": \"ccstatus\"\n  }\n}";
         let new = apply_text(text, CLI, true).unwrap();
@@ -585,6 +662,35 @@ mod tests {
         let new = apply_text("{}", "C:\\A \"B\"\\ovelo-cli.exe", true).unwrap();
         assert_eq!(inspect_text(&new, "C:\\A \"B\"\\ovelo-cli.exe"), Status::Connected);
         assert_eq!(apply_text(&new, "x", false).unwrap(), "{}");
+    }
+
+    #[test]
+    fn status_line_command_survives_spaces_in_the_path() {
+        assert_eq!(status_command(CLI), "D:/Apps/Ovelo/ovelo-cli.exe statusline");
+        assert_eq!(status_command("D:/程式/Ovelo/ovelo-cli.exe"), "D:/程式/Ovelo/ovelo-cli.exe statusline");
+        // 不存在的資料夾沒有短路徑：加引號
+        let spaced = "Z:/John Doe/Ovelo/ovelo-cli.exe";
+        assert_eq!(status_command(spaced), "\"Z:/John Doe/Ovelo/ovelo-cli.exe\" statusline");
+        let new = apply_text("{}", spaced, true).unwrap();
+        assert_eq!(inspect_text(&new, spaced), Status::Connected);
+        assert_eq!(apply_text(&new, spaced, false).unwrap(), "{}");
+        // 舊版寫的沒有引號，不能執行：算沒連接，重新連接就會修好
+        let old = new.replace("\\\"", "");
+        assert!(old.contains("\"Z:/John Doe/Ovelo/ovelo-cli.exe statusline\""), "{old}");
+        assert_eq!(inspect_text(&old, spaced), Status::NotConnected);
+        assert_eq!(apply_text(&old, spaced, true).unwrap(), new);
+    }
+
+    #[test]
+    fn short_folder_keeps_the_file_name() {
+        let dir = std::env::temp_dir().join(format!("ovelo short path {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cli = format!("{}/ovelo-cli.exe", dir.to_string_lossy().replace('\\', "/"));
+        let short = short_folder(&cli);
+        std::fs::remove_dir(&dir).unwrap();
+        // 有些磁碟關掉了短路徑，這時會拿到原本的資料夾
+        assert!(short.is_some_and(|s| s.ends_with("/ovelo-cli.exe")));
+        assert_eq!(short_folder("Z:/no such folder/ovelo-cli.exe"), None);
     }
 
     #[test]

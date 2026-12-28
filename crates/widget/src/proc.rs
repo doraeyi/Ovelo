@@ -4,18 +4,21 @@
 //!   不會留下孤兒行程。
 //! - 讀取執行緒阻塞在 `read`，外掛沒輸出時 0 CPU。連續很多行時只保留合併後的最新狀態，
 //!   而且同一時間最多一則喚醒訊息在主執行緒排隊（`queued`），外掛狂印也不會塞爆訊息佇列。
+//!   讀取有速度上限（[`Paced`]），狂印的外掛會被系統擋在寫入那邊，不會讓 Ovelo 用掉一整個 CPU 核心。
 //! - 寫入在另一條執行緒：外掛不讀標準輸入時，卡住的是那條執行緒，不是 UI；佇列滿了就丟掉事件。
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use ovelo_api::Waker;
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Globalization::{CP_ACP, MB_ERR_INVALID_CHARS, MultiByteToWideChar};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JobObjectExtendedLimitInformation, SetInformationJobObject,
@@ -23,9 +26,14 @@ use windows::Win32::System::JobObjects::{
 
 use crate::logic::{self, MAX_LINE, Update};
 
+/// winerror.h：檔案存在但不是執行檔，例如直接寫 .py。
+const ERROR_BAD_EXE_FORMAT: i32 = 193;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// 寫給外掛的事件最多排幾則（外掛不讀時就丟掉後面的）。
 const OUTBOX: usize = 16;
+/// 每 `PACE_WINDOW` 最多讀這麼多位元組，大約每秒 2000 行，正常的外掛碰不到。
+const PACE_BYTES: usize = 8 * 1024;
+const PACE_WINDOW: Duration = Duration::from_millis(100);
 
 /// 讀取執行緒交給主執行緒的東西。
 #[derive(Default)]
@@ -61,7 +69,11 @@ impl Plugin {
             .stderr(Stdio::null())
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
-            .map_err(|e| format!("無法啟動「{prog}」：{e}"))?;
+            .map_err(|e| match e.raw_os_error() {
+                _ if e.kind() == ErrorKind::NotFound => format!("找不到程式：{prog}"),
+                Some(ERROR_BAD_EXE_FORMAT) => format!("這不是執行檔：{prog}\n腳本前面要加上執行它的程式，例如 pythonw"),
+                _ => format!("無法啟動：{e}（{prog}）"),
+            })?;
         let job = unsafe { make_job(&child) };
         let stdout = child.stdout.take().expect("已設定 piped");
         let mut stdin = child.stdin.take().expect("已設定 piped");
@@ -130,6 +142,18 @@ fn deliver(shared: &Shared, waker: Waker, f: impl FnOnce(&mut Inbox)) {
     }
 }
 
+/// 一行輸出的文字。不是 UTF-8 時用系統的編碼（繁體中文 Windows 是 Big5）讀：
+/// Python 印到 pipe 時預設就是系統的編碼，不處理的話中文外掛會一直停在「等待外掛輸出…」。
+pub fn decode(line: &[u8]) -> Option<std::borrow::Cow<'_, str>> {
+    if let Ok(s) = std::str::from_utf8(line) {
+        return Some(s.into());
+    }
+    // 每個位元組最多變成一個 UTF-16 單元
+    let mut wide = vec![0u16; line.len()];
+    let n = unsafe { MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, line, Some(&mut wide)) };
+    (n > 0).then(|| String::from_utf16_lossy(&wide[..n as usize]).into())
+}
+
 /// 丟掉到換行為止的內容。邊讀邊丟、不留在記憶體：外掛可能永遠不換行。讀到結尾時回傳 false。
 fn skip_line(reader: &mut impl BufRead) -> bool {
     loop {
@@ -146,8 +170,40 @@ fn skip_line(reader: &mut impl BufRead) -> bool {
     }
 }
 
+/// 限制讀取速度。超過上限就先不讀：pipe 滿了之後，外掛自己會停在寫入，兩邊的 CPU 都降下來。
+/// 只有真的超過才會等，外掛安靜或照正常速度輸出時沒有額外的喚醒。
+struct Paced<R> {
+    inner: R,
+    since: Instant,
+    used: usize,
+}
+
+impl<R: Read> Paced<R> {
+    fn new(inner: R) -> Self {
+        Paced { inner, since: Instant::now(), used: 0 }
+    }
+}
+
+impl<R: Read> Read for Paced<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.used >= PACE_BYTES {
+            let rest = PACE_WINDOW.saturating_sub(self.since.elapsed());
+            if !rest.is_zero() {
+                std::thread::sleep(rest);
+            }
+            self.used = 0;
+        }
+        if self.used == 0 {
+            self.since = Instant::now();
+        }
+        let n = self.inner.read(buf)?;
+        self.used += n;
+        Ok(n)
+    }
+}
+
 fn read_loop(mut child: Child, stdout: impl Read, shared: &Shared, waker: Waker) {
-    let mut reader = BufReader::with_capacity(4096, stdout);
+    let mut reader = BufReader::with_capacity(4096, Paced::new(stdout));
     let mut line = Vec::with_capacity(256);
     loop {
         line.clear();
@@ -161,8 +217,8 @@ fn read_loop(mut child: Child, stdout: impl Read, shared: &Shared, waker: Waker)
                 }
             }
             Ok(_) => {
-                let Ok(text) = std::str::from_utf8(&line) else { continue };
-                if let Some(u) = logic::from_json(text).filter(|u| !u.is_empty()) {
+                let Some(text) = decode(&line) else { continue };
+                if let Some(u) = logic::from_json(&text).filter(|u| !u.is_empty()) {
                     deliver(shared, waker, |inbox| inbox.update.merge(u));
                 }
             }
@@ -184,6 +240,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn endless_output_is_paced_but_normal_output_is_not() {
+        let start = Instant::now();
+        let mut buf = [0u8; 4096];
+        let mut r = Paced::new(std::io::repeat(b'x'));
+        r.read_exact(&mut buf).unwrap();
+        assert!(start.elapsed() < PACE_WINDOW, "一般的量馬上讀到");
+        // 4 個時間窗的量：第一個不用等，後面三個各等一次
+        for _ in 0..(4 * PACE_BYTES / buf.len()) {
+            r.read_exact(&mut buf).unwrap();
+        }
+        assert!(start.elapsed() >= PACE_WINDOW * 3);
+    }
+
+    #[test]
     fn skip_line_stops_after_newline_or_at_end() {
         // 緩衝區很小，換行落在後面幾次讀取才出現
         let mut r = BufReader::with_capacity(4, &b"xxxxxxxxxxxxx\nnext"[..]);
@@ -192,5 +262,20 @@ mod tests {
         r.read_to_string(&mut rest).unwrap();
         assert_eq!(rest, "next");
         assert!(!skip_line(&mut BufReader::with_capacity(4, &b"xxxxxxxxxxxxx"[..])));
+    }
+
+    #[test]
+    fn start_failure_says_what_to_fix() {
+        let dir = std::env::temp_dir();
+        let start = |command: &str| {
+            let shared = Arc::new(Shared { inbox: Mutex::default(), queued: AtomicBool::new(false) });
+            Plugin::spawn(command, &dir, shared, Waker::new(Default::default(), 0, 0)).err().unwrap()
+        };
+        assert_eq!(start(r"C:\ovelo-no-such\a.exe --x"), r"找不到程式：C:\ovelo-no-such\a.exe");
+        let script = dir.join(format!("ovelo-plugin-{}.py", std::process::id()));
+        std::fs::write(&script, "print(1)").unwrap();
+        let why = start(&format!("\"{}\"", script.display()));
+        std::fs::remove_file(&script).unwrap();
+        assert!(why.starts_with("這不是執行檔") && why.contains("pythonw"), "{why}");
     }
 }

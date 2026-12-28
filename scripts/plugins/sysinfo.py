@@ -23,7 +23,7 @@ from ctypes import wintypes
 
 k32 = ctypes.windll.kernel32
 
-# Ovelo 只收 UTF-8。Python 輸出到 pipe 時預設用系統的編碼（繁體中文 Windows 是 Big5），中文會整行被略過
+# Python 輸出到 pipe 時預設用系統的編碼（繁體中文 Windows 是 Big5），遇到 Big5 沒有的字會出錯結束，所以改用 UTF-8
 sys.stdout.reconfigure(encoding="utf-8")
 
 

@@ -40,14 +40,14 @@ Ovelo 在螢幕上方放一顆小膠囊，平常安靜地待著，有事情時�
 
 - **幾乎不佔資源**：閒置約 10 MB 記憶體、0% CPU（不輪詢，全部靠系統事件喚醒），執行檔約 2 MB。
 - **快**：約 0.1 秒出現；展開／收合動畫交給 Windows 的合成器（DWM）用 GPU 跑，不掉幀。
-- **不打擾**：全螢幕（看影片、簡報、遊戲）時自動隱藏，期間的通知等你離開全螢幕再整合成一則摘要。
+- **不打擾**：全螢幕（看影片、簡報、遊戲）時自動隱藏，期間的通知等你離開全螢幕再整合成一則摘要。Windows 關掉「動畫效果」時，Ovelo 也不播動畫。
 - **原生**：Rust + Direct2D + DirectComposition，不用網頁引擎、不用 GUI 框架。
 
 想知道和岛仔、Fuyu、Atoll 差在哪，看[和其他 Windows 動態島比較](docs/comparison.md)。
 
 ## 模組
 
-在設定視窗把模組拖進「模式」，每個模式最多 4 個區塊，可以有多個模式用點點切換。
+在設定視窗點一下模組（或拖曳）放進「模式」，每個模式最多 4 個區塊，可以有多個模式用點點切換。
 
 | 模組 | 功能 |
 |---|---|
@@ -95,7 +95,9 @@ Ovelo 在螢幕上方放一顆小膠囊，平常安靜地待著，有事情時�
 | 切換模式 | 點膠囊左邊的點點，一個點是一個模式 |
 | 結束 | 系統匣圖示按右鍵 →「結束 Ovelo」 |
 
-設定視窗可以調整：模式與模組排列（有即時預覽）、各模組選項、膠囊寬度與位置、主題與強調色、全螢幕時是否隱藏、快捷鍵、開機自動啟動。所有設定存在 `%APPDATA%\Ovelo\config.toml`，也可以直接用文字編輯器改，存檔後立即套用。
+設定視窗可以調整：模式與模組排列（有即時預覽）、各模組選項、膠囊寬度與位置、深色或淺色主題與強調色、全螢幕時是否隱藏、快捷鍵、開機自動啟動。所有設定存在 `%APPDATA%\Ovelo\config.toml`，也可以直接用文字編輯器改，存檔後立即套用。
+
+設定視窗可以只用鍵盤：`Tab`／`Shift+Tab` 換控制項、方向鍵在同一組裡移動或調整數值、`Enter`／空白鍵等於點一下。在模組清單按 `Enter` 把模組加入或移出選取的模式，在模式的小膠囊上按 `Ctrl+←`／`→` 排序、`Delete` 移除。
 
 ### 連接 Claude Code
 
@@ -165,7 +167,7 @@ cargo build --release       # 產出 target\release\ovelo.exe、ovelo-cli.exe、
 
 - **Tiny footprint** – about 10 MB of RAM and 0% CPU when idle (event-driven, no polling); the executable is about 2 MB.
 - **Fast and smooth** – appears in about 0.1 s; expand/collapse animations run on the GPU through DirectComposition and DWM.
-- **Stays out of the way** – hides automatically in full-screen apps, games and presentations, and summarizes notifications afterwards.
+- **Stays out of the way** – hides automatically in full-screen apps, games and presentations, and summarizes notifications afterwards. No animations when Windows "Animation effects" is off.
 - **Native** – Rust, Win32, Direct2D and DirectComposition. No Electron, no webview, no GUI framework.
 
 **Modules**: clock · music / media controls for Spotify, YouTube Music and any SMTC player · synced lyrics from LRCLIB (opt-in, the only module that goes online) · Claude Code usage and completion alerts · notification center (Outlook, Teams, LINE, browsers) · Outlook meetings · to-do memo · clipboard history (text, pinning, skips password-manager content) · file shelf (drag files onto the capsule, drag them out later) · back to it (when a call window closes or you unlock, one click returns you to what you were working on) · countdown timer · alarms · Bluetooth battery levels including AirPods (left, right and case) · window switcher · input-method (IME) indicator · microphone / camera privacy indicator · custom widgets from your own scripts · second-screen dashboard.

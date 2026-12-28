@@ -1,6 +1,6 @@
 //! 純邏輯（可單元測試）：解析外掛送來的更新、合併、拆指令列。
 
-use ovelo_api::Table;
+use ovelo_api::{Table, one_line};
 use ovelo_api::json::Json;
 
 /// 一行最多幾個位元組；超過的整行丟掉（外掛寫錯時不會吃掉記憶體）。
@@ -46,7 +46,7 @@ impl Update {
 }
 
 fn clip(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).take(MAX_FIELD).collect()
+    one_line(s).chars().filter(|c| !c.is_control()).take(MAX_FIELD).collect()
 }
 
 fn color_is_danger(s: &str) -> Option<bool> {
@@ -128,6 +128,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn output_in_the_system_encoding_is_accepted() {
+        use crate::proc::decode;
+        assert_eq!(decode("晴".as_bytes()).as_deref(), Some("晴"));
+        // 「功」「許」的 Big5 第二個位元組和 `\` 一樣，要先轉碼再解析 JSON
+        if unsafe { windows::Win32::Globalization::GetACP() } == 950 {
+            let line = decode(b"{\"text\": \"\xA5\\\xAF\xE0\xB3\\\xA5i\"}").unwrap();
+            assert_eq!(from_json(&line).unwrap().text.as_deref(), Some("功能許可"));
+        }
+    }
+
+    #[test]
     fn json_line_becomes_partial_update() {
         let u = from_json(r#"{"text": "23°C", "value": 0.4, "color": "danger"}"#).unwrap();
         assert_eq!(u.text.as_deref(), Some("23°C"));
@@ -154,6 +165,8 @@ mod tests {
         let t = u.text.unwrap();
         assert_eq!(t.chars().count(), MAX_FIELD);
         assert!(!t.contains('\n'));
+        // 換行變成空白，前後的字不會黏在一起
+        assert_eq!(from_json(r#"{"sub": "3 passed\n1 failed"}"#).unwrap().sub.as_deref(), Some("3 passed 1 failed"));
     }
 
     #[test]

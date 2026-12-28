@@ -40,7 +40,7 @@ use windows::core::{Error, Result, w};
 use config::Config;
 use gfx::{Gfx, SlotVisual};
 use layout::{Geometry, Layout, Shape, panel_size};
-use spring::{Spring, Track};
+use spring::{Spring, Track, motion_on};
 
 // ── 互動參數 ─────────────────────────────────────────────
 /// 展開時高度比寬度晚開始；收合時寬度比高度晚開始（CLAUDE.md 第 7 節）。
@@ -66,6 +66,8 @@ const TIMER_TOOLTIP: usize = 8;
 /// 面板收合一陣子後，把繪圖快取（字形等）佔的記憶體還給系統。一次性；這段時間內再展開就取消，連續開關時不會反覆重建快取。
 const TIMER_TRIM: usize = 9;
 const TRIM_DELAY_MS: u32 = 10_000;
+/// 系統說「離開全螢幕」時視窗常常還沒縮好，隔一下再看一次。只在收到通知後跑，最多 `fullscreen::RECHECK_MS` 那幾次。
+const TIMER_FULLSCREEN: usize = 11;
 /// 模組計時器：BASE + 模組代號 × 16 + 模組自訂 id。
 const TIMER_MODULE_BASE: usize = 0x1000;
 
@@ -90,6 +92,8 @@ const WM_APP_TRAY: u32 = WM_APP + 8;
 const WM_APP_DASH_CLICK: u32 = WM_APP + 9;
 /// 儀表板視窗收到滾輪（wParam、lParam 同 WM_MOUSEWHEEL）。
 const WM_APP_DASH_WHEEL: u32 = WM_APP + 10;
+/// 滑鼠在儀表板視窗裡移動（wParam 1，lParam 是視窗內座標）或離開（wParam 0）。
+const WM_APP_DASH_HOVER: u32 = dashboard::HOVER_MSG;
 /// 檔案拖進來（wParam 是 dragdrop::ENTER／LEAVE／DROP）。用 SendMessage 送，回傳非 0 代表接受。
 const WM_APP_DRAG: u32 = WM_APP + 20;
 /// 檔案總管重新啟動時系統廣播的訊息 id（執行時才知道），收到要重新註冊 AppBar。
@@ -289,6 +293,8 @@ struct App {
     appbar: bool,
     /// 有程式在膠囊這台螢幕上全螢幕：視窗已隱藏，不繪製、不計時。
     fullscreen: bool,
+    /// 收到「離開全螢幕」後，已經再看過幾次（見 `leave_fullscreen_if_uncovered`）。
+    fullscreen_tries: usize,
     /// 全螢幕期間被延後的通知數量，以及最後一則。
     deferred: u32,
     deferred_last: Option<(String, Color)>,
@@ -346,6 +352,7 @@ impl App {
             recovering: false,
             appbar: false,
             fullscreen: false,
+            fullscreen_tries: 0,
             deferred: 0,
             deferred_last: None,
             pinned: false,
@@ -726,12 +733,12 @@ impl App {
 
     /// 重畫背景（品牌、頁面點點、圖釘、錯誤訊息），不提交。
     fn draw_background(&mut self, pinned: bool) -> Result<()> {
-        let accent = self.config.theme.accent;
-        let mut dots = [accent; config::MAX_PAGES];
+        let theme = &self.config.theme;
+        let mut dots = [theme.readable(theme.accent); config::MAX_PAGES];
         // 關掉點點：只有一個模式時本來就只有一顆（品牌綠點），一樣拿掉
         let n = if self.config.capsule.dots { self.config.pages.len().clamp(1, config::MAX_PAGES) } else { 0 };
         for (d, p) in dots.iter_mut().zip(&self.config.pages) {
-            *d = p.color.unwrap_or(accent);
+            *d = theme.readable(p.color.unwrap_or(theme.accent));
         }
         let empty = self.shown.is_empty();
         let caption = self.config.capsule.now_playing && !self.caption.is_empty();
@@ -844,13 +851,20 @@ impl App {
             return self.flush();
         };
         let (w, h) = (key.1.right - key.1.left, key.1.bottom - key.1.top);
-        let plan = dashboard::plan(w, h, key.2, &key.0);
+        // 模式裡沒有模組：整個螢幕只有底色會像壞掉，在中間說明怎麼加
+        let empty = tokens.is_empty();
+        let plan = dashboard::plan(w, h, key.2, if empty { &[dashboard::HINT] } else { &key.0 });
         let hwnd = dashboard::create(key.1, self.hwnd, WM_APP_DASH_CLICK, WM_APP_DASH_WHEEL)?;
         if let Err(e) = self.gfx.open_dash(hwnd, (w, h), key.3.background, plan.dpi, &plan.rects) {
             dashboard::destroy(hwnd);
             return Err(e);
         }
-        self.dash = Some(Dash { hwnd, dpi: plan.dpi, rects: plan.rects, tokens: tokens.clone(), key });
+        // 說明文字不能點：`rects` 要和 `tokens` 一一對應
+        let rects = if empty { Vec::new() } else { plan.rects };
+        self.dash = Some(Dash { hwnd, dpi: plan.dpi, rects, tokens: tokens.clone(), key });
+        if empty {
+            self.gfx.draw_dash_hint()?;
+        }
         self.release_dash_modules(&old_tokens, &tokens);
         for t in &tokens {
             if let Some(i) = self.slots.iter().position(|s| s.token == *t) {
@@ -871,6 +885,7 @@ impl App {
         let Some(d) = self.dash.take() else {
             return Vec::new();
         };
+        self.clear_tip();
         self.gfx.close_dash();
         let _ = self.gfx.commit();
         dashboard::destroy(d.hwnd);
@@ -889,6 +904,28 @@ impl App {
                 self.slots[i].timers = 0;
                 self.dispatch(i, Event::Hidden);
             }
+        }
+    }
+
+    /// 儀表板視窗內的座標（像素）落在哪個模組上：回傳 slots 的索引與模組內的座標（DIP）。
+    fn dash_hit(&self, x: i32, y: i32) -> Option<(usize, f32, f32)> {
+        let d = self.dash.as_ref()?;
+        let s = d.dpi as f32 / 96.0;
+        let (x, y) = (x as f32 / s, y as f32 / s);
+        let k = d.rects.iter().position(|r| r.contains(x, y))?;
+        let i = self.slots.iter().position(|s| s.token == d.tokens[k])?;
+        Some((i, x - d.rects[k].x, y - d.rects[k].y))
+    }
+
+    /// 滑鼠在儀表板上移動：停在按鈕上就顯示和面板一樣的提示。
+    fn on_dash_hover(&mut self, inside: bool, lp: LPARAM) {
+        let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
+        let hit = if inside { self.dash_hit(x, y) } else { None };
+        let text = hit.and_then(|(i, x, y)| self.slots[i].module.tooltip(x, y)).unwrap_or("");
+        // 大部分的滑鼠移動文字都沒變，不做事也不配置記憶體
+        if text != self.tip.current() {
+            let text = text.to_owned();
+            self.set_tip(&text);
         }
     }
 
@@ -1046,9 +1083,7 @@ impl App {
         self.clear_tip();
         let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
         let (x, y) = self.layout.client_to_dip(x, y);
-        // 頁面點點：只有一頁時不算（那顆就是品牌綠點，點了照舊固定／收合）
-        let pages = self.config.pages.len();
-        let dot = if pages > 1 && self.config.capsule.dots { (0..pages).find(|&i| self.layout.dot_hit(i, x, y)) } else { None };
+        let dot = self.dot_at(x, y);
         if self.target != Target::Expanded {
             self.expand_pending = false;
             self.kill_timer(TIMER_EXPAND);
@@ -1295,14 +1330,30 @@ impl App {
 
     /// 系統通知有程式進入（`opening`）或離開全螢幕。通知不分螢幕，要自己確認是不是膠囊這台。
     fn on_fullscreen_notice(&mut self, opening: bool) -> Result<()> {
-        let covers = fullscreen::foreground_covers(self.layout.monitor);
-        if opening && covers && !self.fullscreen {
-            self.enter_fullscreen()
-        } else if !opening && !covers && self.fullscreen {
-            self.exit_fullscreen()
-        } else {
-            Ok(())
+        self.kill_timer(TIMER_FULLSCREEN);
+        if !opening {
+            return self.leave_fullscreen_if_uncovered(0);
         }
+        if !self.fullscreen && fullscreen::foreground_covers(self.layout.monitor) {
+            return self.enter_fullscreen();
+        }
+        Ok(())
+    }
+
+    /// 前景視窗已經不蓋滿螢幕就顯示回來。還蓋著的話，可能只是視窗還沒縮好（系統不會再通知一次，
+    /// 不再看一次膠囊就會一直藏著），也可能是另一個全螢幕程式：隔一下再看，看完 `RECHECK_MS` 就不再看。
+    fn leave_fullscreen_if_uncovered(&mut self, tries: usize) -> Result<()> {
+        if !self.fullscreen {
+            return Ok(());
+        }
+        if !fullscreen::foreground_covers(self.layout.monitor) {
+            return self.exit_fullscreen();
+        }
+        self.fullscreen_tries = tries;
+        if let Some(&ms) = fullscreen::RECHECK_MS.get(tries) {
+            unsafe { SetTimer(Some(self.hwnd), TIMER_FULLSCREEN, ms, None) };
+        }
+        Ok(())
     }
 
     /// 啟動時如果已經有全螢幕程式在這台螢幕上，直接以隱藏狀態開始。回傳是否隱藏。
@@ -1358,6 +1409,7 @@ impl App {
     /// 離開全螢幕：顯示回來；期間有通知的話，用一則即時活動告訴使用者。
     fn exit_fullscreen(&mut self) -> Result<()> {
         self.fullscreen = false;
+        self.kill_timer(TIMER_FULLSCREEN);
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
         }
@@ -1439,6 +1491,7 @@ impl App {
         let grows = dest.right - dest.left > current[1] - current[0] + 0.5 || dest.bottom > current[2] + 0.5;
         let taller = dest.bottom > current[2] + 0.5;
         let (spring, width_lag, height_lag) = match (grows, taller) {
+            _ if !motion_on() => (Spring::jump(), 0.0, 0.0),
             (true, true) => (self.spring_open, 0.0, OPEN_HEIGHT_LAG),
             (true, false) => (self.spring_open, 0.0, 0.0),
             (false, _) => (self.spring_close, CLOSE_WIDTH_LAG, 0.0),
@@ -1502,15 +1555,21 @@ impl App {
     // ── 滑鼠 ──────────────────────────────────────────────
 
     /// 滑鼠底下的按鈕提示：模式點點是模式名稱、齒輪是「設定」，模組範圍內問模組。只在面板展開時有。
+    /// 這個位置是第幾個頁面點點。只有一頁時不算（那顆就是品牌綠點，點了照舊固定／收合）；
+    /// 有即時活動時點點被文字蓋住，也不算：點通知不可以順便換了模式。
+    fn dot_at(&self, x: f32, y: f32) -> Option<usize> {
+        let pages = self.config.pages.len();
+        if pages < 2 || !self.config.capsule.dots || self.activity.is_some() {
+            return None;
+        }
+        (0..pages).find(|&i| self.layout.dot_hit(i, x, y))
+    }
+
     fn tip_at(&self, x: f32, y: f32) -> Option<&str> {
         if self.target != Target::Expanded {
             return None;
         }
-        let pages = self.config.pages.len();
-        if pages > 1
-            && self.config.capsule.dots
-            && let Some(i) = (0..pages).find(|&i| self.layout.dot_hit(i, x, y))
-        {
+        if let Some(i) = self.dot_at(x, y) {
             let p = &self.config.pages[i];
             return Some(p.label.as_deref().or(p.name.as_deref()).unwrap_or("模式"));
         }
@@ -1531,8 +1590,13 @@ impl App {
         if self.tip_at(x, y).unwrap_or("") == self.tip.current() {
             return;
         }
-        let text = self.tip_at(x, y).map(str::to_owned);
-        if self.tip.hover(text.as_deref()) {
+        let text = self.tip_at(x, y).unwrap_or("").to_owned();
+        self.set_tip(&text);
+    }
+
+    /// 換成新的提示文字並重新計時；空字串代表沒停在按鈕上。
+    fn set_tip(&mut self, text: &str) {
+        if self.tip.hover(Some(text)) {
             if self.tip.pending() {
                 unsafe { SetTimer(Some(self.hwnd), TIMER_TOOLTIP, tooltip::DELAY_MS, None) };
             } else {
@@ -1620,6 +1684,7 @@ impl App {
             }
             TIMER_CONFIG => self.reload_config(),
             TIMER_ACTIVITY => self.end_activity(),
+            TIMER_FULLSCREEN => self.leave_fullscreen_if_uncovered(self.fullscreen_tries + 1),
             TIMER_CORNER => self.corner_out(),
             TIMER_TOOLTIP => {
                 self.show_tip();
@@ -1678,9 +1743,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 SetTimer(Some(hwnd), TIMER_CONFIG, CONFIG_DEBOUNCE_MS, None);
             }
             WM_APP_RELAYOUT => check(hwnd, (*app).relayout().and_then(|()| (*app).sync_dash())),
-            WM_APP_DASH_CLICK => check(hwnd, (*app).on_dash_input(lp, None)),
+            WM_APP_DASH_HOVER => (*app).on_dash_hover(wp.0 != 0, lp),
+            WM_APP_DASH_CLICK => {
+                (*app).clear_tip();
+                check(hwnd, (*app).on_dash_input(lp, None));
+            }
             WM_APP_DASH_WHEEL => {
                 let notches = f32::from(((wp.0 >> 16) & 0xFFFF) as i16) / WHEEL_DELTA as f32;
+                (*app).clear_tip();
                 check(hwnd, (*app).on_dash_input(lp, Some(notches)));
             }
             WM_APP_CORNER_CLICK => check(hwnd, (*app).corner_out()),
@@ -1704,7 +1774,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 check(hwnd, (*app).on_fullscreen_notice(lp.0 != 0));
             }
             // 檔案總管重新啟動後，AppBar 註冊會消失，要重新註冊
-            WM_APP_TRAY => match tray::on_event(hwnd, (lp.0 & 0xFFFF) as u32) {
+            WM_APP_TRAY => match tray::on_event(hwnd, (lp.0 & 0xFFFF) as u32, wp.0) {
                 Some(tray::Command::Settings) => tray::open_settings(),
                 Some(tray::Command::OpenConfig) => tray::open_config(),
                 Some(tray::Command::Reload) => check(hwnd, (*app).reload_config()),
@@ -1754,6 +1824,9 @@ fn main() -> Result<()> {
     trace::init();
     // 建立本機 API 管道；失敗代表已經有 Ovelo 在執行，直接結束，不要出現兩顆膠囊
     let Some(server) = ipc::create_server() else {
+        // 請執行中的那個說一聲，不然看起來像點了沒反應（更新時忘了先結束舊版也會走到這裡）
+        let text = "Ovelo 已經在執行".into();
+        let _ = ipc::send(&ipc::Request::Notify(ipc::Notice { text, danger: false, duration_ms: ipc::DEFAULT_DURATION_MS }));
         return Ok(());
     };
     trace::mark("建立本機 API 管道");

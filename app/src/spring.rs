@@ -4,13 +4,25 @@
 //! 不佔用 Ovelo 的 CPU。
 
 use windows::Win32::Graphics::DirectComposition::IDCompositionAnimation;
-use windows::core::Result;
+use windows::Win32::UI::WindowsAndMessaging::{SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW};
+use windows::core::{BOOL, Result};
 
 /// 每段動畫切成幾段三次曲線。用 Hermite 插值（位置與速度都連續），24 段肉眼看不出誤差。
 const SEGMENTS: usize = 24;
 
 /// 視為「已停止」的誤差門檻（相對於總位移）。
 const SETTLE_EPS: f32 = 0.001;
+
+/// Windows 的「動畫效果」有沒有開（設定 → 協助工具 → 視覺效果）。有些人看到動畫會頭暈，關掉時我們也不動。
+/// 每次動畫開始時問一次：只是讀一個系統旗標，不用監聽設定改變，改了之後下一次動畫就照新的做。
+pub fn motion_on() -> bool {
+    let mut on = BOOL(1);
+    // 讀不到時照常播動畫
+    unsafe {
+        let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some((&raw mut on).cast()), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    }
+    on.as_bool()
+}
 
 /// 正規化的阻尼彈簧：t = 0 時位置 0、速度 0，最後停在 1。
 #[derive(Clone, Copy, Debug)]
@@ -30,6 +42,11 @@ impl Spring {
         };
         s.settle = s.compute_settle();
         s
+    }
+
+    /// 一步到位（1 毫秒內走完）：系統關掉動畫效果時用。照樣走一般的動畫流程，中途打斷、結束計時器都不必另外處理。
+    pub const fn jump() -> Self {
+        Spring { zeta: 1.0, omega: 10_000.0, settle: 0.001 }
     }
 
     pub fn settle_time(&self) -> f32 {
@@ -142,6 +159,14 @@ impl Track {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn jump_is_at_the_end_within_one_frame() {
+        let t = Track { from: 10.0, to: 200.0, delay: 0.0, spring: Spring::jump() };
+        assert_eq!(t.value_at(0.002), 200.0);
+        assert!(t.end_time() < 0.002);
+        assert!((Spring::jump().pos(0.001) - 1.0).abs() < SETTLE_EPS);
+    }
 
     #[test]
     fn spring_starts_at_zero_and_settles_at_one() {

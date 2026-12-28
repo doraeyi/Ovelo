@@ -7,7 +7,7 @@
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetForegroundWindow, GetShellWindow, GetWindow, GetWindowLongPtrW,
+    EnumWindows, GW_OWNER, GWL_EXSTYLE, GetForegroundWindow, GetLastActivePopup, GetShellWindow, GetWindow, GetWindowLongPtrW,
     GetWindowTextW, IsIconic, IsWindowVisible, SW_MINIMIZE, SW_RESTORE, SetForegroundWindow, ShowWindowAsync,
     WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
 };
@@ -58,8 +58,24 @@ pub fn enumerate(out: &mut Vec<isize>) {
     }
 }
 
+/// 最前面的程式視窗。最前面的是對話框（例如「另存新檔」）時，回傳開啟它的主視窗，和工作列一樣。
 pub fn foreground() -> isize {
-    unsafe { GetForegroundWindow().0 as isize }
+    unsafe { main_window(GetForegroundWindow()).0 as isize }
+}
+
+/// 對話框所屬的主視窗；本來就是主視窗時回傳自己。
+/// 不用 `GetAncestor(GA_ROOTOWNER)`：對話框沒有 `WS_POPUP` 樣式時（例如 WinForms），它找不到擁有者。
+fn main_window(mut h: HWND) -> HWND {
+    unsafe {
+        while let Ok(owner) = GetWindow(h, GW_OWNER) {
+            // 有些程式的擁有者是看不見的視窗，不會出現在清單裡
+            if owner.is_invalid() || !IsWindowVisible(owner).as_bool() {
+                break;
+            }
+            h = owner;
+        }
+    }
+    h
 }
 
 /// 讀標題到 `buf`。標題超過 255 字只取前面，畫面上本來就放不下。
@@ -71,16 +87,17 @@ pub fn title(hwnd: isize, buf: &mut String) {
 }
 
 /// 像工作列一樣：點一般視窗就切過去（最小化的先還原）；點已經在最前面的視窗就把它最小化。
+/// 視窗開著對話框時切到對話框：主視窗這時不能操作，切過去會打不了字。
 pub fn activate(hwnd: isize) {
     let h = HWND(hwnd as _);
     unsafe {
         if IsIconic(h).as_bool() {
             let _ = ShowWindowAsync(h, SW_RESTORE);
-        } else if GetForegroundWindow() == h {
+        } else if main_window(GetForegroundWindow()) == h {
             let _ = ShowWindowAsync(h, SW_MINIMIZE);
             return;
         }
         // 剛才那一下點擊是送給 Ovelo 的輸入，系統因此允許我們把別的視窗帶到前景
-        let _ = SetForegroundWindow(h);
+        let _ = SetForegroundWindow(GetLastActivePopup(h));
     }
 }

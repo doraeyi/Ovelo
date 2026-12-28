@@ -76,6 +76,42 @@ impl Default for Theme {
     }
 }
 
+/// WCAG 的相對亮度（0–1）。
+fn luminance(c: u32) -> f32 {
+    let channel = |shift: u32| {
+        let v = ((c >> shift) & 0xFF) as f32 / 255.0;
+        if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
+
+/// 兩個顏色的對比（1–21）。小字要 4.5 以上才清楚。
+pub fn contrast(a: u32, b: u32) -> f32 {
+    let (a, b) = (luminance(a), luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+impl Theme {
+    /// 是不是淺色底（文字比背景暗）。
+    pub fn is_light(&self) -> bool {
+        luminance(self.background) > luminance(self.text)
+    }
+
+    /// 強調色、警示色、模式顏色是照深色底挑的亮色，放在淺色底上會看不清楚：
+    /// 淺色主題時把同一個色相調暗到小字也讀得到。深色主題原封不動，畫的就是設定檔寫的顏色。
+    pub fn readable(&self, color: u32) -> u32 {
+        if !self.is_light() {
+            return color;
+        }
+        let mut c = color;
+        while c != 0 && contrast(c, self.background).min(contrast(c, self.surface)) < 4.5 {
+            let scale = |shift: u32| (((c >> shift) & 0xFF) * 24 / 25) << shift;
+            c = scale(16) | scale(8) | scale(0);
+        }
+        c
+    }
+}
+
 /// 語意化的顏色，對應到 [`Theme`] 的欄位。模組不直接寫死 RGB。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Color {
@@ -122,6 +158,9 @@ pub const fn rgb(c: u32) -> D2D1_COLOR_F {
 
 /// [`Canvas::ring`] 一整圈分成幾段。64 段在 40 DIP 的圓環上看不出折角。
 pub const RING_SEGMENTS: u32 = 64;
+
+/// 一行文字最多畫前面幾個 UTF-16 單元；最寬的面板用最小的字也放不下這麼多。
+const MAX_TEXT: usize = 1024;
 
 /// 核心預先建立的繪圖資源。文字樣式以 DIP 定義，與 DPI 無關，只建一次；brush 隨主題重建。
 pub struct Resources {
@@ -195,7 +234,7 @@ impl Resources {
 
     fn make_brushes(dc: &ID2D1DeviceContext, t: &Theme) -> Result<[ID2D1SolidColorBrush; 6]> {
         let b = |c: u32| unsafe { dc.CreateSolidColorBrush(&rgb(c), None) };
-        Ok([b(t.background)?, b(t.surface)?, b(t.text)?, b(t.text_dim)?, b(t.accent)?, b(t.danger)?])
+        Ok([b(t.background)?, b(t.surface)?, b(t.text)?, b(t.text_dim)?, b(t.readable(t.accent))?, b(t.readable(t.danger))?])
     }
 
     pub fn brush(&self, c: Color) -> &ID2D1SolidColorBrush {
@@ -261,7 +300,8 @@ impl<'a> Canvas<'a> {
     /// 文字裡有 U+FE0E（文字樣式選擇符）時整行用單色，介面自己的圖示（例如計時器的 ⏱）才會和其他圖示一致。
     pub fn text(&mut self, s: &str, r: Rect, style: TextStyle, color: Color, align: Align) {
         self.scratch.clear();
-        self.scratch.extend(s.encode_utf16());
+        // 只有一行，後面的看不到；整段都排版的話，貼上一萬字就要十幾毫秒
+        self.scratch.extend(s.encode_utf16().take(MAX_TEXT));
         // 字型本身不理會 U+FE0E，要自己關掉彩色
         let options = if self.scratch.contains(&0xFE0E) {
             D2D1_DRAW_TEXT_OPTIONS_CLIP
