@@ -294,9 +294,21 @@ impl Waker {
     }
 }
 
+/// 多行文字接成一行：膠囊、區塊和清單的一列都只有一行，第二行以後會看不到。行內的空白不動。
+pub fn one_line(text: &str) -> String {
+    let lines = text.split(['\n', '\r', '\x0B', '\x0C', '\u{85}', '\u{2028}', '\u{2029}']);
+    lines.map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lines_are_joined_with_a_space() {
+        assert_eq!(one_line("第一行\r\n\n  第二行  a  b\u{2028}c\n"), "第一行 第二行  a  b c");
+        assert_eq!(one_line(" \n "), "");
+    }
 
     #[test]
     fn badge_reports_changes_and_truncates_on_char_boundary() {
