@@ -13,7 +13,7 @@ mod canvas;
 pub mod config;
 pub mod json;
 
-pub use canvas::{Align, Canvas, Color, Image, RING_SEGMENTS, Rect, Resources, Size, TextStyle, Theme, rgb};
+pub use canvas::{Align, Canvas, Color, Image, RING_SEGMENTS, Rect, Resources, Size, TextStyle, Theme, contrast, rgb};
 pub use config::{Table, Value};
 
 use std::path::PathBuf;

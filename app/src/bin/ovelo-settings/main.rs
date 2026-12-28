@@ -251,6 +251,7 @@ impl App {
         if theme != self.theme {
             self.theme = theme;
             self.target = None;
+            set_title_bar(self.hwnd, &theme);
             unsafe {
                 let _ = InvalidateRect(Some(self.edit), None, true);
             }
@@ -475,6 +476,14 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
     }
 }
 
+/// 標題列跟著主題用深色或淺色，和內容一致。
+fn set_title_bar(hwnd: HWND, theme: &ovelo_api::Theme) {
+    let dark = i32::from(!theme.is_light());
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const dark).cast(), size_of::<i32>() as u32);
+    }
+}
+
 /// 輸入框的字型：14 DIP，和旁邊用 DirectWrite 畫的文字相近。
 fn edit_font(scale: f32) -> HFONT {
     use windows::Win32::Graphics::Gdi::{CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS};
@@ -546,9 +555,6 @@ fn main() -> Result<()> {
             Some(instance.into()),
             None,
         )?;
-        // 深色標題列，和內容一致
-        let dark: i32 = 1;
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&raw const dark).cast(), size_of::<i32>() as u32);
 
         // 模式名稱的輸入框：Windows 內建的 EDIT（打字、選字、輸入法都交給系統）
         let edit = CreateWindowExW(
@@ -595,6 +601,7 @@ fn main() -> Result<()> {
             tracking: false,
         }));
         (*app).theme = (*app).view.theme();
+        set_title_bar(hwnd, &(*app).theme);
         (*app).set_edit_bg((*app).view.theme().surface);
         (*app).place_edit();
         // 先讓 DWM 藏著：剛顯示的視窗是一片白，等內容畫好再露出來
