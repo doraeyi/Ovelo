@@ -119,14 +119,18 @@ pub fn add_section(src: &str, section: &str, entries: &[(&str, String)]) -> Stri
     out
 }
 
-/// 刪掉整個 `[section]`：標題那一行到下一個區段標題之前（包含區段裡的註解）。
+/// 刪掉整個 `[section]`：標題那一行到最後一個設定（包含中間的註解）。
+/// 後面隔了空行的註解是下一段的說明或還沒啟用的範例，留著。
 /// 區段前面緊貼著的空行一併拿掉，免得留下一堆空行。找不到就原樣回傳。
 pub fn remove_section(src: &str, section: &str) -> String {
     let mut out = String::with_capacity(src.len());
     let mut skipping = false;
+    // 最後一個設定之後、隔了空行的內容（多半是下一段的說明）
+    let mut after = String::new();
     for line in src.split_inclusive('\n') {
         let t = line.trim();
         if t.starts_with('[') && !t.starts_with("[[") {
+            out.push_str(&std::mem::take(&mut after));
             let name = t.trim_start_matches('[').split(']').next().unwrap_or("").trim();
             skipping = name == section;
             if skipping {
@@ -139,8 +143,13 @@ pub fn remove_section(src: &str, section: &str) -> String {
         }
         if !skipping {
             out.push_str(line);
+        } else if !t.is_empty() && !t.starts_with('#') {
+            after.clear();
+        } else if t.is_empty() || !after.is_empty() {
+            after.push_str(line);
         }
     }
+    out.push_str(&after);
     out
 }
 
@@ -225,6 +234,28 @@ mod tests {
     use super::*;
     use crate::config::from_table;
     use ovelo_api::config::parse;
+
+    /// 重寫模式時，模式後面的說明不可以跟著刪掉（曾經連外掛的說明一起不見）。
+    #[test]
+    fn removing_a_section_keeps_the_notes_of_the_next_one() {
+        let notes = "# 外掛的說明\n# [module.widget-x]\n\n# 鬧鐘的說明\n[module.alarm]\nsound = false\n";
+        let page = "[page.a]\n# 自己的註解\nmodules = [\n    \"clock\",\n\n    # 陣列裡的註解\n    \"media\",\n]\n# 緊接著的註解\n";
+        for nl in ["\n", "\r\n"] {
+            let [src, want] = [format!("x = 1\n\n{page}\n{notes}"), format!("x = 1\n\n{notes}")].map(|s| s.replace('\n', nl));
+            assert_eq!(remove_section(&src, "page.a"), want);
+            // 後面沒有別的區段也一樣
+            let (src, want) = (format!("x = 1{nl}{nl}[page.a]{nl}y = 2{nl}{nl}# 說明{nl}"), format!("x = 1{nl}{nl}# 說明{nl}"));
+            assert_eq!(remove_section(&src, "page.a"), want);
+            // 反覆存檔，空行不會越來越多
+            let mut s = src.clone();
+            let entries = [("y", "2".to_owned())];
+            for k in 0..5 {
+                let next = add_section(&remove_section(&s, "page.a"), "page.a", &entries);
+                assert!(k == 0 || next == s, "{next}");
+                s = next;
+            }
+        }
+    }
 
     fn ids(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| (*s).to_owned()).collect()
