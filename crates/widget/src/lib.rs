@@ -108,12 +108,7 @@ impl Widget {
         self.shared = new_shared();
         // 換外掛（或重新啟動）：清掉上一個外掛留下的內容
         if !self.command.is_empty() {
-            self.title.clear();
-            self.title.push_str(&self.default_title);
-            self.text.clear();
-            self.sub.clear();
-            self.value = -1.0;
-            self.danger = false;
+            self.clear_content();
         }
         let Some(waker) = self.waker else { return };
         if self.command.is_empty() {
@@ -123,6 +118,15 @@ impl Widget {
             Ok(p) => self.plugin = Some(p),
             Err(e) => self.status = e,
         }
+    }
+
+    fn clear_content(&mut self) {
+        self.title.clear();
+        self.title.push_str(&self.default_title);
+        self.text.clear();
+        self.sub.clear();
+        self.value = -1.0;
+        self.danger = false;
     }
 
     fn apply(&mut self, u: Update, cx: &mut dyn Context) {
@@ -235,6 +239,8 @@ impl Module for Widget {
         if command != self.command {
             self.command = command;
             if self.waker.is_some() {
+                // 拿掉 command 也要清：外掛已經關掉，留著的數字看起來像還在更新
+                self.clear_content();
                 // 已經在運作：馬上換成新的外掛（畫面在下一次重繪時更新）
                 self.spawn();
             } else {
