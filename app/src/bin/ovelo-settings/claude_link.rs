@@ -268,17 +268,29 @@ fn same_path(a: &str, b: &str) -> bool {
     a.replace('\\', "/").eq_ignore_ascii_case(&b.replace('\\', "/"))
 }
 
-fn mentions_cli(command: &str) -> bool {
-    command.to_ascii_lowercase().contains("ovelo-cli")
+/// 這行指令只執行 ovelo-cli（任何位置，含舊的安裝位置）時，回傳後面的參數。
+/// 和別的指令串在一起的是使用者自己寫的，不算。
+fn cli_args(command: &str) -> Option<String> {
+    let c = command.to_ascii_lowercase();
+    let (before, after) = c.rsplit_once("ovelo-cli")?;
+    if before.contains(['|', ';', '&', '>', '<', '\n']) {
+        return None;
+    }
+    Some(after.trim_start_matches(".exe").trim_start_matches(['"', '\'']).trim().to_owned())
 }
 
-/// 是不是 Ovelo 的 hook handler（任何位置的 ovelo-cli，含舊的安裝位置）。
+/// 是不是 Ovelo 加的 hook handler：執行 `ovelo-cli hook`。
+/// 使用者自己寫的 `ovelo-cli notify …` 之類的 hook 不算，不能拿掉。
 fn is_ovelo_handler(v: &V) -> bool {
-    v.get("command").and_then(V::text).is_some_and(|c| mentions_cli(&c))
+    let Some(inline) = v.get("command").and_then(V::text).and_then(|c| cli_args(&c)) else { return false };
+    match v.get("args") {
+        Some(V::Arr(a)) => inline.is_empty() && a.first().and_then(V::text).as_deref() == Some("hook"),
+        _ => inline == "hook",
+    }
 }
 
 fn is_ovelo_status_line(v: &V) -> bool {
-    v.get("command").and_then(V::text).is_some_and(|c| mentions_cli(&c) && c.to_ascii_lowercase().contains("statusline"))
+    v.get("command").and_then(V::text).and_then(|c| cli_args(&c)).as_deref() == Some("statusline")
 }
 
 fn handler(cli: &str) -> V {
@@ -568,6 +580,44 @@ mod tests {
         let root = parse(&off).unwrap();
         assert!(root.get("statusLine").is_none());
         assert!(root.get("hooks").and_then(|h| h.get("Notification")).is_none());
+    }
+
+    #[test]
+    fn keeps_hooks_the_user_wrote_with_ovelo_cli() {
+        let handler = |command: &str, args: Option<&str>| {
+            let mut m = vec![("command".to_owned(), V::string(command))];
+            if let Some(a) = args {
+                m.push(("args".into(), V::Arr(vec![V::string(a), V::string("完成")])));
+            }
+            V::Obj(m)
+        };
+        for mine in [
+            handler("D:/Apps/Ovelo/ovelo-cli.exe", Some("notify")),
+            handler("D:/Apps/Ovelo/ovelo-cli.exe notify \"測試完成\"", None),
+            handler("npm test && ovelo-cli hook", None),
+            handler("ovelo-cli hook | tee log.txt", None),
+            handler("ovelo-cli", None),
+        ] {
+            assert!(!is_ovelo_handler(&mine), "{mine:?}");
+        }
+        for ours in [
+            handler("D:/Old/ovelo-cli.exe", Some("hook")),
+            handler("D:\\Old\\ovelo-cli.exe hook", None),
+            handler("\"C:/John Doe/Ovelo-CLI.exe\" hook", None),
+            handler("ovelo-cli hook", None),
+        ] {
+            assert!(is_ovelo_handler(&ours), "{ours:?}");
+        }
+        assert!(is_ovelo_status_line(&handler("\"C:/John Doe/ovelo-cli.exe\" statusline", None)));
+        assert!(!is_ovelo_status_line(&handler("tee a.json | ovelo-cli statusline", None)), "使用者自己組的 status line");
+
+        // 連接再中斷，使用者的 hook 一個字都不變
+        let mut text = String::new();
+        let own = V::Obj(vec![("hooks".into(), V::Arr(vec![handler("ovelo-cli notify 好了", None)]))]);
+        write(&V::Obj(vec![("hooks".into(), V::Obj(vec![("Stop".into(), V::Arr(vec![own]))]))]), 0, &mut text);
+        let on = apply_text(&text, CLI, true).unwrap();
+        assert_eq!(inspect_text(&on, CLI), Status::Connected);
+        assert_eq!(apply_text(&on, CLI, false).unwrap(), text);
     }
 
     #[test]
