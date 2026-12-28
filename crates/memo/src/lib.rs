@@ -39,6 +39,14 @@ struct Jobs {
     file: Mutex<()>,
 }
 
+/// 背景讀寫的結果。
+struct Outcome {
+    /// 檔案現在的內容；讀不到時是 None，畫面維持原樣。
+    items: Option<Vec<Item>>,
+    /// 失敗時要告訴使用者的話。
+    error: Option<&'static str>,
+}
+
 pub struct Memo {
     items: Vec<Item>,
     rows: usize,
@@ -46,7 +54,7 @@ pub struct Memo {
     wheel_acc: f32,
     /// 「3 項待辦」這類標題文字。
     header: String,
-    loading: Option<Receiver<std::io::Result<Vec<Item>>>>,
+    loading: Option<Receiver<Outcome>>,
     jobs: Arc<Jobs>,
     loaded: bool,
 }
@@ -91,6 +99,23 @@ fn update(p: &Path, change: Option<&Change>) -> std::io::Result<Vec<Item>> {
     Ok(parse(&new))
 }
 
+/// 做一件讀寫。寫不進去時再讀一次：畫面已經先改了，要改回檔案真正的內容。
+fn work(p: &Path, change: Option<&Change>) -> Outcome {
+    match update(p, change) {
+        Ok(items) => Outcome { items: Some(items), error: None },
+        Err(e) => Outcome { items: change.and_then(|_| update(p, None).ok()), error: Some(why(&e, change.is_some())) },
+    }
+}
+
+fn why(e: &std::io::Error, writing: bool) -> &'static str {
+    match e.kind() {
+        // 常見原因：記事本存成了 UTF-16 之類的編碼
+        ErrorKind::InvalidData => "備忘錄讀不懂，檔案要存成 UTF-8",
+        _ if writing => "備忘錄存不了，檔案唯讀或正被使用",
+        _ => "備忘錄讀不到，檔案可能正被使用",
+    }
+}
+
 impl Memo {
     pub fn new() -> Self {
         Memo {
@@ -119,7 +144,7 @@ impl Memo {
             // 每個執行緒做最前面的那一件：連點時照點的順序寫檔
             let _busy = lock(&jobs.file);
             let Some(change) = lock(&jobs.queue).pop_front() else { return };
-            let _ = tx.send(update(&path(), change.as_ref()));
+            let _ = tx.send(work(&path(), change.as_ref()));
             waker.wake();
         });
         if spawned.is_ok() {
@@ -219,15 +244,14 @@ impl Module for Memo {
             // 每次展開都重讀：記事本或 ovelo-cli 可能改過檔案
             Event::Shown => self.load(cx),
             Event::Wake => {
-                if let Some(result) = self.loading.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                if let Some(Outcome { items, error }) = self.loading.as_ref().and_then(|rx| rx.try_recv().ok()) {
                     self.loading = None;
-                    match result {
-                        Ok(items) => {
-                            self.items = items;
-                            self.loaded = true;
-                        }
-                        // 常見原因：記事本存成了 UTF-16 之類的編碼
-                        Err(_) => cx.show_activity("備忘錄讀寫失敗，檔案要存成 UTF-8", Color::Danger, 3000),
+                    if let Some(items) = items {
+                        self.items = items;
+                        self.loaded = true;
+                    }
+                    if let Some(text) = error {
+                        cx.show_activity(text, Color::Danger, 3000);
                     }
                     self.scroll = self.scroll.min(self.max_scroll());
                     self.refresh_header();
@@ -328,6 +352,27 @@ mod tests {
         std::fs::write(&p, utf16).unwrap();
         assert!(update(&p, Some(&tick)).is_err());
         assert_eq!(std::fs::read(&p).unwrap(), utf16);
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    /// 寫不進去時要拿到檔案真正的內容，畫面才不會停在「已完成」。
+    #[test]
+    fn failed_write_reports_what_is_really_in_the_file() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let p = std::env::temp_dir().join(format!("ovelo-memo-fail-{}.txt", std::process::id()));
+        std::fs::write(&p, "- [ ] a\n").unwrap();
+        let tick = Change::SetDone { index: 0, text: "a".into(), done: true };
+        // 別的程式開著、只讓人讀
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&p).unwrap();
+        let r = work(&p, Some(&tick));
+        assert_eq!(r.items.unwrap(), [Item { text: "a".into(), done: false }]);
+        assert!(r.error.unwrap().contains("存不了"));
+        drop(held);
+        let r = work(&p, Some(&tick));
+        assert!(r.items.unwrap()[0].done && r.error.is_none());
+        std::fs::write(&p, [0xFF, 0xFE, b'a', 0]).unwrap();
+        let r = work(&p, None);
+        assert!(r.items.is_none() && r.error.unwrap().contains("UTF-8"));
         std::fs::remove_file(&p).unwrap();
     }
 }
